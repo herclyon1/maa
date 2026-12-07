@@ -1280,10 +1280,16 @@ def boot_backlog(cmds: list[dict], log, started: float | None = None) -> list[di
     return out
 
 
-def _phone_answer(receipt, log, push_state, action: str, sent, ok: bool, msg: str, target: str = "") -> None:
+def _cmd_id(meta: "dict | None") -> str:
+    """指令信封里 App 给的编号（回执带回去让 App 精确认领；旧版没有是空串）。"""
+    return str((meta or {}).get("cmd_id") or "").strip()
+
+
+def _phone_answer(receipt, log, push_state, action: str, sent, ok: bool, msg: str, target: str = "",
+                  cmd_id: str = "") -> None:
     """记录回执并立即推一份新状态给手机页。"""
     try:
-        receipt(action, sent, ok, msg, target=target)
+        receipt(action, sent, ok, msg, target=target, cmd_id=cmd_id)
     except Exception:
         log.exception("手机指令回执没记下")
     push_state("改完配置")
@@ -1323,7 +1329,7 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
     _push_farm_trouble(notifier, log)
     _engine_mod.forget_scripts_cache()
     try:
-        receipt(action, sent, ok, msg, target=receipt_target(body))
+        receipt(action, sent, ok, msg, target=receipt_target(body), cmd_id=_cmd_id(meta))
     except Exception:
         log.exception("手机指令回执没记下")
     if notify or not ok:
@@ -1343,16 +1349,17 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
     queue = CmdQueue(state_dir)
     drain_lock = threading.Lock()
 
-    def _receipt(action, sent, ok, msg, queued=False, target=""):
+    def _receipt(action, sent, ok, msg, queued=False, target="", cmd_id=""):
         from ark_relay.features import modes as _modes  # noqa: PLC0415
-        _modes.add_receipt(cfg_state_dir, action, ok, msg, sent=sent, queued=queued, target=target)
+        _modes.add_receipt(cfg_state_dir, action, ok, msg, sent=sent, queued=queued, target=target, cmd_id=cmd_id)
 
     _execute = functools.partial(_phone_execute, apply_command, notifier, log, push_state, _receipt, wake=wake)
 
-    def _refuse_dispatch(action: str, sent) -> None:
+    def _refuse_dispatch(action: str, sent, body: dict, meta: dict) -> None:
         msg = f"「{texts.action_name(action)}」没执行：{("这时正在跑，这一趟就是" if action == "run_now" else "这时正在跑，跑完不会接着开；要的话等跑完再发一次")}"
         log.info("📱 手机指令 %s 在跑的时候到，不排队：%s", action, msg)
-        _phone_answer(_receipt, log, push_state, action, sent, False, msg)
+        _phone_answer(_receipt, log, push_state, action, sent, False, msg, target=receipt_target(body),
+                      cmd_id=_cmd_id(meta))
 
     def drain() -> int:
         """脚本停下后按先进先出排空排队指令（位于每轮 tick 关机决策之前）。"""
@@ -1376,7 +1383,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                 sent = item_sent(item)
                 action = str(body.get("action") or "")
                 if action in DISPATCHING_ACTIONS:
-                    _refuse_dispatch(action, sent)
+                    _refuse_dispatch(action, sent, body, meta)
                     n += 1
                     continue
                 if cmd_expired(item):
@@ -1388,7 +1395,8 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     log.warning("📱 排队的手机指令「%s」过期没执行\n指令编号：%s",
                                 texts.action_name(action), meta.get("cmd_id") or meta.get("ntfy_id") or "?",
                                 extra=errwatch.no_hold())
-                    _phone_answer(_receipt, log, push_state, action, sent, False, msg, target=receipt_target(body))
+                    _phone_answer(_receipt, log, push_state, action, sent, False, msg, target=receipt_target(body),
+                                  cmd_id=_cmd_id(meta))
                     n += 1
                     continue
                 try:
@@ -1409,7 +1417,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
         sent = meta.get("sent") if isinstance(meta.get("sent"), int) else None
 
         def receipt(ok, msg):
-            _receipt(action, sent, ok, msg, target=receipt_target(body))
+            _receipt(action, sent, ok, msg, target=receipt_target(body), cmd_id=_cmd_id(meta))
 
         action = str((body or {}).get("action") or "")
         if action == "refresh":
@@ -1456,7 +1464,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     drain()
                     running = engine.scripts_running()
                 if running:
-                    _refuse_dispatch(action, sent)
+                    _refuse_dispatch(action, sent, body, meta)
                     return
             elif running or len(queue):
                 # 脚本运行期间收到的配置指令入队落盘；脚本在跑时立刻回一条「排队中」回执（D207）
@@ -1470,7 +1478,8 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     log.info("📱 手机指令 %s 已经排过队或执行过，不再重复（id %s）", action, mid)
                 if running and got in (QUEUED, RESENT):
                     try:
-                        _receipt(action, sent, True, texts.PHONE_QUEUED, queued=True, target=receipt_target(raw))
+                        _receipt(action, sent, True, texts.PHONE_QUEUED, queued=True, target=receipt_target(raw),
+                                 cmd_id=_cmd_id(meta))
                     except Exception:
                         log.exception("手机指令排队回执没记下")
                     push_state("指令排队")

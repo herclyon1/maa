@@ -771,7 +771,8 @@ def _part_phone_channel_and_queue():  # noqa: C901
         g_t1, g_t2 = json.loads((dt1 / modes._RECEIPTS).read_text(encoding="utf-8")), json.loads((dt2 / modes._RECEIPTS).read_text(encoding="utf-8"))
         seen_t = []
         phone._phone_execute(lambda b: (True, "改好了"), _Notes(), logging.getLogger("ark.test_phone"), lambda *a, **k: None,
-                             lambda a, s, ok, m, **k: seen_t.append((a, s, k.get("target"))), {"action": "set_config", "script": "MAA", "path": "Stage.Stage", "value": "1-7"}, "set_config", T2, True)
+                             lambda a, s, ok, m, **k: seen_t.append((a, s, k.get("target"), k.get("cmd_id"))), {"action": "set_config", "script": "MAA", "path": "Stage.Stage", "value": "1-7"}, "set_config", T2, True,
+                             meta={"cmd_id": "1762570800123-ab"})
         check("回执/stamp/receipt_target",
               ((r_emp, [(x["action"], x["ok"]) for x in r2], all(len(x["at"]) == 11 for x in r2), len(modes.receipts(dr_dir)), modes.receipts(dr_dir)[-1]["text"]),
                (ln.startswith("📱 收到手机指令 skip_today："), all(p in ln for p in ("09-30 08:46:23 发出", "ntfy 09-30 08:46:25 收到", "rkCjnh9nJkyU")),
@@ -784,8 +785,9 @@ def _part_phone_channel_and_queue():  # noqa: C901
               (([], [("skip_shutdown", True), ("set_stage", False)], True, modes.RECEIPTS_KEEP, "19"),
                (True, True, True, (T, "rkCjnh9nJkyU", "live"), SKIP, True),
                ([SKIP], "09-30 08:46", SAID, [SKIP], "09-30 08:46", SAID, True, [SKIP], False, None, True),
-               ([g_t1[0]["sent"]] * 2, [T2, T2 + 1], [MENU, MODE], sorted(["at", "at_iso", "action", "ok", "text", "sent", "sent_iso", "ts", "target"]),
-                sorted(["at", "at_iso", "action", "ok", "text"]), [MENU, "MaaEnd:Task.IfProtocolSpace", "晚班", "早班", ""], [("set_config", T2, "MAA:Stage.Stage")])))
+               ([g_t1[0]["sent"]] * 2, [T2, T2 + 1], [MENU, MODE], sorted(["at", "at_iso", "action", "ok", "text", "sent", "sent_iso", "ts", "target", "cmd_id"]),
+                sorted(["at", "at_iso", "action", "ok", "text", "target", "cmd_id"]), [MENU, "MaaEnd:Task.IfProtocolSpace", "晚班", "早班", ""],
+                [("set_config", T2, "MAA:Stage.Stage", "1762570800123-ab")])))
     finally: C.apply_command = REAL_APPLY
 
 

@@ -1129,8 +1129,11 @@ def _receipt_item(now: datetime, action: str, ok: bool, text: str) -> dict:
 
 
 def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" = None,
-                queued: bool = False, target: str = "") -> None:
-    """写入一条手机指令回执（at/sent 严格保持 %m-%d %H:%M 兼容 ark-remote，增量附加带年份 at_iso/sent_iso；读旧回执失败时 fail-closed）。"""
+                queued: bool = False, target: str = "", cmd_id: str = "") -> None:
+    """写入一条手机指令回执（at/sent 严格保持 %m-%d %H:%M 兼容 ark-remote，增量附加带年份 at_iso/sent_iso；读旧回执失败时 fail-closed）。
+
+    每条回执都带 `cmd_id`（App 发指令时给的编号，旧版没给是空串）和 `target`（改的是哪一项：
+    游戏:路径 / 脚本:路径 / 队列名，整机动作是空串），App 按 cmd_id 精确认回执，不再拿时间和文字去套。"""
     import json  # noqa: PLC0415
     from ark_relay.core.config import atomic_write_text  # noqa: PLC0415
     p = Path(state_dir) / _RECEIPTS
@@ -1143,8 +1146,8 @@ def add_receipt(state_dir, action: str, ok: bool, text: str, sent: "int | None" 
             item["sent"] = sent_dt.strftime("%m-%d %H:%M")
             item["sent_iso"] = sent_dt.strftime("%Y-%m-%d %H:%M:%S")
             item["ts"] = sent
-        if target:
-            item["target"] = str(target)[:120]
+        item["target"] = str(target or "")[:120]
+        item["cmd_id"] = str(cmd_id or "")[:64]
         if queued:
             item["queued"] = True
         items.append(item)
