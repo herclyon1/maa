@@ -566,6 +566,26 @@ def _resolve_maa_users(cfg_dir: Path | None, *, mas_get=None) -> "tuple[list[dic
     return [u for u in script[1].values() if isinstance(u, dict) and mastercfg.runs(mastercfg.info_view(u))], "", ""
 
 
+def heal_planned_stages(automas_dir, maa_dir, at: datetime, *, sync_remote: bool = False, mas_get=None) -> None:
+    """开着理智作战的每个 MAA 用户在 `at` 要打的活动关，都补好导航和活动表（ensure_sidestory_stage_task，幂等）。
+    关卡门开跑前、补跑派跑前、补跑候选判走不走得到前都调它；补不上不拦，走不走得到由 run_verdict 判。"""
+    if not (automas_dir and maa_dir):
+        return
+    cfg_dir = Path(automas_dir) / "config"
+    try:
+        users = _resolve_maa_users(cfg_dir, mas_get=mas_get)[0] or []
+        stages = [s for u in users if (u.get("Task") or {}).get("IfFight")
+                  for s in _user_plan(mastercfg.info_view(u), cfg_dir, at)[0] or [] if s]
+    except Exception as exc:  # noqa: BLE001 - self-heal failure falls through to the verdict
+        log.warning("关卡门：读不出要打的活动关，导航这次不补（%s: %s）", type(exc).__name__, exc)
+        return
+    for s in dict.fromkeys(stages):
+        try:
+            ensure_sidestory_stage_task(s, maa_dir, now=at, sync_remote=sync_remote)
+        except Exception as exc:  # noqa: BLE001 - self-heal failure falls through to the verdict
+            log.warning("关卡门：自愈活动关导航失败（%s）：%s", s, exc)
+
+
 def run_verdict(automas_dir, maa_dir, at: datetime, problems: list | None = None,
                 every: list | None = None, *, mas_get=None, state_dir=None) -> tuple[str, str, str]:
     """Will MAA accept the Fight stage AUTO-MAS sends at `at`? (verdict, stage, reason).
@@ -874,15 +894,7 @@ def step(cfg, notifier, now: datetime | None = None, *, busy=lambda: False,
                 if isinstance(row, dict) and row.get("verdict") == NO:
                     _alarm(cfg, notifier, q_name, due)     # decided already; its alarm did not go out
                     continue
-                if cfg.maa_dir and (users := _resolve_maa_users(cfg_dir, mas_get=mas_get)[0]):
-                    for u in users:
-                        if (u.get("Task") or {}).get("IfFight") and (stages := _user_plan(mastercfg.info_view(u), cfg_dir, due)[0]):
-                            for s in stages:
-                                if s:
-                                    try:
-                                        ensure_sidestory_stage_task(s, cfg.maa_dir, sync_remote=True)
-                                    except Exception as exc:  # noqa: BLE001 - self-heal failure falls through to verdict
-                                        log.warning("关卡门：自愈活动关导航失败（%s）：%s", s, exc)
+                heal_planned_stages(cfg.automas_dir, cfg.maa_dir, due, sync_remote=True, mas_get=mas_get)
                 problems, every = [], []
                 v, stage, why = run_verdict(cfg.automas_dir, cfg.maa_dir, due, problems, every, mas_get=mas_get, state_dir=cfg.state_dir)
                 log.info("关卡门：%s %s 的 MAA 关卡 %s —— %s%s", q_name, f"{due:%H:%M}", stage or "（当前关）",

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.core.config import SERVER_TZ, atomic_write_text
 from ark_relay.features import collector_maa as _collector_maa
+from ark_relay.features.outcome import ZERO_FIGHT as _ZERO_FIGHT
 
 log = logging.getLogger("ark.makeup")
 
@@ -137,75 +138,30 @@ def eligible(rec, now: datetime | None = None) -> bool:
                 or raw.get("hand_started") or raw.get("maaend_agreement_at"))
 
 
-def _maa_zero_fight_candidate(eng, today: str, now: datetime):
-    """Today's latest MAA ledger row exited normally yet skipped fighting (0 sanity / 0 fights /
-    0 stages) while the configured stage is reachable now -> emit a make-up candidate so
-    shutdown waits and one bounded make-up farms the missed sanity without AI intervention."""
-    cfg = getattr(eng, "cfg", None)
-    state_dir = getattr(cfg, "state_dir", None)
-    if attempted(state_dir, today, "MAA"):
+def _zero_fight(eng, now: datetime):
+    """今天最后一趟明日方舟正常收尾、却一仗没打（账本 fight_state 属 outcome.ZERO_FIGHT），计划里的关
+    现在走得到：当成一次要补的失败交给补跑（eligible 和一天一次的标记照旧管着）。"""
+    from ark_relay.features import outcome, stagegate  # noqa: PLC0415
+    rows = [e for e in eng.state.read_ledger(_day(now)) or [] if isinstance(e, dict) and e.get("script") == "MAA"]
+    if not rows or (rows[-1].get("raw") or {}).get("fight_state") not in outcome.ZERO_FIGHT:
         return None
-    from ark_relay.features import modes  # noqa: PLC0415
-    if modes.debug_active(state_dir, now=now):
+    last, cfg = rows[-1], eng.cfg
+    rec = types.SimpleNamespace(script="MAA", run_id=str(last.get("run_id") or ""), started=_at(last.get("started")),
+                                user=str(last.get("user") or ""), failed_tasks=[], raw=dict(last.get("raw") or {}))
+    if rec.started is None or not eligible(rec, now):
         return None
-    state = getattr(eng, "state", None)
-    if not state or not hasattr(state, "read_ledger"):
-        return None
-    maa_rows = [e for e in (state.read_ledger(today) or []) if isinstance(e, dict) and e.get("script") == "MAA"]
-    if not maa_rows:
-        return None
-    last = maa_rows[-1]
-    inc = str(last.get("incomplete") or "")
-    if "理智作战实际刷了关" not in inc and "理智作战未刷任何关卡" not in inc:
-        return None
-    started = _at(last.get("started"))
-    if started is None or _day(started) != today:
-        return None
-    raw = last.get("raw") or {}
-    if raw.get("maa_sanity_short") or raw.get("maintenance") or raw.get("manual_stop") or raw.get("hand_started"):
-        return None
-    if int(raw.get("sanity_spent") or 0) > 0 or int(raw.get("fight_count") or 0) > 0 or int(raw.get("run_times") or 0) > 0 or raw.get("stages"):
-        return None
-    automas_dir, maa_dir = getattr(cfg, "automas_dir", None), getattr(cfg, "maa_dir", None)
-    if not (automas_dir and maa_dir):
-        return None
-    from ark_relay.core import mastercfg  # noqa: PLC0415
-    from ark_relay.features import stagegate  # noqa: PLC0415
-    rid = str(last.get("run_id") or "")
-    if rid and getattr(eng, "_makeup_stage_healed_id", "") != rid:
-        eng._makeup_stage_healed_id = rid
-        try:
-            cfg_dir = Path(automas_dir) / "config"
-            users = stagegate._resolve_maa_users(cfg_dir)[0] or []
-            for u in users:
-                if (u.get("Task") or {}).get("IfFight"):
-                    for s in (stagegate._user_plan(mastercfg.info_view(u), cfg_dir, now)[0] or []):
-                        if s:
-                            stagegate.ensure_sidestory_stage_task(s, maa_dir, now=now, sync_remote=True)
-        except Exception as exc:  # noqa: BLE001 - best-effort self-heal before verdict
-            log.debug("补跑：自愈活动关导航跳过（%s）", exc)
-    verdict, _, _ = stagegate.run_verdict(automas_dir, maa_dir, now, state_dir=state_dir)
-    if verdict != stagegate.YES:
-        return None
-    return types.SimpleNamespace(
-        script="MAA",
-        run_id=rid,
-        started=started,
-        user=str(last.get("user") or ""),
-        failed_tasks=["理智作战实际刷了关"],
-        raw={**raw, "_makeup_zero_fight": True},
-    )
+    stagegate.heal_planned_stages(cfg.automas_dir, cfg.maa_dir, now)
+    return rec if stagegate.run_verdict(cfg.automas_dir, cfg.maa_dir, now, state_dir=cfg.state_dir)[0] == stagegate.YES else None
 
 
 def candidates(eng, now: datetime | None = None) -> list:
-    """Held failures + today's reachable 0-fight MAA rows awaiting a make-up."""
-    now_dt = _now(now)
-    today = _day(now_dt)
+    """Held failures, and today's MAA round that fought nothing (_zero_fight), a make-up is still to be dispatched for."""
+    now = _now(now)
+    today = _day(now)
     out = [r for r in eng._pending.values()
-           if eligible(r, now_dt) and not attempted(eng.cfg.state_dir, today, r.script)]
-    if not any(r.script == "MAA" for r in out):
-        if (extra := _maa_zero_fight_candidate(eng, today, now_dt)) is not None:
-            out.append(extra)
+           if eligible(r, now) and not attempted(eng.cfg.state_dir, today, r.script)]
+    if not any(r.script == "MAA" for r in out) and not attempted(eng.cfg.state_dir, today, "MAA"):
+        out += [r] if (r := _zero_fight(eng, now)) else []
     return out
 
 
@@ -794,6 +750,9 @@ def maa_round_work_done(read_ledger, last: dict, *, downtime: bool = False) -> s
         raw = row.get("raw") or {}
         if _collector_maa.never_started(failed, raw):
             continue
+        # Booked OK but fought nothing (outcome.fight_state): running it again spends no sanity twice.
+        if raw.get("fight_state") in _ZERO_FIGHT:
+            continue
         # Why not, in the rule's own order. MAA refused the config (collector_maa):
         # the same config run again is refused again, whatever else is on record.
         if rejected := raw.get("maa_config_rejected"):
@@ -950,7 +909,7 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
     marker = read_marker(state_dir, day)
     _restore_at_top(eng, now, day, marker)
     for r in candidates(eng, now):
-        if r.script == "MAA" and not (r.raw or {}).get("_makeup_zero_fight") and (why := maa_work_done(eng, r)):
+        if r.script == "MAA" and (why := maa_work_done(eng, r)):
             log.info("补跑：明日方舟这次不补（%s），失败照常进群", why)
             _give_up(state_dir, day, marker, "MAA", f"不补跑：{why}", r.run_id)
         elif r.script == "MaaEnd" and (why := maaend_only_gathering_left(eng, r)):
@@ -1013,7 +972,11 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
             log.warning("补跑：终末地这次不补（%s）", ent.get("note"))
             return False
     else:
-        ent["tasks"] = ["补刷漏掉的理智作战"] if (rec.raw or {}).get("_makeup_zero_fight") else ["整个 MAA"]
+        ent["tasks"] = ["整个 MAA"]
+        # The round may have fought nothing because MAA wrote over the event stage's navigation
+        # on start (stagegate): put it back, with the upstream activity table, right before.
+        from ark_relay.features import stagegate  # noqa: PLC0415
+        stagegate.heal_planned_stages(eng.cfg.automas_dir, eng.cfg.maa_dir, now, sync_remote=True)
     _put(state_dir, day, marker, rec.script, ent)        # before the dispatch: a crash after it must not dispatch twice
     if rec.script == "MaaEnd":
         _kill_game()

@@ -997,12 +997,13 @@ def _verify_outcome(eng, rec: RunRecord) -> str | None:
                     "MAA 自己的日志里没有这一轮的记录，基建做没做成核对不了")],
                     "MAA")
             expect_fight, cfg_stage = _maa_fight_context(eng)
-            if (not rec.raw.get("annihilation")
-                    and (expect_fight is True or (
-                        expect_fight is None and '"taskchain":"Fight"' in maa_log and "fight_count" in rec.raw))
-                    and not any(rec.raw.get(k) for k in ("sanity_spent", "fight_count", "stages", "run_times"))):
-                if (short := outcome.maa_sanity_short(maa_log)) and not rec.raw.get("maa_sanity_short"):
-                    _push_sanity_short(eng, rec, short, "理智作战", "没刷", booked_ok=True, annihilation=False)
+            if fs := outcome.fight_state(maa_log, rec.raw, expect_fight):
+                # Onto the ledger: the make-up (makeup.candidates) and the daily report read it there.
+                rec.raw["fight_state"] = fs
+                _mark_raw_on_ledger(eng, rec, "fight_state", fs)
+            if (fs == outcome.SANITY_SHORT and not rec.raw.get("maa_sanity_short")
+                    and (short := outcome.maa_sanity_short(maa_log))):
+                _push_sanity_short(eng, rec, short, "理智作战", "没刷", booked_ok=True, annihilation=False)
             return _judged(rec, outcome.maa_checks(
                 maa_log, raw=rec.raw, expect_fight=expect_fight, stage=cfg_stage), "MAA")
         if rec.script == "MaaEnd":

@@ -646,8 +646,7 @@ def maa_sanity_short_body(have, cost, at: str, booked_ok: bool = False,
 # ---- MAA refused its own config / fought nothing / never read sanity (collector_maa) ----
 # What MAA's own words in gui.log / asst.log mean, keyed by the words matched there.
 MAA_REJECT_WHY = {"序列化失败": "序列化失败", "添加任务失败": "添加任务失败",
-                  "Cannot set stage": "关卡设不进去", "invalid params": "参数不被接受",
-                  "关卡计划内没有当日开放的关卡": "关卡计划内没有当日开放的关卡"}
+                  "Cannot set stage": "关卡设不进去", "invalid params": "参数不被接受"}
 # MAA's result JSON said 0 sanity with no refill time: it never read sanity that round.
 SANITY_UNREAD = "理智没读到"
 NO_FIGHT = "这一趟一仗都没打"

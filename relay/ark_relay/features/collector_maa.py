@@ -108,7 +108,6 @@ _REJECT_STAGE = re.compile(r"Cannot set stage\W*([A-Za-z0-9\-]+)")
 _TASK_ROW = re.compile(r'Type "(\w+)", Name (\S+?),')
 # The stage the Fight task was given: 「GetFightStage: from ["YW-4"], selected YW-4」 or 「..., selected null」.
 _FIGHT_STAGE = re.compile(r"GetFightStage: from \[([^\]]*)\], selected (\S+)")
-_FIGHT_NO_OPEN_STAGE = "关卡计划内没有当日开放的关卡"
 # MAA lists its queue (above) once it has connected; only then does the log say
 # whether a fight happened. Without that line the log does not cover the queue
 # and the number of fights is unknown, not 0.
@@ -243,9 +242,6 @@ def _maa_rejected(text: str) -> str:
         for word, why in texts.MAA_REJECT_WHY.items():
             if word not in line:
                 continue
-            if word == _FIGHT_NO_OPEN_STAGE:
-                task = next((n for n, t in types.items() if t == "Fight"), "") or "理智作战"
-                return texts.maa_config_rejected(task, why, stage)
             if word.isascii():
                 # MAA's English words are generic; only its error lines count.
                 if "[ERR]" not in line:
@@ -257,6 +253,17 @@ def _maa_rejected(text: str) -> str:
             task = m.group(1) if m else ""
             return texts.maa_config_rejected(task, why, stage if types.get(task) == "Fight" else "")
     return ""
+
+
+def _fight_unopen(text: str) -> "str | None":
+    """MAA 最后一次给理智作战挑关时一个都没挑出来（「selected null」：计划里的关今天都没开，
+    或 MAA 的活动表里没有它）：返回计划里的关（「DS-2」，可能是空串）；挑出来了或没挑过是 None。"""
+    last = None
+    for m in _FIGHT_STAGE.finditer(text):
+        last = m
+    if last is None or last.group(2).strip().lower() != "null":
+        return None
+    return "/".join(c for c in (s.strip().strip('"\' ') for s in last.group(1).split(",")) if c)
 
 
 def parse_maa_log(log_path: Path) -> dict:
@@ -288,6 +295,8 @@ def parse_maa_log(log_path: Path) -> dict:
         out["fight_count"] = fights
     if rejected := _maa_rejected(text):
         out["maa_config_rejected"] = rejected
+    if (unopen := _fight_unopen(text)) is not None:
+        out["fight_unopen"] = unopen
     _maa_annihilation(text, out)
     return out
 

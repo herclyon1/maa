@@ -196,15 +196,16 @@ def _part_maa_verify_and_drops():
         '[2026-12-04 00:15:16.973][INF][FightSettingsUserControlModel] <2> GetFightStage: from ["DS-2"], selected null',
         '[2026-12-04 00:15:16.974][WRN][TaskQueueViewModel] <2> 关卡计划内没有当日开放的关卡',
         '[2026-12-04 00:15:16.974][INF][TaskQueueViewModel] <2> 理智任务 任务跳过'])))
-    rej, st_s, sn_s = r_sk.get("maa_config_rejected", ""), said(nf, r_sk, True, "DS-2"), said(nf, r_sk, None, "")
+    st_s, sn_s = said(nf, r_sk, True, "DS-2"), said(nf, r_sk, None, "")
     check("zero-fight / sanity-short / GUI stage-skip",
           ((bool(m0) and "OS-4" in m0 and "0 理智" in m0, texts.plain(said(ab, {"fight_count": 0}, True, "1-7") or ""), said(nf, {}, True, "OS-4") is not None),
            [said(lg, rw, ex, st) for lg, rw, ex, st in ((nf, {"fight_count": 0}, False, "1-7"), (ab, {"annihilation": True, "fight_count": 0}, True, "OS-4"), (ab, {"sanity_spent": 72, "fight_count": 6, "stages": ["1-7"]}, True, "1-7"))],
            (handle._verify_outcome(eng, rec), rec.raw.get("maa_sanity_short"), len(nts.sent), nts.sent[0][0] if nts.sent else "", "剿灭" not in (nts.sent[0][1] if nts.sent else "")),
-           (rej, ledger_mod.plain_rejected(rej), bool(st_s) and "DS-2" in st_s and "关卡计划内没有当日开放的关卡" in st_s, bool(sn_s) and "DS-2" in sn_s,
+           (r_sk.get("maa_config_rejected", ""), r_sk.get("fight_unopen"), [outcome.fight_state(nf, r_sk, x) for x in (True, None, False)],
+            rec.raw.get("fight_state"), bool(st_s) and "DS-2" in st_s and "关卡计划内没有当日开放的关卡" in st_s, bool(sn_s) and "DS-2" in sn_s,
             texts.plain((st_s or "").replace("DS-2", "1-7")), texts.plain((sn_s or "").replace("DS-2", "1-7")), said(nf, r_sk, False, "DS-2"))),
           ((True, [], True), [None, None, None], (None, {"have": 3, "cost": 6}, 1, texts.MAA_SANITY_SHORT, True),
-           ("理智任务 关卡计划内没有当日开放的关卡，关卡 DS-2", "关卡 DS-2 当时走不到", True, True, [], [], None)))
+           ("", "DS-2", ["no_open_stage", "no_open_stage", ""], "sanity_short", True, True, [], [], None)))
 
 
 def _part_maa_config_unreachable_and_master():

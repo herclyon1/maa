@@ -960,76 +960,56 @@ def _part_preaudit_p2_p3():
 
 
 def _part_maa_zero_fight_makeup_1207():
-    """2026-12-07 根治：MAA 正常退出但理智作战 0 刷（3 种说法）且关卡当前可达时，
-    makeup.candidates() 直接从今日账本产出补跑候选，关机前自动补刷 1 次；
-    理智不足、活动过期/不可达、已补过、调试模式、已有后续正常刷关均绝不误补。"""
+    """今天最后一趟明日方舟正常收尾却一仗没打（账本 fight_state 属 ZERO_FIGHT）、关卡现在走得到：
+    补跑候选，派跑前把活动关导航再补一遍，跑的是整个 MAA；理智不够、走不到、补过了、调试模式、
+    后面又打过、同一轮前面失败那趟打过仗、旧账本没有 fight_state 的都不补。"""
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import makeup, modes, stagegate
+    from ark_relay.features import makeup, modes, outcome, stagegate
     now = datetime(2026, 12, 7, 21, 50, tzinfo=SERVER_TZ)
     day = "2026-12-07"
 
-    def _mk_eng(rows, *, verdict=stagegate.YES, debug=False, already_attempted=False):
+    def _mk_eng(rows, *, debug=False, already_attempted=False):
         root = tmpdir("mzf-")
         sd = root / "state"; sd.mkdir()
-        am = root / "automas"; (am / "config").mkdir(parents=True)
-        maa = root / "maa"; maa.mkdir()
         if debug:
             modes.set_debug(sd, cycles=1, now=now)
         if already_attempted:
             makeup._put(sd, day, {}, "MAA", {"result": makeup.OK, "dispatched_at": now.isoformat()})
-        dispatched = []
-        eng = types.SimpleNamespace(
-            _pending={},
-            cfg=types.SimpleNamespace(state_dir=sd, automas_dir=am, maa_dir=maa),
+        return types.SimpleNamespace(
+            _pending={}, cfg=types.SimpleNamespace(state_dir=sd, automas_dir=root / "automas", maa_dir=root / "maa"),
             state=types.SimpleNamespace(read_ledger=lambda d: list(rows) if d == day else []),
-            notifier=None,
-            scripts_running=lambda: False,
-            _active_tasks=lambda: [],
-        )
-        return eng, dispatched, verdict
+            notifier=None, scripts_running=lambda: False, _active_tasks=lambda: [])
 
-    def _row(rid, inc, *, started="2026-12-07T21:30:32+08:00", raw=None):
-        return {"run_id": rid, "script": "MAA", "user": "u1", "ok": True,
-                "started": started, "incomplete": inc, "raw": dict(raw or {})}
+    def _row(rid, fs, *, started="2026-12-07T21:30:32+08:00", ok=True, inc="", **raw):
+        return {"run_id": rid, "script": "MAA", "user": "u1", "ok": ok, "started": started, "incomplete": inc,
+                "raw": {**({"fight_state": fs} if fs else {}), **raw}}
 
-    # 3 种 outcome.py:1352-1355 未刷任何关卡文案均命中候选且 bypass maa_work_done
-    three_msgs = [
-        "· 理智作战实际刷了关：理智作战未刷任何关卡（理智任务 关卡计划内没有当日开放的关卡，关卡 DS-2）",
-        "· 理智作战实际刷了关：理智作战未刷任何关卡（Fight 任务未执行）",
-        "· 理智作战实际刷了关：理智作战未刷任何关卡（花费 0 理智，未进入战斗）",
-    ]
-    three_hits = []
-    for i, msg in enumerate(three_msgs):
-        eng, _, _ = _mk_eng([_row(f"r{i}", msg, raw={"fight_count": 0, "sanity_spent": 0, "stages": []})])
-        with _swap(stagegate, run_verdict=lambda *a, **k: (stagegate.YES, "DS-2", "")):
-            cands = makeup.candidates(eng, now)
-            w = makeup.waiting(eng, now)
-            dispatched = []
-            with _swap(makeup, _dispatch=lambda sc: (dispatched.append(sc) or True, "ok"), _blocked=lambda e, n: ""):
-                ran = makeup.maybe_run(eng, now)
-            three_hits.append((len(cands), w, ran, dispatched, makeup.read_marker(eng.cfg.state_dir, day).get("MAA", {}).get("tasks")))
+    def _go(eng, verdict=stagegate.YES):
+        healed, sent = [], []
+        with _swap(stagegate, run_verdict=lambda *a, **k: (verdict, "DS-2", ""),
+                   heal_planned_stages=lambda *a, **k: healed.append(k.get("sync_remote", False))), \
+             _swap(makeup, _dispatch=lambda sc: (sent.append(sc) or True, "ok"), _blocked=lambda e, n: ""):
+            n = len(makeup.candidates(eng, now))
+            ran = makeup.maybe_run(eng, now)
+            ent = makeup.read_marker(eng.cfg.state_dir, day).get("MAA", {})
+            return n, ran, sent, ent.get("tasks"), ent.get("note", ""), healed[-1:], len(makeup.candidates(eng, now))
 
-    # 4 种不应触发补跑的负例：理智不足、活动过期/verdict NO、已补过、调试模式、后续已有正常刷关
-    eng_short, _, _ = _mk_eng([_row("rs", three_msgs[0], raw={"maa_sanity_short": {"have": 5, "cost": 18}})])
-    eng_exp, _, _ = _mk_eng([_row("re", three_msgs[0], raw={"fight_count": 0})])
-    eng_att, _, _ = _mk_eng([_row("ra", three_msgs[0], raw={"fight_count": 0})], already_attempted=True)
-    eng_dbg, _, _ = _mk_eng([_row("rd", three_msgs[0], raw={"fight_count": 0})], debug=True)
-    eng_healed, _, _ = _mk_eng([
-        _row("r0", three_msgs[0], started="2026-12-07T21:30:32+08:00", raw={"fight_count": 0}),
-        _row("r1", "", started="2026-12-07T22:05:00+08:00", raw={"fight_count": 10, "sanity_spent": 90, "stages": ["DS-2"]}),
-    ])
-    with _swap(stagegate, run_verdict=lambda *a, **k: (stagegate.YES, "DS-2", "")):
-        neg_short = len(makeup.candidates(eng_short, now))
-        neg_att = len(makeup.candidates(eng_att, now))
-        neg_dbg = len(makeup.candidates(eng_dbg, now))
-        neg_healed = len(makeup.candidates(eng_healed, now))
-    with _swap(stagegate, run_verdict=lambda *a, **k: (stagegate.NO, "DS-2", "已结束")):
-        neg_exp = len(makeup.candidates(eng_exp, now))
-
-    check("MAA 0 刷账本候选：3 种文案均自动补跑且 5 种负例零误补",
-          (three_hits, (neg_short, neg_exp, neg_att, neg_dbg, neg_healed)),
-          ([(1, ["MAA"], True, ["MAA"], ["补刷漏掉的理智作战"])] * 3, (0, 0, 0, 0, 0)))
-
+    hits = [_go(_mk_eng([_row("r0", fs, fight_count=0)])) for fs in sorted(outcome.ZERO_FIGHT)]
+    no = [_go(_mk_eng(rows, **kw), v)[:3] for rows, kw, v in (
+        ([_row("rs", outcome.SANITY_SHORT, maa_sanity_short={"have": 5, "cost": 18})], {}, stagegate.YES),
+        ([_row("re", outcome.NO_OPEN_STAGE, fight_count=0)], {}, stagegate.NO),
+        ([_row("ra", outcome.NOT_FOUGHT, fight_count=0)], {"already_attempted": True}, stagegate.YES),
+        ([_row("r0", outcome.NOT_FOUGHT, fight_count=0),
+          _row("r1", outcome.FOUGHT, started="2026-12-07T22:05:00+08:00", fight_count=10, sanity_spent=90, stages=["DS-2"])], {}, stagegate.YES),
+        ([_row("rx", "", inc="· 理智作战实际刷了关：理智作战未刷任何关卡（Fight 任务未执行）", fight_count=0)], {}, stagegate.YES),
+        ([_row("rh", outcome.NOT_FOUGHT, fight_count=0, hand_started=True)], {}, stagegate.YES))]
+    dbg = _go(_mk_eng([_row("rd", outcome.NOT_FOUGHT, fight_count=0)], debug=True))
+    fought_before = _go(_mk_eng([_row("f0", "", started="2026-12-07T21:10:00+08:00", ok=False, sanity_spent=30, fight_count=5),
+                                 _row("f1", outcome.NOT_FOUGHT, fight_count=0)]))
+    check("MAA round booked OK that fought nothing: made up once (whole MAA, stages healed first); the rest never",
+          (hits, no, dbg[:3] + (dbg[4], dbg[6]), fought_before[:3] + (fought_before[4][:13],)),
+          ([(1, True, ["MAA"], ["整个 MAA"], "", [True], 0)] * 2, [(0, False, [])] * 6,
+           (1, False, [], "不补跑：调试模式开着", 0), (1, False, [], "不补跑：这一轮已经开始干活")))
 
 if __name__ == "__main__":
     sys.exit(run_parts([

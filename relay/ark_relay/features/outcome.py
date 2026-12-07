@@ -30,7 +30,7 @@ import threading
 import xml.etree.ElementTree as ET
 from ark_relay.core import config, texts
 from ark_relay.core.wuwa_tables import wuwa_forgery, wuwa_tacet
-from ark_relay.features import collector_maaend, weeklyboss
+from ark_relay.features import collector_maa, collector_maaend, weeklyboss
 
 PO_REL = Path("data") / "apps" / "ok-ww" / "working" / "i18n" / "zh_CN" / "LC_MESSAGES" / "ok.po"
 # OK-WW's Qt catalog: on the machine only the working copy exists (checked 12-05).
@@ -1315,6 +1315,37 @@ def _closedown_after_all_done(text: str) -> bool:
     return start > 0 and "AllTasksCompleted" in text[:start]
 
 
+# 理智作战这一趟的结论（fight_state）。handle 把它写进账本 raw["fight_state"]，maa_checks、makeup 只读它，
+# 中文只在推送那一刻按它渲染。
+FOUGHT, SANITY_SHORT, NO_OPEN_STAGE, REJECTED, NOT_FOUGHT = "fought", "sanity_short", "no_open_stage", "rejected", "not_fought"
+# 一仗没打、关卡走得到时再跑一遍不会多花理智的两种（makeup 补跑候选）
+ZERO_FIGHT = frozenset({NO_OPEN_STAGE, NOT_FOUGHT})
+
+
+def fight_state(text: str, raw: dict | None, expect_fight: bool | None) -> str:
+    """这一趟理智作战的结论；'' 是这一趟不归理智作战管（开关关着、剿灭，或设置读不到、日志里也没打理智作战）。
+
+    只认日志结构和采集出的字段，不认提示措辞：打过的证据（collector_maa.work_evidence）、
+    理智不够一次（maa_sanity_short）、挑关挑出 null（collector_maa 写的 fight_unopen）、
+    MAA 不接受配置（maa_config_rejected）；都不是就是一仗没打。
+    """
+    raw = raw or {}
+    if raw.get("annihilation") or expect_fight is False:
+        return ""
+    text = _one_run_only(text)
+    unopen = raw.get("fight_unopen") is not None
+    if expect_fight is None and not unopen and not (
+            "fight_count" in raw and any(k == "Start" and c == "Fight" for k, c in _MAA_CHAIN.findall(text))):
+        return ""
+    if collector_maa.work_evidence(raw):
+        return FOUGHT
+    if raw.get("maa_sanity_short") or maa_sanity_short(text):
+        return SANITY_SHORT
+    if unopen:
+        return NO_OPEN_STAGE
+    return REJECTED if raw.get("maa_config_rejected") else NOT_FOUGHT
+
+
 def maa_checks(text: str, *, raw: dict | None = None, expect_fight: bool | None = None,
                stage: str = "") -> list[Check]:
     """Verify one MAA run. `text` is the asst.log within that run's time window."""
@@ -1340,19 +1371,17 @@ def maa_checks(text: str, *, raw: dict | None = None, expect_fight: bool | None 
         Check("每一项都做到了结尾", not dangling, "" if not dangling else "开了没收尾：" + "、".join(sorted(dangling))),
         Check("没有哪一项报错或被中止", not bad, "" if not bad else "、".join(sorted(set(bad)))),
     ]
-    if raw is not None and not raw.get("annihilation"):
-        rejected_str = str(raw.get("maa_config_rejected") or "").strip()
-        should_fight = (expect_fight is True) or (expect_fight is None and (
-            (started.get("Fight", 0) > 0 and "fight_count" in raw) or "关卡计划内没有当日开放的关卡" in rejected_str))
-        if should_fight:
-            if any(raw.get(k) for k in ("sanity_spent", "fight_count", "stages", "run_times")):
-                out.append(Check("理智作战实际刷了关", True, ""))
-            elif not (raw.get("maa_sanity_short") or maa_sanity_short(text)):
-                stage_note = f"（当前设的关卡是 {stage}）" if stage else ""
-                detail = (f"理智作战未刷任何关卡（{rejected_str}）" if rejected_str
-                          else f"理智作战开关开着{stage_note}，但这一轮没有执行理智作战任务、消耗 0 理智" if "Fight" not in started
-                          else f"理智作战开关开着{stage_note}，但消耗 0 理智、未进任何关卡（活动关已过期或没能进入关卡）")
-                out.append(Check("理智作战实际刷了关", False, detail))
+    fs = fight_state(text, raw, expect_fight) if raw is not None else ""
+    if fs == FOUGHT:
+        out.append(Check("理智作战实际刷了关", True, ""))
+    elif fs in (NO_OPEN_STAGE, REJECTED, NOT_FOUGHT):
+        stage_note = f"（当前设的关卡是 {stage}）" if stage else ""
+        detail = (f"理智作战未刷任何关卡（关卡计划内没有当日开放的关卡：{raw['fight_unopen'] or stage or '当前关'}）"
+                  if fs == NO_OPEN_STAGE
+                  else f"理智作战未刷任何关卡（{raw['maa_config_rejected']}）" if fs == REJECTED
+                  else f"理智作战开关开着{stage_note}，但这一轮没有执行理智作战任务、消耗 0 理智" if "Fight" not in started
+                  else f"理智作战开关开着{stage_note}，但消耗 0 理智、未进任何关卡（活动关已过期或没能进入关卡）")
+        out.append(Check("理智作战实际刷了关", False, detail))
     return out
 
 
