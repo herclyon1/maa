@@ -353,7 +353,21 @@ on the group order) is appended to `state/alerts/<Beijing YYYYMMDD>.jsonl` and t
 whole day file is PUT, privately, to the evidence bucket as
 `alerts/<Beijing YYYYMMDD>.jsonl` (`notify.py`). One JSON object per line with
 exactly `ts` (Beijing time, `YYYY-MM-DD HH:MM:SS`, computed from UTC), `game`,
-`title`, `text`, `version`, `evidence_run`; empty string when unknown. This is
+`title`, `text`, `version`, `evidence_run`, `channel` (empty string when unknown),
+then since 2026-12-07 `class`, `hold`, `fault_id` (`errwatch.FIELDS`):
+
+- `class`: `fault` (something broke, someone has to act), `notice` (someone should
+  know and may act, the machine is not held) or `info` (a heads-up only, not a fault).
+  `notify._HOLD_EXEMPT` is the one table of non-fault alarm titles; everything else
+  sent with `alert=True`, and every errwatch push, is `fault`. `send_group` heads-ups
+  (banners, gacha, the activity top-up) are `info`.
+- `hold`: this alarm holds the machine (alarm_hold). False for `notice`/`info` and for
+  an errwatch fault logged with `errwatch.no_hold()`.
+- `fault_id`: 12 hex chars, the same for the same kind of fault (errwatch: the
+  signatures of the records in the push; otherwise the title with numbers, paths and
+  ids blanked). The Mac dedupes on it instead of the first words of the text.
+
+A reader meeting an older row without these three treats it as `fault`, held. This is
 not a notification: nothing is pushed for it, and a COS failure is one WARNING
 in relay.log; the next alarm or the next boot sends the day again.
 

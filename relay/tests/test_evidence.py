@@ -674,7 +674,7 @@ def _part_archive_relay_and_held_evidence():  # noqa: C901
     tool = importlib.util.module_from_spec(spec); spec.loader.exec_module(tool)
     tr = techlog.path_for("2026-10-11", dr).read_text(encoding="utf-8"); tr2 = tr + "\n" + tool.handled_line("R-20261011-1750-2", "abc1234") + "\n"
     sd_ew = TMP / "b" / "state"; sd_ew.mkdir(parents=True)
-    n_ew = SimpleNamespace(channels=(), sent=[], send=lambda t, b, *, alert=False, daily=False: n_ew.sent.append((t, b)) or [])
+    n_ew = SimpleNamespace(channels=(), sent=[], send=lambda t, b, *, alert=False, daily=False, **_kw: n_ew.sent.append((t, b)) or [])
     h_ew = errwatch.ErrorKindAlert(n_ew, state_dir=sd_ew, known={}, pace=0, retry=(0.05,))
     undo_ew = _grabbing(logging.getLogger(errwatch.ARK), h_ew, logging.INFO)
     try: lg = logging.getLogger("ark.test_evidence"); lg.warning("手机通道断了 20 秒，已重新连上"); lg.warning("这个没好"); h_ew.drain(5.0)

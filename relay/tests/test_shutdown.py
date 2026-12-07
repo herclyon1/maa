@@ -869,7 +869,7 @@ def _part_skip_queues_receipts_and_wording():
                                [mas_script("s1", "MaaConfig", {"Info": {"Name": "arknights", "Path": "D:\\MAA"}}, users=[("u1", {"Info": {"Name": "arknights"}})])], shutdown=False)
     sent_s = []
     class _FN(Notifier):
-        def send(self, title, body, *, alert=False, daily=False): sent_s.append((title, alert)); return []
+        def send(self, title, body, *, alert=False, daily=False, **_kw): sent_s.append((title, alert)); return []
     at11 = lambda h, m: datetime(2026, 11, 1, h, m, 45, tzinfo=SERVER_TZ); cfg_s = Config()
     ES = eng_mod.Engine(cfg_s, source=None, state=State(cfg_s.state_dir), notifier=_FN(cfg_s)); ES._boot_time = lambda n: at11(8, 0)
     ES._check_missed_runs(at11(22, 3)); n_ctrl = len(sent_s); sent_s.clear(); ES._missed_alerted.clear(); ES.state.store.pop("marks", "alerted:2026-11-01")

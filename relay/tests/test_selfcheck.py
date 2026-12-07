@@ -372,7 +372,7 @@ def _part_selfcheck_one_push():
         def __init__(self, errs=()):
             self.sent, self._errs = [], list(errs)
 
-        def send(self, title, body, *, alert=False, daily=False):
+        def send(self, title, body, *, alert=False, daily=False, **_kw):
             self.sent.append(title)
             return self._errs
 

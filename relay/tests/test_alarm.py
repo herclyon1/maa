@@ -201,7 +201,7 @@ def _part_first_error_alert():  # noqa: C901
         """Records what reached the group; `fail` > 0 refuses that many sends first."""
         def __init__(self, fail=0):
             self.sent, self.fail, self.tries = [], fail, 0
-        def send(self, title, body, *, alert=False, daily=False):
+        def send(self, title, body, *, alert=False, daily=False, **_kw):
             self.tries += 1
             if self.fail:
                 self.fail -= 1
@@ -377,10 +377,10 @@ def _part_first_error_alert():  # noqa: C901
             def __init__(self, fail=0):
                 super().__init__(fail)
                 self.via = []
-            def send_group(self, title, body):
+            def send_group(self, title, body, **_kw):
                 self.via.append("group")
                 return _Notifier.send(self, title, body, alert=True)
-            def send(self, title, body, *, alert=False, daily=False):
+            def send(self, title, body, *, alert=False, daily=False, **_kw):
                 self.via.append("send")
                 return _Notifier.send(self, title, body, alert=alert)
         def until(word):
@@ -409,6 +409,22 @@ def _part_first_error_alert():  # noqa: C901
         n.fail = 0
         _wait(n, 1)
         check("老路送到了就放下", (len(n.sent), h.pending()), (1, []))
+        # 报警协议：errwatch 推的是故障；标了 no_hold 的不留机；同一种故障换了数字也是同一个 fault_id。
+        class _Kind(_Notifier):
+            channels = ["企业微信机器人"]
+            def __init__(self):
+                super().__init__(0)
+                self.kinds = []
+            def send_group(self, title, body, **kw):
+                self.kinds.append(kw.get("kind"))
+                return _Notifier.send(self, title, body, alert=True)
+        n, h = fresh(TMP / "kind", retry=(0.05,), n=_Kind())
+        eng.warning("第 3 次读不到", extra=errwatch.no_hold()); _wait(n, 1)
+        eng.warning("第 7 次读不到"); _wait(n, 2)
+        check("errwatch kind: fault, no_hold → hold False, same fault_id",
+              ([k["cls"] for k in n.kinds], [k["hold"] for k in n.kinds], n.kinds[0]["fid"] == n.kinds[1]["fid"]),
+              (["fault", "fault"], [False, True], True))
+        drop(h)
         class _Fell(_Notifier):
             def went_to_group(self):
                 return False
@@ -417,7 +433,7 @@ def _part_first_error_alert():  # noqa: C901
     def section_6():
         print("\n[推送途中自己记的 WARNING / ERROR 不回到这里]")
         class _LoudNotifier(_Notifier):
-            def send(self, title, body, *, alert=False, daily=False):
+            def send(self, title, body, *, alert=False, daily=False, **_kw):
                 super().send(title, body, alert=alert)
                 notify_mod.log.error("通知一条渠道都没送到：x ｜ 标题：%s", title)
                 notify_mod.log.warning("企业微信机器人推送失败: x")
@@ -580,7 +596,7 @@ def _part_first_error_alert():  # noqa: C901
     def section_drain():
         print("\n[关机前送着、硬杀前 drain：送完的落盘，开机不再重发]")
         class _Slow(_Notifier):
-            def send(self, title, body, *, alert=False, daily=False):
+            def send(self, title, body, *, alert=False, daily=False, **_kw):
                 time.sleep(0.2)
                 return super().send(title, body, alert=alert, daily=daily)
         D = TMP / "drain"
@@ -1231,7 +1247,7 @@ def _part_alertlog_main():
     r = alertlog.row(texts.ROUND_INCOMPLETE, WW_BODY, "20261005153900", now=at)
     r3 = alertlog.row(texts.unresolved("终末地", "早班"), END_BODY, "v", now=at)
     for label, got, want in (
-            ("字段", list(r), ["ts", "game", "title", "text", "version", "evidence_run", "channel"]),
+            ("字段", list(r), ["ts", "game", "title", "text", "version", "evidence_run", "channel", "class", "hold", "fault_id"]),
             ("北京时间", r["ts"], "2026-10-05 22:39:00"), ("鸣潮认得出", r["game"], "鸣潮"),
             ("运行编号", r["evidence_run"], "2026-10-05/wuwa/OK-WW-05-39-25"),
             ("正文原样（含换行）", r["text"], WW_BODY), ("版本", r["version"], "20261005153900"),
@@ -1357,6 +1373,7 @@ def _part_alertlog_channel():
     """The alarm copy (alertlog row) names the channel that actually delivered it."""
     TMP = tmpdir()
     _env(TMP, cos=True, ARK_ALERT_PUSH_URL="")
+    from ark_relay.core import notify, texts
     from ark_relay.core.config import Config
     from ark_relay.features import errwatch as alertlog
     def alert_rows(state_dir, day8):
@@ -1395,7 +1412,20 @@ def _part_alertlog_channel():
     n.send_group("📣 明天开卡池", "正文")
     check("channel", [r.get("channel") for r in rows(n)], ["企业微信机器人"])
     check("row() default", alertlog.row("t", "x").get("channel"), "")
-    check("FIELDS ends with channel", alertlog.FIELDS[-1], "channel")
+    check("FIELDS: the 7 old ones, then class / hold / fault_id", alertlog.FIELDS[6:], ("channel", "class", "hold", "fault_id"))
+
+    print("\n[报警协议 class / hold / fault_id：Mac 只认字段]")
+    n = build("proto")
+    n.send("⚠️ 出错了 3 次", "正文", alert=True); n.send("⚠️ 出错了 5 次", "正文", alert=True)
+    n.send(texts.ACTIVITY_TOPUP, "正文", alert=True); n.send(texts.cant_enter("MaaEnd"), "正文", alert=True)
+    n.send_group("📣 明天开卡池", "正文")
+    n.send_group(texts.RELAY_ERROR, "正文", kind={"cls": "fault", "hold": False, "fid": alertlog.fault_id("a|b", "a|b")})
+    got = rows(n)
+    check("class per channel and table", [r["class"] for r in got], ["fault", "fault", "info", "notice", "info", "fault"])
+    check("hold only on faults that hold", [r["hold"] for r in got], [True, True, False, False, False, False])
+    check("same alarm, other numbers: one fault_id", (got[0]["fault_id"] == got[1]["fault_id"], len(got[0]["fault_id"])), (True, 12))
+    check("errwatch fault_id: the batch's signatures, deduped", got[5]["fault_id"], alertlog.fault_id("a|b"))
+    check("is_hold_exempt reads the same table", [notify.is_hold_exempt(r["title"]) for r in got[:4]], [False, False, True, True])
     print("\n[a day file with a pre-channel machine row still reads and merges]")
     old = (fx_dir(Path(__file__), "fixtures") / "alerts-20261013-old-row.jsonl").read_bytes()
     check("fixture row has no channel field", "channel" in json.loads(old), False)
@@ -1925,7 +1955,7 @@ def _part_manual_stop_backfill():
     _stub_report(report)
     from _fakes import Notes as _N
     class Notes(_N):
-        def send_group(self, title, body):
+        def send_group(self, title, body, **_kw):
             return []
     def at(d, hh, mm, ss=0):
         return datetime(2026, 9, d, hh, mm, ss, tzinfo=SERVER_TZ)

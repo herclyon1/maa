@@ -372,7 +372,7 @@ def _part_maa_start_watchdog():
             self.dog = W.Watchdog(self, self.dir, now=lambda: self.clock, snapshot=lambda: self.snap, processes=lambda: self.procs,
                                   kill=lambda p, im: (self.kills.append((p, im)), self.kill_result)[1], active=True, emu_io=None)
             if state: self.dog.state_dir = self.dir / "state"; self.dog.state_dir.mkdir()
-        def send(self, t, b, alert=False): self.sent.append((t, b, alert)); return []
+        def send(self, t, b, alert=False, **_kw): self.sent.append((t, b, alert)); return []
         def write(self, txt):
             with self.log.open("ab") as fh: fh.write(txt.encode("utf-8"))
         def at(self, t): self.clock = t; return self.dog.tick()

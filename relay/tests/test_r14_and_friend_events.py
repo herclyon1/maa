@@ -54,7 +54,7 @@ class _FakeNotifier:
         self.sent_msgs: list[tuple[str, str]] = []
         self.sent_alerts: list[bool] = []
 
-    def send_group(self, title: str, body: str) -> list[str]:
+    def send_group(self, title: str, body: str, **_kw) -> list[str]:
         if self.fail_group:
             return ["模拟群机器人失败"]
         self.group_msgs.append((title, body))

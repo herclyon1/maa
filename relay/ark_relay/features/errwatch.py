@@ -36,7 +36,9 @@ _log_alertlog = logging.getLogger("ark.alertlog")
 
 BEIJING = timezone(timedelta(hours=8))
 PREFIX = "alerts"
-FIELDS = ("ts", "game", "title", "text", "version", "evidence_run", "channel")
+# 报警协议：前 7 个是老字段；class / hold / fault_id 是 12-07 加的（notify.alarm_class 的说明），
+# 老行没有它们，读的一方按故障、留机处理。
+FIELDS = ("ts", "game", "title", "text", "version", "evidence_run", "channel", "class", "hold", "fault_id")
 TIMEOUT = 15
 KEEP_DAYS = 7          # local day files kept once they are on COS
 _DAY = re.compile(r"^\d{8}$")
@@ -65,8 +67,20 @@ def key_for(day: str) -> str:
     return f"{PREFIX}/{day}.jsonl"
 
 
+def notify_hold_exempt(title: str) -> bool:
+    from ark_relay.core.notify import is_hold_exempt  # noqa: PLC0415 - notify imports this module
+    return is_hold_exempt(title)
+
+
+def fault_id(*sigs: str) -> str:
+    """同一种故障的稳定编号：签名（signature，变的部分已抹掉）去重排序后取哈希前 12 位。
+    Mac 按它查重，不再拿正文前几十个字去猜是不是同一个故障。"""
+    import hashlib  # noqa: PLC0415
+    return hashlib.sha1("\n".join(sorted(set(sigs))).encode("utf-8")).hexdigest()[:12]
+
+
 def row(title: str, text: str, version: str = "", now: "datetime | None" = None,
-        channel: str = "") -> dict:
+        channel: str = "", *, cls: str = "fault", hold: bool = True, fid: str = "") -> dict:
     game = ""
     for part in (title, text):
         found = [g for g, rx in _GAMES if rx.search(part or "")]
@@ -77,7 +91,8 @@ def row(title: str, text: str, version: str = "", now: "datetime | None" = None,
     return {"ts": beijing(now).strftime("%Y-%m-%d %H:%M:%S"),
             "game": game, "title": str(title or ""), "text": str(text or ""),
             "version": str(version or ""), "evidence_run": "/".join(m.groups()) if m else "",
-            "channel": str(channel or "")}
+            "channel": str(channel or ""), "class": cls, "hold": bool(hold),
+            "fault_id": fid or fault_id(signature("alarm", str(title or "")))}
 
 
 class AlertLog:
@@ -128,9 +143,9 @@ class AlertLog:
         return {"seeded": has_local, "synced": -1}
 
     def record(self, title: str, text: str, version: str = "", now: "datetime | None" = None,
-               channel: str = "") -> str:
-        """Append one line to the day file; returns the Beijing day 'YYYYMMDD'."""
-        entry = row(title, text, version, now, channel)
+               channel: str = "", **kind) -> str:
+        """Append one line to the day file; returns the Beijing day 'YYYYMMDD'. `kind`: row's cls/hold/fid."""
+        entry = row(title, text, version, now, channel, **kind)
         day = entry["ts"][:10].replace("-", "")
         line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
         with self._lock:
@@ -231,9 +246,9 @@ class AlertLog:
         return t
 
     def copy(self, title: str, text: str, version: str = "", now: "datetime | None" = None,
-             channel: str = ""):
+             channel: str = "", **kind):
         """Keep the line, then send the day to COS on a thread. -> that thread or None."""
-        self.record(title, text, version, now, channel)
+        self.record(title, text, version, now, channel, **kind)
         return self.flush_async()
 
 
@@ -651,6 +666,7 @@ class ErrorKindAlert(logging.Handler):
         item = self._item(record, sig, stamp)
         if not count_only:
             self._tls.pending_title = None if getattr(record, NO_HOLD, False) else item["title"]
+            item["hold"] = not getattr(record, NO_HOLD, False)
         with self._cv:
             if not count_only:
                 backed = self._refused or len(self._queue) - self._inflight >= BACKLOG
@@ -721,12 +737,15 @@ class ErrorKindAlert(logging.Handler):
                     # On the push thread: this line is never pushed itself; the push carries the fact.
                     log.info("证据上传失败：%s", "；".join(str(e) for e in errors))
                     body += "\n" + texts.EVIDENCE_UPLOAD_FAILED
+            # 报警协议字段：errwatch 推的都是故障；整批都标了不留机（NO_HOLD）或标题本身免留机才不留机。
+            kind = {"cls": "fault", "fid": fault_id(*(str(x.get("sig") or "") for x in batch)),
+                    "hold": any(x.get("hold", True) for x in batch) and not notify_hold_exempt(title)}
             try:
                 group = getattr(self._notifier, "send_group", None)
                 if group is not None and ROBOT in (getattr(self._notifier, "channels", None) or ()) and waited < self._fallback_after:
-                    errs = group(title, body)
+                    errs = group(title, body, kind=kind)
                 else:
-                    errs = self._notifier.send(title, body, alert=True)
+                    errs = self._notifier.send(title, body, alert=True, kind=kind)
             except Exception as exc:  # noqa: BLE001 - kept queued, tried again
                 errs = [f"{type(exc).__name__}: {exc}"]
             with self._cv:

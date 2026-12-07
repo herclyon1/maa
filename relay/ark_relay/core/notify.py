@@ -24,20 +24,35 @@ from ark_relay.core.config import Config, SERVER_TZ
 
 log = logging.getLogger("ark.notify")
 
-_HOLD_EXEMPT_PREFIXES = (
-    texts.SHUTDOWN_CANCELLED,
-    "⚠️ 明日方舟理智不够",
-    texts.CONFIG_FAILED,
-    texts.ALARM_HOLD_EXPIRED,
-    texts.ALARM_SHUTDOWN_ABORTED,
-    texts.ALARM_EARLY_SHUTDOWN,
-    "🔁 鸣潮早班活跃没满",
+# 报警协议的 class 字段（随每条群报警抄给 COS 和 Mac，Mac 只认字段不认标题）：
+#   fault  = 有东西坏了要人处理（默认；hold 字段说留不留机）；
+#   notice = 要人知道、可能要处理，但不留机；
+#   info   = 只通报，不算故障、不留机。
+# 这张表是「不留机」的唯一出处：不在表里的 alert=True 群报警都是 fault 并留机。
+_HOLD_EXEMPT: tuple[tuple[str, str], ...] = (
+    (texts.SHUTDOWN_CANCELLED, "notice"),
+    ("⚠️ 明日方舟理智不够", "notice"),
+    (texts.CONFIG_FAILED, "notice"),
+    (texts.ALARM_HOLD_EXPIRED, "info"),
+    (texts.ALARM_SHUTDOWN_ABORTED, "notice"),
+    (texts.ALARM_EARLY_SHUTDOWN, "notice"),
+    ("🔁 鸣潮早班活跃没满", "info"),
 )
 _NOTE_TLS = threading.local()
 
 
+def alarm_class(title: str) -> str:
+    """'fault' | 'notice' | 'info' of a group alarm sent with alert=True (表见上)."""
+    for prefix, cls in _HOLD_EXEMPT:
+        if title.startswith(prefix):
+            return cls
+    if title.startswith("⏸ ") and " 进不了游戏" in title:
+        return "notice"
+    return "fault"
+
+
 def is_hold_exempt(title: str) -> bool:
-    return title.startswith(_HOLD_EXEMPT_PREFIXES) or (title.startswith("⏸ ") and " 进不了游戏" in title)
+    return alarm_class(title) != "fault"
 
 _TIMEOUT = 20
 _RETRIES = 3
@@ -528,26 +543,29 @@ class Notifier:
             self._mac = for_config(self._cfg)
         return self._mac
 
-    def _copy_alarm(self, title: str, body: str, delivered: "list[str] | tuple" = ()) -> None:
+    def _copy_alarm(self, title: str, body: str, delivered: "list[str] | tuple" = (), *,
+                    kind: "dict | None" = None) -> None:
         """Keep a delivered group alarm in COS alerts/<day>.jsonl (alertlog.py) and
         POST the same row to the Mac (macpush.py).
 
         The network parts run on threads of their own; never raises. Only delivered
         alarms are copied: an undelivered one is retried by its caller every tick.
         One `now` for both, so the Mac gets the very row COS has. `delivered` (the
-        channels _fan_out reports as having taken it) becomes the row's channel."""
+        channels _fan_out reports as having taken it) becomes the row's channel.
+        `kind`：报警协议的 class / hold / fault_id（errwatch.row）。"""
         from datetime import datetime, timezone  # noqa: PLC0415
         now = datetime.now(timezone.utc)
         version = ""
         channel = "、".join(delivered)
+        kind = kind or {}
         try:
             version = str(self._store().get("versions", "code") or "")
-            self.alert_log().copy(title, body, version, now, channel)
+            self.alert_log().copy(title, body, version, now, channel, **kind)
         except Exception:   # the copy must never break the alarm path
             log.warning("报警没能抄一份到本地/COS", exc_info=True)
         try:
             from ark_relay.features import errwatch as alertlog  # noqa: PLC0415
-            self.mac_push().push(alertlog.row(title, body, version, now, channel))
+            self.mac_push().push(alertlog.row(title, body, version, now, channel, **kind))
         except Exception:   # nor may the push to the Mac
             log.warning("报警没能直送 Mac", exc_info=True)
 
@@ -674,7 +692,8 @@ class Notifier:
         log.info("🔒 硬锁中：微信推送没发（企业微信群/Server酱/企业微信应用）：%s", str(title)[:200])
         return True
 
-    def send(self, title: str, body: str, *, alert: bool = False, daily: bool = False) -> list[str]:
+    def send(self, title: str, body: str, *, alert: bool = False, daily: bool = False,
+             kind: "dict | None" = None) -> list[str]:
         """Returns failures only when the message reached nobody.
 
         An empty list means the caller may consider the message delivered and
@@ -707,7 +726,8 @@ class Notifier:
             return errs
         _say_delivered(route, delivered, title)
         if route == "group":
-            self._copy_alarm(title, body, delivered)
+            cls = alarm_class(title)
+            self._copy_alarm(title, body, delivered, kind=kind or {"cls": cls, "hold": cls == "fault"})
         if failed and not self._announcing:
             self._announce_outage(failed, delivered)
         elif failed:
@@ -715,12 +735,13 @@ class Notifier:
                 log.warning("%s推送失败: %s", name, err)
         return []
 
-    def send_group(self, title: str, body: str) -> list[str]:
+    def send_group(self, title: str, body: str, *, kind: "dict | None" = None) -> list[str]:
         """Send via the 企业微信 group robot only.
 
         The group gets a heads-up the day before a banner goes live; other
         notifications go to Server酱. So this does not go through `send()`: an info
         title routes to `_INFO_ORDER`, which is Server酱 only.
+        `kind`：抄给 COS/Mac 的报警协议字段；不给就是 info（预告、通报）。errwatch 推故障时给 fault。
         """
         if self._wechat_locked(title):
             return []
@@ -730,7 +751,7 @@ class Notifier:
         self._last.delivered = tuple(delivered)
         if delivered:
             _say_delivered("group", delivered, title)
-            self._copy_alarm(title, body, delivered)
+            self._copy_alarm(title, body, delivered, kind=kind or {"cls": "info", "hold": False})
             return []
         errs = [f"{n}: {e}" for n, e in failed.items()] or ["企业微信机器人没开"]
         log.error("群通知没送到：%s ｜ 标题：%s", "；".join(errs), title)
@@ -760,7 +781,7 @@ class Notifier:
             self._announcing = False
         if sent:
             _say_delivered("group", sent, title)
-            self._copy_alarm(title, "\n".join(lines), sent)
+            self._copy_alarm(title, "\n".join(lines), sent, kind={"cls": "fault", "hold": True})
         # The log line for each refusal. When the notice above reached the group
         # robot, errwatch does not push the line again (one fault, one push: this send).
         from ark_relay.features import errwatch  # noqa: PLC0415

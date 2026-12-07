@@ -87,11 +87,11 @@ class _ReportNotifier:
         self.groups: list = []
         self.broken = False
 
-    def send(self, title, body, *, alert=False, daily=False):
+    def send(self, title, body, *, alert=False, daily=False, **_kw):
         self.sent.append((title, body, alert, daily))
         return ["Server酱: 假装挂了"] if self.broken else []
 
-    def send_group(self, title, body):
+    def send_group(self, title, body, **_kw):
         self.groups.append((title, body))
         return []
 
@@ -1625,7 +1625,7 @@ def _part_engine_and_unsent():
 
     class _UN:
         def __init__(self): self.broken, self.sent = True, []
-        def send(self, t, b, *, alert=False, daily=False):
+        def send(self, t, b, *, alert=False, daily=False, **_kw):
             if self.broken or "第三条" in t:
                 return ["down"]
             self.sent.append(t)

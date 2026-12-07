@@ -219,7 +219,7 @@ def _part_boot_config_alarm():
             self.sent: list[tuple[str, str]] = []
             Recorder.made.append(self)
 
-        def send_group(self, title, body):
+        def send_group(self, title, body, **_kw):
             self.sent.append((title, body))
             return []
 

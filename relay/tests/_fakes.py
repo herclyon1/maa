@@ -151,7 +151,7 @@ class Pushes:
 
 class Refuses:
     """errwatch's notifier: the group refuses, so whatever it queues stays queued."""
-    def send_group(self, title, body):
+    def send_group(self, title, body, **_kw):
         return ["企业微信机器人：拒收"]
 
     def send(self, title, body, **kw):
@@ -227,7 +227,7 @@ class _Notifier:
     def __init__(self):
         self.sent = []
 
-    def send(self, title, body, *, alert=False, daily=False):
+    def send(self, title, body, *, alert=False, daily=False, **_kw):
         self.sent.append((title, body, alert))
         return []
 

@@ -83,7 +83,7 @@ def _caught(logger, level=logging.DEBUG):
 class _Notes:
     def __init__(self): self.sent = []
     def send(self, t, b="", **kw): self.sent.append((t, b, bool(kw.get("alert", False)))); return []
-    def send_group(self, t, b=""): self.sent.append((t, b, True)); return []
+    def send_group(self, t, b="", **_kw): self.sent.append((t, b, True)); return []
 
 
 def _quiet_handle():

@@ -146,7 +146,7 @@ def _make_eng(root: Path, am: Path, md: Path):
         def __init__(self):
             self.sent = []
 
-        def send(self, title, body, *, alert=False):
+        def send(self, title, body, *, alert=False, **_kw):
             self.sent.append((title, body, alert))
             return []
 

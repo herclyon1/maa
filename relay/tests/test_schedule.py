@@ -52,7 +52,7 @@ def _stub_pywin32():
 
 class _Notes:
     def __init__(self): self.sent, self.fail = [], False
-    def send(self, title, body, *, alert=False, daily=False):
+    def send(self, title, body, *, alert=False, daily=False, **_kw):
         if self.fail: return ["群机器人发送失败"]
         self.sent.append((title, body, alert)); return []
     def titles(self, part=""): return [t for t, _, _ in self.sent if part in t]

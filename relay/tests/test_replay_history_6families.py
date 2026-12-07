@@ -464,7 +464,7 @@ def _part_f6_alert_routing_and_zero_weakening():
     pushed = []
 
     class CapNotifier:
-        def send(self, title, body, *, alert=False, daily=False):
+        def send(self, title, body, *, alert=False, daily=False, **_kw):
             pushed.append((title, body, alert, daily))
             return []
 
