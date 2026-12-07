@@ -361,8 +361,8 @@ _OKWW_TASK_UNIFIED = {
     "ForgeryTask": ("刷体力", "凝素领域"),
     "TacetTask": ("刷体力", "无音区"),
     "NightmareNestTask": ("刷聚落", ""),
-    "FarmEchoTask": ("周本", "声骸/周本"),
-    "GardenTask": ("周本", "周常乐园"),
+    "FarmEchoTask": ("周本", "战歌重奏"),
+    "GardenTask": ("周常乐园", ""),
     "CultivationTask": ("刷体力", "养成副本"),
     "SimulationTask": ("刷体力", "模拟领域"),
 }
@@ -503,8 +503,35 @@ def _line_ts_before(text: str, pos: int) -> int:
     return 0
 
 
+def _okww_weekly_flags() -> tuple[bool, bool, int]:
+    """读取 OK-WW 母本 DailyTask.json / FarmEchoTask.json，返回 (有周常乐园, 有战歌重奏周本, 第几个周本)。"""
+    try:
+        d = master_config_dir(_env_path("ARK_AUTOMAS_DIR"), "DailyTask.json")
+        if d is None:
+            return (False, False, 0)
+        doc = json.loads((d / "DailyTask.json").read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            return (False, False, 0)
+        extras = doc.get("Additional Tasks to Run After Daily Task") or doc.get("Additional Tasks") or []
+        if not isinstance(extras, list):
+            extras = []
+        has_garden = any("Weekly Garden" in str(x) for x in extras)
+        has_weekly_boss = False
+        wb_idx = 0
+        if any("Farm 4C Echo" in str(x) for x in extras):
+            fe_p = d / "FarmEchoTask.json"
+            if fe_p.is_file():
+                fe = json.loads(fe_p.read_text(encoding="utf-8"))
+                if isinstance(fe, dict) and str(fe.get("Teleport to Boss") or "") == "Weekly Challenge":
+                    has_weekly_boss = True
+                    wb_idx = int(fe.get("Which Weekly Boss to Teleport") or 1)
+        return (has_garden, has_weekly_boss, wb_idx)
+    except Exception:  # noqa: BLE001
+        return (False, False, 0)
+
+
 def _okww_planned_steps() -> list[tuple[str, str]]:
-    """从 OK-WW 母本 DailyTask.json 安全读取统一大白话日常阶段 (主动作, 简短说明)。"""
+    """从 OK-WW 母本 DailyTask.json 按实际执行顺序读取统一大白话阶段（含周常乐园与战歌重奏周本）。"""
     try:
         d = master_config_dir(_env_path("ARK_AUTOMAS_DIR"), "DailyTask.json")
         if d is None:
@@ -521,10 +548,17 @@ def _okww_planned_steps() -> list[tuple[str, str]]:
         }
         if which in farm_map:
             out.append(farm_map[which])
-        extras = doc.get("Additional Tasks") or []
-        if isinstance(extras, list) and any("Nightmare Nest" in str(x) for x in extras):
+        extras = doc.get("Additional Tasks to Run After Daily Task") or doc.get("Additional Tasks") or []
+        if not isinstance(extras, list):
+            extras = []
+        if doc.get("Farm Nightmare Nest for Daily Echo") or any("Nightmare Nest" in str(x) for x in extras):
             out.append(("刷聚落", ""))
         out.append(("领奖励", ""))
+        has_garden, has_weekly_boss, wb_idx = _okww_weekly_flags()
+        if has_garden:
+            out.append(("周常乐园", ""))
+        if has_weekly_boss:
+            out.append(("周本", f"战歌重奏第 {wb_idx} 个" if wb_idx else "战歌重奏"))
         return out
     except Exception:  # noqa: BLE001
         return []
@@ -670,7 +704,7 @@ def _parse_live_step(script: str, log_text: str) -> dict:
         observed: list[dict] = []
         obs_idx: dict[str, int] = {}
         all_done = False
-        for line in lines[-400:]:
+        for line in lines[-2000:]:
             m = _RE_OKWW_LINE.match(line)
             if not m:
                 continue
@@ -715,6 +749,9 @@ def _parse_live_step(script: str, log_text: str) -> dict:
             else:
                 obs_idx[key] = len(observed)
                 observed.append({"title": title, "status": "done", "detail": detail, "at": ts})
+        # 一旦已经进到任意后续业务步骤，说明「启动登录」早在最开头就完成了（即使滚出日志窗口也绝不能排到末尾当待跑）
+        if observed and not any(it["title"] == "启动登录" for it in observed):
+            observed.insert(0, {"title": "启动登录", "status": "done", "detail": "", "at": 0})
         steps = []
         seen_titles = {it["title"] for it in observed}
         if observed:
@@ -835,12 +872,24 @@ def _script_from_procs(procs: list[str]) -> str:
 
 
 def _estimate_script_sec(state_dir, script: str, now_dt: datetime) -> int:
-    """按近 14 天账本成功记录中位数估算脚本耗时（秒）；终末地自动区分周一/四采集日。"""
-    gather_day = now_dt.weekday() in (0, 3) if script == "MaaEnd" else False
-    defaults = {"MAA": 480, "MaaEnd": 2400 if gather_day else 1200, "OK-WW": 900}
+    """按近 30 天账本成功记录中位数估算脚本耗时（秒）；自动区分终末地周一/四采集日、鸣潮周常日（周常乐园/周本）与方舟周一剿灭日。"""
+    if script == "MaaEnd":
+        special_day = now_dt.weekday() in (0, 3)
+    elif script == "OK-WW":
+        has_garden, has_wb, _ = _okww_weekly_flags()
+        special_day = has_garden or has_wb or (now_dt.weekday() == 0)
+    elif script == "MAA":
+        special_day = now_dt.weekday() == 0
+    else:
+        special_day = False
+    defaults = {
+        "MAA": 960 if special_day else 480,
+        "MaaEnd": 2400 if special_day else 1200,
+        "OK-WW": 2100 if special_day else 900,
+    }
     if not state_dir:
         return defaults.get(script, 600)
-    key = (str(state_dir), script, gather_day)
+    key = (str(state_dir), script, special_day)
     now_m = time.monotonic()
     with _LIVE_LOCK:
         hit = _EST_CACHE.get(key)
@@ -851,7 +900,7 @@ def _estimate_script_sec(state_dir, script: str, now_dt: datetime) -> int:
     try:
         from ark_relay.core.ledger import State, manual_stop  # noqa: PLC0415
         st = State(Path(state_dir))
-        for back in range(14):
+        for back in range(30):
             day = (now_dt - timedelta(days=back)).strftime("%Y-%m-%d")
             for e in st.read_ledger(day):
                 if e.get("script") != script or not e.get("ok") or manual_stop(e):
@@ -864,12 +913,29 @@ def _estimate_script_sec(state_dir, script: str, now_dt: datetime) -> int:
                 dur = (f_dt - s_dt).total_seconds()
                 if 60 <= dur <= 7200:
                     all_durs.append(dur)
-                    if script == "MaaEnd" and (s_dt.astimezone(SERVER_TZ).weekday() in (0, 3)) == gather_day:
-                        same_day.append(dur)
+                    wd = s_dt.astimezone(SERVER_TZ).weekday()
+                    if script == "MaaEnd":
+                        if (wd in (0, 3)) == special_day:
+                            same_day.append(dur)
+                    elif script == "OK-WW":
+                        e_steps = " ".join(str(x) for x in (e.get("steps") or []))
+                        is_weekly = (wd == 0) or ("周常乐园" in e_steps) or ("战歌重奏" in e_steps)
+                        if is_weekly == special_day:
+                            same_day.append(dur)
+                    elif script == "MAA":
+                        if (wd == 0) == special_day:
+                            same_day.append(dur)
     except Exception:  # noqa: BLE001 - 账本不可读时退回合理默认值
         pass
-    samples = same_day if len(same_day) >= 2 else all_durs
-    est = int(round(statistics.median(samples))) if samples else defaults.get(script, 600)
+    if same_day:
+        est = int(round(statistics.median(same_day)))
+    elif special_day and script == "OK-WW" and all_durs:
+        # 尚无历史周常样本时，在日常中位数上补周常乐园/周本增量，避免 15 分低估
+        has_garden, has_wb, _ = _okww_weekly_flags()
+        extra = (720 if has_garden else 0) + (300 if has_wb else 0) or 900
+        est = int(round(statistics.median(all_durs))) + extra
+    else:
+        est = int(round(statistics.median(all_durs))) if all_durs else defaults.get(script, 600)
     est = max(120, est)
     with _LIVE_LOCK:
         _EST_CACHE[key] = (now_m, est)
@@ -937,6 +1003,19 @@ def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | N
         shift_actual_copy = dict(_SHIFT_ACTUAL)
     est_sec = _estimate_script_sec(sd, script, now_dt)
     elapsed = max(0, now_i - started)
+    step_info = _parse_live_step(script, detail.get("log") or "")
+    # 若子步骤清单里仍有未跑完的耗时环节（如周常乐园/周本），确保预计总耗时不低于「已跑 + 剩余底限」
+    if step_info.get("steps"):
+        rem_floor = 0
+        for st_item in step_info["steps"]:
+            st_state = st_item.get("status")
+            st_title = str(st_item.get("title") or "")
+            if st_state == "pending":
+                rem_floor += 600 if st_title == "周常乐园" else (300 if st_title == "周本" else 120)
+            elif st_state == "running":
+                rem_floor += 300 if st_title == "周常乐园" else (180 if st_title == "周本" else 60)
+        if rem_floor > 0:
+            est_sec = max(est_sec, elapsed + rem_floor)
     pct = min(99, max(0, int(round(elapsed * 100.0 / est_sec))))
     left_sec = max(0, est_sec - elapsed)
     raw_segs = detail.get("raw_segments") or []
@@ -999,7 +1078,6 @@ def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | N
         out["q_total"] = int(detail["q_total"])
         if detail.get("q_next"):
             out["q_next"] = list(detail["q_next"])
-    step_info = _parse_live_step(script, detail.get("log") or "")
     if step_info.get("step"):
         out["step"] = step_info["step"]
         if step_info.get("step_idx"):

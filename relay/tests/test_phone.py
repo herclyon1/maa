@@ -1662,6 +1662,45 @@ def _part_skland_reuse_and_live_progress():
             [("刷体力", "done", "基质（源石研究园）"), ("基建", "running", "装备制造")]),
            ("MAA", 50, False, True, 1, True)))
 
+    # 回归 2026-12-07：周一鸣潮周常日，母本 Additional Tasks to Run After Daily Task 含周常乐园+周本，
+    # 即使启动登录滚出日志窗口也须置顶标已完成，待跑清单提前列周常乐园/周本，且周一预计用时不低估成日常 15 分
+    am_dir = tmpdir()
+    ok_cfg = am_dir / "data" / "okww_u" / "Default" / "ConfigFile"
+    ok_cfg.mkdir(parents=True)
+    (ok_cfg / "DailyTask.json").write_text(json.dumps({
+        "Which to Farm": "Forgery Challenge",
+        "Farm Nightmare Nest for Daily Echo": True,
+        "Additional Tasks to Run After Daily Task": [
+            "Auto Farm all Nightmare Nest", "Check Weekly Garden", "Teleport and Farm 4C Echo",
+        ],
+    }), encoding="utf-8")
+    (ok_cfg / "FarmEchoTask.json").write_text(json.dumps({
+        "Teleport to Boss": "Weekly Challenge", "Which Weekly Boss to Teleport": 1,
+    }), encoding="utf-8")
+    old_am = os.environ.get("ARK_AUTOMAS_DIR")
+    os.environ["ARK_AUTOMAS_DIR"] = str(am_dir)
+    try:
+        snapshot._EST_CACHE.clear()
+        mon_dt = datetime(2026, 12, 7, 9, 35, 30, tzinfo=SERVER_TZ)
+        mon_log = (
+            "2026-12-07 09:28:10,100 INFO TaskExecutor ForgeryTask:current_stamina 80\n"
+            "2026-12-07 09:33:05,200 INFO TaskExecutor NightmareNestTask:nightmare nest: 落渊南丘\n"
+            "2026-12-07 09:34:05,583 INFO TaskExecutor DailyTask:battle pass\n"
+            "2026-12-07 09:34:47,326 INFO TaskExecutor GardenTask:info_set current task garden_start_game\n"
+        )
+        mon_steps = snapshot._parse_live_step("OK-WW", mon_log)
+        mon_est = snapshot._estimate_script_sec(None, "OK-WW", mon_dt)
+        check("周一鸣潮周常清单与预计用时不低估且启动登录置顶完成",
+              ([(s["title"], s["status"]) for s in mon_steps["steps"]], mon_est >= 2100),
+              ([("启动登录", "done"), ("刷体力", "done"), ("刷聚落", "done"),
+                ("领奖励", "done"), ("周常乐园", "running"), ("周本", "pending")], True))
+    finally:
+        if old_am is None:
+            os.environ.pop("ARK_AUTOMAS_DIR", None)
+        else:
+            os.environ["ARK_AUTOMAS_DIR"] = old_am
+        snapshot._EST_CACHE.clear()
+
 
 if __name__ == "__main__":
     sys.exit(run_parts([
