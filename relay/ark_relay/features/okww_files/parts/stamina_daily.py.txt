@@ -470,6 +470,9 @@ def _install_hooks():
 
     @override(FarmEchoTask, "run")
     def run(self, retries=3):
+        if getattr(self, "_ark_weekly_already_ran", False) and _weekly(self) and not farming_echoes():
+            self.log_info("周本已在日常前优先执行过，末尾附加阶段不再重复")
+            return None
         self._ark_depth = getattr(self, "_ark_depth", 0) + 1
         outer = self._ark_depth == 1
         if outer:
@@ -538,6 +541,7 @@ def _install_hooks():
             self.log_info(f"周本：选等级页上重读 {_LEFT_REREADS} 次还没读到本周剩余次数，照常进本，这一趟不做回读核对。"
                           f"读到 {raw}")
         if now == 0:
+            self._ark_weekly_done = True
             self.log_info("本周周本次数已领满（0/3），不进本，跳过")
             try:
                 self.ensure_main(time_out=30)
@@ -712,15 +716,68 @@ def _install_hooks():
                 return _wrapped
             override(_stamina_cls, "use_stamina")(_wrap_use_stamina(_orig_use))
 
-    # -- 日常：每趟重置顶下线/已刷体力标记，并记下读到的日常进度供 #14 补刷体力使用 ---
+    # -- 日常：每趟重置顶下线/已刷体力标记；本周周本未结清时必先打周本，未完成禁刷日常体力 ---
     farm_called = {"ran": False}
+    weekly_stamina_block = {"blocked": False, "reason": ""}
     daily_run = DailyTask.run
 
     @override(DailyTask, "run")
     def daily(self):
         self._ark_kicked = False
         farm_called["ran"] = False
-        return daily_run(self)
+        weekly_stamina_block["blocked"] = False
+        weekly_stamina_block["reason"] = ""
+        add_tasks = (self.config.get("Additional Tasks to Run After Daily Task")
+                     or self.config.get("Additional Tasks") or [])
+        farm_task = None
+        if isinstance(add_tasks, list) and "Teleport and Farm 4C Echo" in add_tasks and not farming_echoes():
+            try:
+                farm_task = self.get_task_by_class(FarmEchoTask)
+            except Exception:
+                farm_task = None
+        if farm_task is None or not _weekly(farm_task):
+            return daily_run(self)
+        self.log_info("周本优先：本周战歌重奏未结清，先打周本再刷日常体力")
+        farm_task._ark_weekly_incomplete = None
+        farm_task._ark_weekly_done = False
+        farm_task._ark_weekly_laps = 0
+        farm_task._ark_weekly_left = None
+        farm_task._ark_weekly_already_ran = False
+        weekly_ok = True
+        weekly_err = ""
+        try:
+            self.run_task_by_class(FarmEchoTask)
+        except TaskDisabledException:
+            if not getattr(farm_task, "_ark_weekly_done", False):
+                raise
+        except Exception as exc:  # noqa: BLE001
+            weekly_ok = False
+            weekly_err = str(exc) or type(exc).__name__
+            self.log_error(f"周本优先执行未完成（{weekly_err}），按铁律禁止刷日常体力", exception=exc)
+            try:
+                self.ensure_main(time_out=120)
+            except TaskDisabledException:
+                raise
+            except Exception as em:  # noqa: BLE001
+                self.log_info(f"周本异常后回主界面失败（{em!r}）")
+        if weekly_ok:
+            inc = getattr(farm_task, "_ark_weekly_incomplete", None)
+            if inc and not getattr(farm_task, "_ark_weekly_done", False):
+                weekly_ok = False
+                weekly_err = str(inc)
+        if not weekly_ok:
+            weekly_stamina_block["blocked"] = True
+            weekly_stamina_block["reason"] = weekly_err or "周本未完成"
+            self.log_info(f"周本未完成（{weekly_stamina_block['reason']}），按铁律跳过日常刷体力与补刷体力，保留波片")
+        else:
+            self.log_info("周本优先阶段结束，继续执行日常刷体力与其余附加任务")
+        farm_task._ark_weekly_already_ran = True
+        try:
+            return daily_run(self)
+        finally:
+            farm_task._ark_weekly_already_ran = False
+            weekly_stamina_block["blocked"] = False
+            weekly_stamina_block["reason"] = ""
 
     open_daily = DailyTask.open_daily
 
@@ -735,6 +792,10 @@ def _install_hooks():
         original = getattr(cls, name)
 
         def hooked(self, *a, **kw):
+            if weekly_stamina_block["blocked"]:
+                farm_called["ran"] = True
+                self.log_info(f"周本未完成（{weekly_stamina_block['reason']}），按铁律禁止刷日常体力，这一趟不花波片")
+                return None
             if os.path.exists(NO_STAMINA_FLAG):
                 farm_called["ran"] = True
                 self.log_info("刷体力已禁用（标记文件在），这一趟不花波片")
@@ -885,7 +946,7 @@ def _install_hooks():
 
     @override(DailyTask, "claim_daily")
     def claim_daily_after_farm(self):
-        if not farm_called["ran"]:
+        if not farm_called["ran"] and not weekly_stamina_block["blocked"]:
             used, ready = getattr(self, "_ark_daily_read", None) or ("?", "?")
             self.log_info(f"上游这趟不刷体力（已用 {used}/180，活跃度满 {ready}），"
                           f"按「刷到空」把剩下的体力刷掉")

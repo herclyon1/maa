@@ -540,6 +540,9 @@ def _okww_planned_steps() -> list[tuple[str, str]]:
         if not isinstance(doc, dict):
             return []
         out: list[tuple[str, str]] = [("启动登录", "")]
+        has_garden, has_weekly_boss, wb_idx = _okww_weekly_flags()
+        if has_weekly_boss:
+            out.append(("周本", f"战歌重奏第 {wb_idx} 个" if wb_idx else "战歌重奏"))
         which = str(doc.get("Which to Farm") or "")
         farm_map = {
             "Forgery Challenge": ("刷体力", "凝素领域"),
@@ -554,11 +557,8 @@ def _okww_planned_steps() -> list[tuple[str, str]]:
         if doc.get("Farm Nightmare Nest for Daily Echo") or any("Nightmare Nest" in str(x) for x in extras):
             out.append(("刷聚落", ""))
         out.append(("领奖励", ""))
-        has_garden, has_weekly_boss, wb_idx = _okww_weekly_flags()
         if has_garden:
             out.append(("周常乐园", ""))
-        if has_weekly_boss:
-            out.append(("周本", f"战歌重奏第 {wb_idx} 个" if wb_idx else "战歌重奏"))
         return out
     except Exception:  # noqa: BLE001
         return []
@@ -716,14 +716,14 @@ def _parse_live_step(script: str, log_text: str) -> dict:
                 continue
             title, detail = "", ""
             if cls_name == "DailyTask":
-                if "wait_login" in low or "monthly_card" in low:
+                if any(k in low for k in ("wait_login", "monthly_card", "wait_main", "login", "check_update")):
                     title, detail = "启动登录", ""
-                elif "open_daily" in low or "daily progress" in low or "daily points" in low:
+                elif any(k in low for k in ("open_daily", "daily progress", "daily points", "活跃度")):
                     title, detail = "领奖励", "核对活跃"
-                elif "claim" in low or "mail" in low or "podcast" in low or "battle_pass" in low:
+                elif any(k in low for k in ("claim", "mail", "podcast", "battle_pass", "领奖", "战令")):
                     title, detail = "领奖励", "日常/邮件/战令"
                 else:
-                    title, detail = "领奖励", ""
+                    continue
             elif cls_name == "NightmareNestTask":
                 title = "刷聚落"
                 detail = next((n for n in ("梦枢天罗", "落渊南丘") if n in msg), "")
@@ -752,6 +752,20 @@ def _parse_live_step(script: str, log_text: str) -> dict:
         # 一旦已经进到任意后续业务步骤，说明「启动登录」早在最开头就完成了（即使滚出日志窗口也绝不能排到末尾当待跑）
         if observed and not any(it["title"] == "启动登录" for it in observed):
             observed.insert(0, {"title": "启动登录", "status": "done", "detail": "", "at": 0})
+        # 已完成的步骤按「启动登录固定置顶，其余按真实完成时间戳升序」排列，避免 10:34 排到 10:21 前面
+        if len(observed) > 1:
+            if all_done:
+                observed = [it for _, it in sorted(
+                    enumerate(observed),
+                    key=lambda kv: (0 if kv[1]["title"] == "启动登录" else 1, kv[1]["at"] or 10**12, kv[0]),
+                )]
+            else:
+                cur_item = observed[-1]
+                done_sorted = [it for _, it in sorted(
+                    enumerate(observed[:-1]),
+                    key=lambda kv: (0 if kv[1]["title"] == "启动登录" else 1, kv[1]["at"] or 10**12, kv[0]),
+                )]
+                observed = done_sorted + [cur_item]
         steps = []
         seen_titles = {it["title"] for it in observed}
         if observed:
@@ -967,6 +981,21 @@ def _recent_ledger_actual_sec(state_dir, script: str, now_dt: datetime, min_ts: 
     return 0
 
 
+def _earliest_log_ts(log_text: str, now_i: int) -> int:
+    """从当前脚本实时日志提取最早合法时间戳（用于中继热重启后恢复真实已跑时长，不归零重算）。"""
+    best = 0
+    for line in str(log_text or "").splitlines()[:2000]:
+        ts = 0
+        if m := _RE_MAA_TS.match(line):
+            ts = _parse_log_ts(m.group(1))
+        elif m := _RE_OKWW_LINE.match(line):
+            ts = _parse_log_ts(m.group(1))
+        if ts and now_i - 10800 <= ts <= now_i + 60:
+            if not best or ts < best:
+                best = ts
+    return best
+
+
 def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | None" = None,
                       automas_snap=None, now: "datetime | None" = None) -> "dict | None":
     """采集当前正在跑的脚本、按队列真实顺序的多游戏分段（含已跑完真实耗时 actual_sec）与子步骤清单。"""
@@ -995,7 +1024,12 @@ def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | N
         if prev_sc != script or prev_st <= 0:
             if prev_sc and prev_sc != script and prev_st > 0 and 10 <= now_i - prev_st <= 14400:
                 _SHIFT_ACTUAL[prev_sc] = now_i - prev_st
-            use_start = snap_started if (snap_started and now_i - 10800 <= snap_started <= now_i + 60) else now_i
+            if snap_started and now_i - 10800 <= snap_started <= now_i + 60:
+                use_start = snap_started
+            else:
+                raw_log = detail.get("log") or (_read_okww_tail() if script == "OK-WW" else "")
+                log_start = _earliest_log_ts(raw_log, now_i)
+                use_start = log_start if log_start else now_i
             _ACTIVE_RUN["script"] = script
             _ACTIVE_RUN["started"] = use_start
             _ACTIVE_RUN["queue"] = q_name or prev_q

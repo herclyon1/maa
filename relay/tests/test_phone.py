@@ -1681,8 +1681,10 @@ def _part_skland_reuse_and_live_progress():
     os.environ["ARK_AUTOMAS_DIR"] = str(am_dir)
     try:
         snapshot._EST_CACHE.clear()
-        mon_dt = datetime(2026, 12, 7, 9, 35, 30, tzinfo=SERVER_TZ)
+        mon_dt = datetime(2026, 12, 7, 10, 12, 0, tzinfo=SERVER_TZ)
         mon_log = (
+            "2026-12-07 09:21:00,100 INFO TaskExecutor DailyTask:info_set current task init\n"
+            "2026-12-07 09:21:15,100 INFO TaskExecutor DailyTask:wait_login ok\n"
             "2026-12-07 09:28:10,100 INFO TaskExecutor ForgeryTask:current_stamina 80\n"
             "2026-12-07 09:33:05,200 INFO TaskExecutor NightmareNestTask:nightmare nest: 落渊南丘\n"
             "2026-12-07 09:34:05,583 INFO TaskExecutor DailyTask:battle pass\n"
@@ -1690,10 +1692,19 @@ def _part_skland_reuse_and_live_progress():
         )
         mon_steps = snapshot._parse_live_step("OK-WW", mon_log)
         mon_est = snapshot._estimate_script_sec(None, "OK-WW", mon_dt)
-        check("周一鸣潮周常清单与预计用时不低估且启动登录置顶完成",
-              ([(s["title"], s["status"]) for s in mon_steps["steps"]], mon_est >= 2100),
+        planned_titles = [t for t, _ in snapshot._okww_planned_steps()]
+        # 模拟中继热重启后 _ACTIVE_RUN 清空且 snap 无 startTime：应从日志最早时间 09:21 恢复已跑时长(~51分)，绝不归零重算
+        snapshot._ACTIVE_RUN.update(script="", started=0, queue="")
+        mon_snap = {"tasks": [{"task": {"info": {"name": "早班"}, "current": {"log": mon_log}},
+                               "items": [{"name": "OK-WW", "status": "running"}]}]}
+        mon_live = snapshot.live_run_progress(runtime_procs=["ok-ww"], automas_snap=mon_snap, now=mon_dt)
+        snapshot._ACTIVE_RUN.update(script="", started=0, queue="")
+        check("周一鸣潮周本优先顺序、领奖励不抢跑启动登录且热重启不归零计时",
+              ([(s["title"], s["status"]) for s in mon_steps["steps"]], mon_est >= 2100,
+               planned_titles[:3], (mon_live or {}).get("elapsed_sec", 0) >= 3000),
               ([("启动登录", "done"), ("刷体力", "done"), ("刷聚落", "done"),
-                ("领奖励", "done"), ("周常乐园", "running"), ("周本", "pending")], True))
+                ("领奖励", "done"), ("周常乐园", "running"), ("周本", "pending")], True,
+               ["启动登录", "周本", "刷体力"], True))
     finally:
         if old_am is None:
             os.environ.pop("ARK_AUTOMAS_DIR", None)

@@ -2314,6 +2314,69 @@ def _part_farm_hook_and_boss_material():
     d_nf = _daily(180); d_nf.run()
     check("no-stamina flag blocks farm", ([e for e in EV if isinstance(e, tuple)], sum("刷体力已禁用" in m for m in d_nf.farms[TacetTask].logs)), ([], 1))
     os.remove(no_farm)
+
+    # 周本优先铁律：本周周本未结清时必先打周本再刷日常体力，末尾不重复；周本未完成（失败或跳过）严禁刷日常体力与补刷体力
+    def _daily_weekly(used=0, points=0, weekly_mode="ok"):
+        EV.clear()
+        farms = {c: _wire(object.__new__(c)) for c in (TacetTask, ForgeryTask, SimulationTask, FarmEchoTask)}
+        fe = farms[FarmEchoTask]
+        fe.config = {"Teleport to Boss": "Weekly Challenge"}
+        fe.run = lambda retries=3: _fe_run(fe)
+        def _fe_run(self):
+            if getattr(self, "_ark_weekly_already_ran", False):
+                EV.append("weekly_dup_blocked")
+                return None
+            EV.append("weekly_boss_first")
+            if weekly_mode == "short":
+                ns["_skip_short"](self)
+            elif weekly_mode == "err":
+                raise RuntimeError("boss_crash")
+            elif weekly_mode == "already_done":
+                self._ark_weekly_done = True
+                raise ns["TaskDisabledException"]()
+            return None
+        # Wrap with the real installed FarmEchoTask.run override so dedup/ArkStop work identically to prod
+        fe_orig = FarmEchoTask.run
+        def _run_cls(cls):
+            if cls is FarmEchoTask:
+                try:
+                    return _fe_run(fe)
+                except ns["_ArkStop"]:
+                    return None
+            return None
+        d = _wire(object.__new__(DailyTask))
+        d.used, d.points, d.support_tasks = used, points, SUPPORT
+        d.config = {
+            "Which to Farm": SUPPORT[1],
+            "Additional Tasks to Run After Daily Task": ["Auto Farm all Nightmare Nest", "Check Weekly Garden", "Teleport and Farm 4C Echo"],
+        }
+        d.get_task_by_class = lambda cls: farms[cls]
+        d.run_task_by_class = _run_cls
+        d.farms = farms
+        return d
+
+    dw_ok = _daily_weekly(used=0, weekly_mode="ok")
+    dw_ok.run()
+    check("weekly boss runs BEFORE daily stamina and allows leftover farm", (
+        EV[0], any(isinstance(e, tuple) and e[0] == "farm_forgery" for e in EV),
+        EV.index("weekly_boss_first") < EV.index("open_daily"),
+    ), ("weekly_boss_first", True, True))
+
+    dw_done = _daily_weekly(used=180, weekly_mode="already_done")
+    dw_done.run()
+    check("weekly boss 0/3 already done allows daily leftover farm", (
+        EV[0], any(isinstance(e, tuple) and e[0] == "farm_forgery" for e in EV),
+    ), ("weekly_boss_first", True))
+
+    dw_short = _daily_weekly(used=0, weekly_mode="short")
+    dw_short.run()
+    dw_err = _daily_weekly(used=180, weekly_mode="err")
+    dw_err.run()
+    check("weekly boss incomplete/failed BLOCKS both daily stamina and #14 leftover farm", (
+        any(isinstance(e, tuple) for e in EV),
+        any("禁止刷日常体力" in m for m in dw_short.farms[ForgeryTask].logs),
+        any("跳过日常刷体力" in m for m in dw_err.logs),
+    ), (False, True, True))
     tu = _wire(object.__new__(TacetTask)); tu.wait_ocr = lambda *a, **k: [_Box("26", 1), _Box("75/240", 2)]; tu.result = (False, 60)
     check("use_stamina tacet_drops & read", (tu.use_stamina(60), tu.shots, tu.read), ((False, 60), ["tacet_drops"], (75, 26, 101)))
     tu2 = _wire(object.__new__(TacetTask)); tu2.wait_ocr = lambda *a, **k: [_Box("挑战成功", 1)]; tu2.result = (True, 60); tu2.use_stamina(60)
