@@ -1010,8 +1010,10 @@ class ShutdownFSM(StateMachine):
         return Verdict(True, "go", "本轮已处理完毕")
 
     def on_enter_normal_branch(self) -> None:
+        from ark_relay.features import daygoals  # noqa: PLC0415
         self.verdict = self._eval_normal()
         self._hold = not self.verdict.go
+        daygoals.shadow(self.eng, self.now, self.verdict)
 
     # ---- 统一运行入口 ----
 

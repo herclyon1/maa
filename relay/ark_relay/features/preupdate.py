@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 from ark_relay.core import winproc
-from ark_relay.core.config import mas_base, atomic_write_text, SERVER_TZ
+from ark_relay.core.config import WUWA_PROCS, mas_base, atomic_write_text, SERVER_TZ
 from datetime import datetime
 
 log = logging.getLogger("ark.preupdate")
@@ -1103,7 +1103,7 @@ _WW_LAUNCHER_EXES = ("launcher.exe", "launcher_main.exe")
 # Used when the launcher's folder cannot be worked out. A path segment, so the game
 # body's folder (…\Wuthering Waves Game\…) does not match.
 _WW_LAUNCHER_SEGMENT = "\\wuthering waves\\"
-_QUIESCE_EXES = ("ok-ww.exe", "Wuthering Waves.exe", "Client-Win64-Shipping.exe", "KRSDKExternal.exe")
+_QUIESCE_EXES = WUWA_PROCS
 _QUIESCE_SETTLE_S = 2
 # The longest one _okww_quiesce can take, from its hang guards: the OK-WW python query
 # (_stop_okww_python), one taskkill per name, the launcher query and one taskkill per

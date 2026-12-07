@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ark_relay.core import texts, winproc
+from ark_relay.core import config, texts, winproc
 from ark_relay.core.config import SERVER_TZ, USER_TZ, atomic_write_text, okww_root, programdata_path
 
 log = logging.getLogger("ark.echofarm")
@@ -457,8 +457,7 @@ def level_since(started: "datetime | None") -> "tuple[str, str] | None":
 
 
 # What 「收工」 has to leave behind: nothing of OK-WW's and nothing of the game's.
-GAME_PROCS = ("ok-ww.exe", "Wuthering Waves.exe",
-              "Client-Win64-Shipping.exe", "KRSDKExternal.exe")
+GAME_PROCS = config.WUWA_PROCS
 STOP_BAT = programdata_path("ark-okww-stop.bat")
 STOP_TASK = "ark-okww-stop"
 

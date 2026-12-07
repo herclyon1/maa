@@ -63,6 +63,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `collect_retry.py` | 终末地自动采集失败路线单独补跑（最多两轮） |
 | `modes.py` | 调试模式与「下次跑完不关机」开关读写 |
 | `busy.py` | 机器忙不忙的唯一判定（在跑 / 游戏开着 / 留机），带机器端命令行 `launch.py busy`，所有关机守卫和远程工具都只问它 |
+| `daygoals.py` | 当天业务目标：今天到点的队列、在做的补跑 / 刷声骸 / 补刷 / 更新还剩什么没了结；现在只影子运行，和关机判定不一致记一行日志 |
 | `hardlock.py` | 硬锁（11-26 用户令）：锁着不派发、不补跑、不收信箱指令（调试模式除外）、不自更新；定时开机按设计关机；只有两步合格的解锁记录才解除 |
 | `needtable.py` | App 库存页最新六星满练需求表重算与上传 |
 | `okww_overlay.py` | 鸣潮 `ok_tasks/` 单文件原子组装补丁（源自 `okww_files/parts/`）与上游结构契约＋参数签名探针核对 |

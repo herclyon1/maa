@@ -544,6 +544,10 @@ SCRIPT_PROCS: tuple[str, ...] = (
 
 ORCHESTRATOR_PROC = "AUTO-MAS.exe"
 
+# What closing Wuthering Waves has to leave behind (the farm's 「收工」, the pre-update
+# quiesce): OK-WW's launcher, the game's launcher, the game, its login component.
+WUWA_PROCS: tuple[str, ...] = ("ok-ww.exe", "Wuthering Waves.exe", "Client-Win64-Shipping.exe", "KRSDKExternal.exe")
+
 # What shows a script run by process: the scripts, and Endfield.exe for MaaEnd (no
 # process of its own). OK-WW's automated run is its python (OKWW_CMDLINE below).
 SCRIPT_EVIDENCE: tuple[str, ...] = SCRIPT_PROCS + ("Endfield.exe",)

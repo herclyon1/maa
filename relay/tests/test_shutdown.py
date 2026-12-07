@@ -258,6 +258,17 @@ def _part_shift_rounds_and_unfixed():
     for bt, hdl in ((at(17, 30), False), (at(17, 30), True), (None, False)):
         BOOT[0], e._handled_any = bt, hdl; ns_codes.append(shutdown.decide(e, at(17, 55)).code)
     e.state.report_sent = State(e.cfg.state_dir).report_sent; shutdown._shift_unfixed = REAL_UNFIXED
+    # 当天目标（影子）：真引擎、真账本。旧判定和它一致不记；把旧的本班失败闸拿掉（旧判定说关）就记一行，同样的只记一次
+    from ark_relay.features import daygoals
+    BOOT[0], e._handled_any = at(8, 45, 11), True; dg = _Grab("当天目标（影子）"); daygoals.log.addHandler(dg); daygoals._last_said[0] = None
+    dlv = daygoals.log.level; daygoals.log.setLevel(logging.INFO)
+    goals = daygoals.outstanding(e, at(17, 55)); agree = shutdown.decide(e, at(17, 55)).code; n_agree = len(dg.got)
+    for _ in range(3):
+        daygoals.shadow(e, at(17, 55), shutdown.Verdict(True, "go", "本轮已处理完毕"))
+    daygoals.log.removeHandler(dg); daygoals.log.setLevel(dlv)
+    check("daygoals shadow: the day's unfixed OK-WW as 现在能做; agrees quietly, a disagreement said once",
+          ([str(g) for g in goals], agree, n_agree, len(dg.got), "旧判定「go：本轮已处理完毕」" in dg.got[-1][1] and "鸣潮（OK-WW 运行超时）" in dg.got[-1][1]),
+          (["早班：鸣潮（OK-WW 运行超时）（现在能做）"], "shift-failed", 0, 1, True))
     check("restart/logging/unfixed/upload-warn/hand-boot",
           ([x["script"] for x in shutdown._round_of_newest(e._recent_entries(at(17, 43)))][0], t1,
            [lv for lv, m, _ in grab.got if shutdown.LANDING_UNSEEN in m], [lv for lv, m, _ in grab.got if shutdown.BOOT_UNKNOWN in m],
