@@ -434,10 +434,8 @@ TIMEOUT_LIMIT_MIN = {"OK-WW": 120, "MaaEnd": 40, "MAA": 45}
 TIMEOUT_SLACK_MIN = 10
 # A single script the relay itself dispatched (commands.run_script: the make-up,
 # the re-run after a client update) notes 「脚本 <name>」 in relay-dispatches.json.
-# Its first record's start is the script's first log line, which comes after the
-# game or emulator is up: allowed this long after the note (and makeup.SLACK
-# before it, two clocks on one machine).
-RELAY_RUN_START_MIN = 15
+# 认领它之后最早开跑的那条同名记录（_relay_dispatched）；记录开跑时刻可以比派发早
+# 这么一点（同一台机器两个时钟取整）。
 RELAY_RUN_EARLY = timedelta(minutes=2)
 # The power-off is `shutdown /s /t 60` (Engine._power_off); Windows stops the relay
 # within a minute or two after the countdown. A relay still deciding this long after
@@ -655,35 +653,44 @@ def _last_round_manual(eng, now: datetime, entries: list[dict]) -> bool:
         log.debug("归并最近一轮账本记录时时间戳损坏（%s: %s）", type(exc).__name__, exc)
         log.warning("归并最近一轮账本记录时时间损坏，保守按手动触发留机", exc_info=True)
         return True
-    if _relay_dispatched(eng, group):
+    if _relay_dispatched(eng, group, entries, now):
         return False
     return eng._round_is_manual(group)
 
 
-def _relay_dispatched(eng, group: list[dict]) -> bool:
+def _relay_dispatched(eng, group: list[dict], entries: list[dict], now: datetime) -> bool:
     """The round opens with a script the relay dispatched itself (run_script's note).
 
-    The make-up (makeup.py) waits for an idle queue and can start hours after
-    it, beyond what _round_of_newest chains to the scheduled round; read by the
-    schedule alone it would be a hand-started round. A queue started from the
-    phone (「队列 …」) is not matched here. 中继自己派的补跑是这一班的收尾，不算手动；
-    补跑干净结束、别的闸门也放行时照常关机。"""
+    中继自己派的补跑是这一班的收尾，不算手动；补跑干净结束、别的闸门也放行时照常关机。
+    认法：每条「脚本 X」派发记录认领它之后最早开跑的那条 X 的记录（先进先出）。补跑要等
+    队列空闲、游戏起来才有第一行日志，等多久都算它的，不设开跑时限（原来限 15 分钟，
+    排队久了就被当成手动、机器空转）。AUTO-MAS 日志认出是人点的（raw.hand_started）
+    不认领；本次开机之前的派发随旧会话一起没了，也不认领。手机发的「队列 …」不在这里认。"""
     from ark_relay.features import trigger  # noqa: PLC0415
     try:
-        first = min(group, key=lambda e: datetime.fromisoformat(e["started"]))
-        start = datetime.fromisoformat(first["started"]).astimezone(SERVER_TZ)
+        first = min(group, key=_entry_time)
+        start = _entry_time(first)
     except (KeyError, ValueError, TypeError):
         return False
-    want = f"脚本 {first.get('script')}"
-    for d in trigger._read_dispatches(getattr(getattr(eng, "cfg", None), "state_dir", None)):
-        if str(d.get("what") or "") != want:
-            continue
+    if (first.get("raw") or {}).get("hand_started"):
+        return False
+    script = first.get("script")
+    starts = []
+    for e in entries:
         try:
-            at = datetime.fromisoformat(str(d.get("at")))
-        except ValueError:
+            if e.get("script") == script:
+                starts.append(_entry_time(e))
+        except (KeyError, ValueError, TypeError):
             continue
-        at = (at if at.tzinfo else at.replace(tzinfo=SERVER_TZ)).astimezone(SERVER_TZ)
-        if at - RELAY_RUN_EARLY <= start <= at + timedelta(minutes=RELAY_RUN_START_MIN):
+    starts.sort()
+    booted = _boot_time(eng, now)
+    for d in trigger._read_dispatches(getattr(getattr(eng, "cfg", None), "state_dir", None)):
+        if str(d.get("what") or "") != f"脚本 {script}" or (at := trigger._dispatch_at(d)) is None:
+            continue
+        at = at.astimezone(SERVER_TZ)
+        if booted is not None and at < booted:
+            continue
+        if next((s for s in starts if s >= at - RELAY_RUN_EARLY), None) == start:
             return True
     return False
 

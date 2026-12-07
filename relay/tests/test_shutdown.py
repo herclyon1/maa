@@ -327,7 +327,8 @@ def _part_shift_rounds_and_unfixed():
     m_disp = [man(rows, h, m, eng_sd) for rows, h, m in (
         (mk_run, 15, 30), (mk_run + [mk19("endfield/MaaEnd-makeup-2", "MaaEnd", "15:25:10", "15:40:00")], 15, 50),
         (t19 + [mk19("arknights/MAA-hand", "MAA", "15:10:40", "15:25:00")], 15, 30),
-        (t19 + [mk19("endfield/MaaEnd-later", "MaaEnd", "16:00:00", "16:20:00")], 16, 30))]
+        (t19 + [mk19("endfield/MaaEnd-later", "MaaEnd", "16:00:00", "16:20:00")], 16, 30),
+        (t19 + [{**mk19("endfield/MaaEnd-hand", "MaaEnd", "15:10:40", "15:25:00"), "raw": {"hand_started": "t1"}}], 15, 30))]
     (sd_d / trigger.DISPATCH_FILE).write_text(json.dumps([{"at": NOW19.replace(hour=15, minute=8).isoformat(), "what": "队列 早班"}]), encoding="utf-8")
     check("09-19 round & makeup dispatch",
           (ids(t19), shutdown._last_round_manual(re_e, NOW19, t19), re_e._round_is_manual(t19[2:]),
@@ -339,7 +340,7 @@ def _part_shift_rounds_and_unfixed():
            len(shutdown._round_of_newest([{"run_id": "x", "script": "MAA", "user": "a", "started": t19[0]["started"], "ok": True}]))),
           ([x["run_id"] for x in t19], False, True,
            [(["endfield/MaaEnd-07-00-00"], True), (["wuwa/OK-WW-late"], True), (["arknights/MAA-17-30-03"], False)],
-           (["endfield/MaaEnd-makeup"], True), [False, False, True, True], True, 1))
+           (["endfield/MaaEnd-makeup"], True), [False, False, True, False, True], True, 1))
 
     _, _, ST7 = _relay_env(_shifts({"m": [(f"i{n}", {"ScriptId": s}) for n, s in enumerate(("s1", "s3", "s2"))], "e": [("i0", {"ScriptId": "s1"})]}), **_NO_PUSH)
     at7 = lambda h, m, s=0: datetime(2026, 11, 7, h, m, s, tzinfo=SERVER_TZ)
