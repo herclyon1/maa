@@ -1376,12 +1376,14 @@ def _part_healthcheck_fails_loud():
             localtime = staticmethod(lambda *a: lt if not a else _t.localtime(*a))
 
         ns = {"_time": _T, "Path": Path, "RELAY_LOG": str(log), "mtime": arklog.mtime,
-              "since": arklog.since, "server_today": arklog.server_today, "timedelta": timedelta,
+              "since": arklog.since, "server_today": lambda: today, "timedelta": timedelta,
               "check": check_, "re": __import__("re"), "print": lambda *a, **k: None}
         exec(compile(sec5, "healthcheck-sec5", "exec"), ns)
         return bad, ns["recent"]
 
-    today = date.today()
+    # 模拟的「今天」取真实的昨天：假钟拨到 23:00 时，since() 按真钟核「起点没到未来」，
+    # 用今天的话凌晨 00:00–01:00 跑这条测试会误报（只在那一小时里失败）。
+    today = date.today() - timedelta(days=1)
     yday = today - timedelta(days=1)
     good = (f"{today:%Y-%m-%d} 01:00:00 INFO 检查点 09:00 已武装\n"
             f"{today:%Y-%m-%d} 01:00:01 INFO AUTO-MAS 无需更新\n")
