@@ -158,13 +158,19 @@ def _run_once_task(task: str, bat: str, delete_failed: str) -> "tuple[str, str, 
         if res is None:
             return step, err, False
         if res.returncode != 0:
-            raw = getattr(res, "stderr", None) or getattr(res, "stdout", None) or ""
-            if isinstance(raw, bytes):
-                try:
-                    raw = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    raw = raw.decode("gbk", "replace")
-            return step, raw.strip(), True
+            out_txt = ""
+            for raw in (getattr(res, "stderr", None), getattr(res, "stdout", None)):
+                if not raw:
+                    continue
+                if isinstance(raw, bytes):
+                    try:
+                        raw = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        raw = raw.decode("gbk", "replace")
+                if raw.strip():
+                    out_txt = raw.strip()
+                    break
+            return step, out_txt, True
     return "", "", False
 
 

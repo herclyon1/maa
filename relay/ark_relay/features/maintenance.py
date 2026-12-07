@@ -372,6 +372,8 @@ def _read(game: str, fn, now: datetime):
                 raise _Cached(str(got)) from got
         elif t - at < OK_TTL:
             return got
+    _missing = object()
+    got = _missing
     err_why: str | None = None
     try:
         got = fn(now)
@@ -379,12 +381,13 @@ def _read(game: str, fn, now: datetime):
         got, err_why = exc, f"{type(exc).__name__}: {exc}"[:200]
         raise
     finally:
-        with _CACHE_LOCK:
-            _CACHE[key] = (t, got)
-            row = _STATS.setdefault(game, {"fetch": 0, "fail": 0, "last": 0.0, "last_ok": True, "why": ""})
-            row["fetch"], row["last"], row["last_ok"] = row["fetch"] + 1, t, err_why is None
-            if err_why is not None:
-                row["fail"], row["why"] = row["fail"] + 1, err_why
+        if got is not _missing:
+            with _CACHE_LOCK:
+                _CACHE[key] = (t, got)
+                row = _STATS.setdefault(game, {"fetch": 0, "fail": 0, "last": 0.0, "last_ok": True, "why": ""})
+                row["fetch"], row["last"], row["last_ok"] = row["fetch"] + 1, t, err_why is None
+                if err_why is not None:
+                    row["fail"], row["why"] = row["fail"] + 1, err_why
     return got
 
 

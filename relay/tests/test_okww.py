@@ -2218,6 +2218,13 @@ def _part_farm_hook_and_boss_material():
     class SimulationTask(BaseWWTask):
         def farm_simulation(self, daily=False, used_stamina=0, config=None):
             EV.append(("farm_simulation", 180 - used_stamina if daily else 0, config))
+    class FarmEchoTask(BaseWWTask):
+        def run(self, retries=3):
+            return self._body(retries)
+        def combat_once(self): pass
+        def click_configured_boss_level(self, *a, **kw): pass
+        def click_solo_challenge(self, *a, **kw): pass
+        def click_team_challenge(self, *a, **kw): pass
     class DailyTask(BaseWWTask):
         def run(self):
             used, ready = self.open_daily()
@@ -2232,6 +2239,8 @@ def _part_farm_hook_and_boss_material():
         def open_daily(self): EV.append("open_daily"); return self.used, self.points >= 100
         def run_additional_tasks(self):
             EV.append("additional")
+            if hasattr(self, "run_task_by_class"):
+                self.run_task_by_class(FarmEchoTask)
         def claim_daily(self): EV.append("claim_daily")
         def claim_mail(self): EV.append("claim_mail")
         def claim_battle_pass(self): EV.append("claim_battle_pass")
@@ -2245,7 +2254,7 @@ def _part_farm_hook_and_boss_material():
     usc = {}; exec(compile(uf.read_text(encoding="utf-8"), str(uf), "exec"), usc)
     DailyTask.get_total_daily_points, DailyTask._read_daily_points = usc["DailyTask"].get_total_daily_points, usc["DailyTask"]._read_daily_points
 
-    mods, _DIS, _ = _ok_task_mods(base_ww=BaseWWTask, daily=DailyTask, tacet=TacetTask, forgery=ForgeryTask, simulation=SimulationTask)
+    mods, _DIS, _ = _ok_task_mods(base_ww=BaseWWTask, farm_echo=FarmEchoTask, daily=DailyTask, tacet=TacetTask, forgery=ForgeryTask, simulation=SimulationTask)
     with _with_modules(mods):
         ns = _overlay_ns()
     real_claim = ns["_claim_daily_checked"]
@@ -2321,29 +2330,17 @@ def _part_farm_hook_and_boss_material():
         farms = {c: _wire(object.__new__(c)) for c in (TacetTask, ForgeryTask, SimulationTask, FarmEchoTask)}
         fe = farms[FarmEchoTask]
         fe.config = {"Teleport to Boss": "Weekly Challenge"}
-        fe.run = lambda retries=3: _fe_run(fe)
-        def _fe_run(self):
-            if getattr(self, "_ark_weekly_already_ran", False):
-                EV.append("weekly_dup_blocked")
-                return None
+        def _fe_body(retries=3):
             EV.append("weekly_boss_first")
             if weekly_mode == "short":
-                ns["_skip_short"](self)
+                ns["_skip_short"](fe)
             elif weekly_mode == "err":
                 raise RuntimeError("boss_crash")
             elif weekly_mode == "already_done":
-                self._ark_weekly_done = True
+                fe._ark_weekly_done = True
                 raise ns["TaskDisabledException"]()
             return None
-        # Wrap with the real installed FarmEchoTask.run override so dedup/ArkStop work identically to prod
-        fe_orig = FarmEchoTask.run
-        def _run_cls(cls):
-            if cls is FarmEchoTask:
-                try:
-                    return _fe_run(fe)
-                except ns["_ArkStop"]:
-                    return None
-            return None
+        fe._body = _fe_body
         d = _wire(object.__new__(DailyTask))
         d.used, d.points, d.support_tasks = used, points, SUPPORT
         d.config = {
@@ -2351,22 +2348,24 @@ def _part_farm_hook_and_boss_material():
             "Additional Tasks to Run After Daily Task": ["Auto Farm all Nightmare Nest", "Check Weekly Garden", "Teleport and Farm 4C Echo"],
         }
         d.get_task_by_class = lambda cls: farms[cls]
-        d.run_task_by_class = _run_cls
+        d.run_task_by_class = lambda cls: farms[cls].run() if cls is FarmEchoTask else None
         d.farms = farms
         return d
 
     dw_ok = _daily_weekly(used=0, weekly_mode="ok")
     dw_ok.run()
-    check("weekly boss runs BEFORE daily stamina and allows leftover farm", (
-        EV[0], any(isinstance(e, tuple) and e[0] == "farm_forgery" for e in EV),
+    check("weekly boss runs BEFORE daily stamina, dedups trailing run, and allows leftover farm", (
+        EV[0], EV.count("weekly_boss_first"),
+        any("末尾附加阶段不再重复" in m for m in dw_ok.farms[FarmEchoTask].logs),
+        any(isinstance(e, tuple) and e[0] == "farm_forgery" for e in EV),
         EV.index("weekly_boss_first") < EV.index("open_daily"),
-    ), ("weekly_boss_first", True, True))
+    ), ("weekly_boss_first", 1, True, True, True))
 
     dw_done = _daily_weekly(used=180, weekly_mode="already_done")
     dw_done.run()
     check("weekly boss 0/3 already done allows daily leftover farm", (
-        EV[0], any(isinstance(e, tuple) and e[0] == "farm_forgery" for e in EV),
-    ), ("weekly_boss_first", True))
+        EV[0], EV.count("weekly_boss_first"), any(isinstance(e, tuple) and e[0] == "farm_forgery" for e in EV),
+    ), ("weekly_boss_first", 1, True))
 
     dw_short = _daily_weekly(used=0, weekly_mode="short")
     dw_short.run()

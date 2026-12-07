@@ -451,8 +451,6 @@ def _bili_text(it: dict) -> str:
                 parts.append(content)
         if isinstance(content, dict):
             cands.append(content)
-        elif isinstance(content, str):
-            parts.append(content)
         for d in cands:
             info = d.get("live_play_info")
             parts += [str(d.get("title") or ""), str(info.get("title") or "") if isinstance(info, dict) else ""]

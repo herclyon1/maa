@@ -278,12 +278,40 @@ def _part_evidence_bundles_and_slicing():  # noqa: C901
               (f"{day}/endfield/MaaEnd-B", (t_st.timestamp() - ev.WINDOW_SLACK, t_en.timestamp() + ev.WINDOW_SLACK), True, True, True, True, True, True, True, True))
 
     sys.path.insert(0, str(REPO / "scripts" / "mac" / "lib")); import evidence_pull as ed
+    # Real cos_get test (no mocking cos_get itself — catches nonexistent Cos.get() & SystemExit regressions)
+    orig_cos_get, orig_urlopen = ed.cos_get, ed.urllib.request.urlopen
+    seen_reqs = []
+    class _FakeResp:
+        def __init__(self, payload: bytes): self._p = payload
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def read(self): return self._p
+    def _fake_open(req, timeout=0):
+        seen_reqs.append((req.full_url, req.get_header("Authorization"), timeout))
+        if "missing.log" in req.full_url:
+            raise ed.urllib.error.URLError("404")
+        return _FakeResp(b"ok-cos-bytes")
+    try:
+        ed.urllib.request.urlopen = _fake_open
+        cg_dir = tmpdir() / "cg"; cg_dir.mkdir(parents=True)
+        creds = {"COS_SECRET_ID": "ak", "COS_SECRET_KEY": "sk", "COS_BUCKET": "b-1", "COS_REGION": "ap-shanghai"}
+        ed.cos_get(creds, {"key": "daily/relay-2026-10-10.log", "name": "relay.log"}, cg_dir)
+        cg_err = _raised(lambda: ed.cos_get(creds, {"key": "daily/missing.log", "name": "missing.log"}, cg_dir), Exception)
+        check("evidence_pull real cos_get",
+              ((cg_dir / "relay.log").read_bytes(), "q-sign-algorithm=sha1" in (seen_reqs[0][1] or ""),
+               isinstance(cg_err, Exception) and not isinstance(cg_err, SystemExit)),
+              (b"ok-cos-bytes", True, True))
+    finally:
+        ed.urllib.request.urlopen = orig_urlopen
     def pull_daily(missing):
         ed.DAILY_DEST_ROOT = tmpdir() / "daily"; ed.env = lambda _p: {"COS_SECRET_ID": "i", "COS_SECRET_KEY": "k", "COS_BUCKET": "b-1", "COS_REGION": "ap-shanghai"}
         ed.cos_get = lambda e_, u, dest: (_ for _ in ()).throw(RuntimeError("HTTP 404")) if any(u["key"].startswith(f"daily/{m}-") for m in missing) else (dest / u["name"]).write_text("10-10 01:00:00 INFO x\n", encoding="utf-8")
         sys.argv, out_io = ["evidence_pull.py", "--daily", "2026-10-10"], io.StringIO()
         with contextlib.redirect_stdout(out_io): return ed.main(), out_io.getvalue()
-    rc0, _ = pull_daily([]); rc1, out1 = pull_daily(["automas-app"]); rc2, _ = pull_daily(["relay", "automas-app"])
+    try:
+        rc0, _ = pull_daily([]); rc1, out1 = pull_daily(["automas-app"]); rc2, _ = pull_daily(["relay", "automas-app"])
+    finally:
+        ed.cos_get = orig_cos_get
     check("evidence_pull --daily", (rc0, rc1, "automas-app-2026-10-10.log：取不到" in out1, "relay-2026-10-10.log：窗口里 1 行" in out1, rc2), (0, 1, True, True, 1))
 
 

@@ -45,10 +45,12 @@ def cos_get(e: dict, u: dict, dest: Path) -> None:
         sys.path.insert(0, relay_dir)
     from ark_relay.features.evidence import Cos  # noqa: PLC0415
     cos = Cos(e["COS_SECRET_ID"], e["COS_SECRET_KEY"], e["COS_BUCKET"], e["COS_REGION"])
-    data, err = cos.get(u["key"], timeout=600)
-    if data is None:
-        raise SystemExit(f"  ✗ {u['name']}（腾讯云拉取失败：{err}）")
-    (dest / u["name"]).write_bytes(data)
+    req = urllib.request.Request(
+        f"https://{cos.host}/{urllib.parse.quote(u['key'], safe='/')}",
+        headers={"Authorization": cos.authorization("GET", u["key"])},
+    )
+    with urllib.request.urlopen(req, timeout=600) as r:
+        (dest / u["name"]).write_bytes(r.read())
     print(f"  ✓ {u['name']}（腾讯云）")
 
 
@@ -208,7 +210,10 @@ def main() -> int:
     token = wecom_token(creds) if store == "wecom" else ""
     for u in e.get("uploaded") or []:
         if store == "cos":
-            cos_get(creds, u, dest)
+            try:
+                cos_get(creds, u, dest)
+            except Exception as exc:  # noqa: BLE001
+                raise SystemExit(f"  ✗ {u['name']}（腾讯云拉取失败：{exc}）")
         else:
             wecom_get(creds, u, dest, token)
     return 0

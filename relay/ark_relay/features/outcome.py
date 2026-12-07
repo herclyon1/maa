@@ -1891,16 +1891,20 @@ def _client_change(log_path: Path, text: str) -> "tuple[str, list[str]]":
     if not (client_dir := root / "Client").is_dir():
         return "none", []
     anticheat, other, seen, scanned = [], [], set(), 0
-    # 优先扫描关键更新目录（Win64 含 AntiCheatExpert，Paks 含资源热更包），再补扫 Client 根层
-    batches = [(cur_root, filenames) for sub in (client_dir / "Binaries" / "Win64", client_dir / "Content" / "Paks")
-               if sub.is_dir() for cur_root, dirnames, filenames in os.walk(sub)
-               if dirnames.__setitem__(slice(None), [d for d in dirnames if d.lower() not in _CLIENT_SKIP_DIRS]) is None]
-    try:
-        with os.scandir(client_dir) as it:
-            batches.append((str(client_dir), [ent.name for ent in it if ent.is_file(follow_symlinks=False)]))
-    except OSError:
-        pass
-    for cur_root, filenames in batches:
+    # 优先惰性扫描关键更新目录（Win64 含 AntiCheatExpert，Paks 含资源热更包），再补扫 Client 根层，达上限即停 walk
+    def _iter_batches():
+        for sub in (client_dir / "Binaries" / "Win64", client_dir / "Content" / "Paks"):
+            if not sub.is_dir():
+                continue
+            for cur_root, dirnames, filenames in os.walk(sub):
+                dirnames[:] = [d for d in dirnames if d.lower() not in _CLIENT_SKIP_DIRS]
+                yield cur_root, filenames
+        try:
+            with os.scandir(client_dir) as it:
+                yield str(client_dir), [ent.name for ent in it if ent.is_file(follow_symlinks=False)]
+        except OSError:
+            pass
+    for cur_root, filenames in _iter_batches():
         cur_path = Path(cur_root)
         for fn in filenames:
             if scanned >= _CLIENT_SCAN_LIMIT:

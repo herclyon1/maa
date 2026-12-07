@@ -936,7 +936,7 @@ def marker_this_boot(path: Path, booted: float) -> bool:
 def watchdog_guard_run(stop_event, data: Path) -> None:
     """The thread app_main starts; ends when the relay stops (stop_event set)."""
     import win32event  # noqa: PLC0415
-    env_s = lambda k, d: max(1, int(v)) if (v := os.environ.get(k, "")).lstrip("-").isdigit() else d  # noqa: E731
+    env_s = lambda k, d: max(1, int(v)) if (v := os.environ.get(k, "")).removeprefix("-").isdigit() else d  # noqa: E731
     first, every = env_s("ARK_WDGUARD_FIRST_S", FIRST_S), env_s("ARK_WDGUARD_EVERY_S", EVERY_S)
     # Boot time read at each look: the wall clock can be corrected after a cold boot,
     # and the marker's mtime is on the corrected one.
