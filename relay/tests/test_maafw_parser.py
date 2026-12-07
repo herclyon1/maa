@@ -480,7 +480,7 @@ def _part_outcome_echofarm_activity_zh():
 
 def _part_handle_nothing_to_run_stub():
     from ark_relay.core.config import RunRecord, SERVER_TZ
-    from ark_relay.features import handle
+    from ark_relay.features import handle, outcome
 
     print("[3. handle.py 严格整段存根判定：真实跑了一半夹带「没有可执行任务」绝不跳过核对]")
     td = tmpdir("handle-stub-")
@@ -498,7 +498,7 @@ def _part_handle_nothing_to_run_stub():
             ok=True,
             log_path=lp,
         )
-        return handle._verify_outcome(eng, rec)
+        return outcome.text(handle._verify_outcome(eng, rec)) or None
 
     check("纯收尾存根 -> 跳过核对 (None)",
           _verify("pure_stub", "MaaEnd 没有可执行任务，请检查任务配置, 无日志记录\n"), None)

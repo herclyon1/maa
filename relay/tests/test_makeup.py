@@ -93,15 +93,17 @@ def _act_eng(sd):
 def _part_collect_history_db_and_main():
     """v5.8 history.db scan/B-01/B-07, per-route collect_retry, silent-failure guards, and retried_notes."""
     from ark_relay.core import collector, ledger as core, texts as _texts
-    from ark_relay.core.ledger import State, strip_incomplete_items
+    from ark_relay.core.ledger import State
     from ark_relay.core.notify import route_of as _route_of
-    from ark_relay.features import collect_retry as cr, outcome, report as _report
+    from ark_relay.features import collect_retry as cr, makeup, outcome, report as _report
 
     FX58, BJ, root = _fx("automas-58-history-2026-10-28"), timezone(timedelta(hours=8)), tmpdir() / "automas"
     shutil.copytree(FX58, root); history = root / "history"; recs = collector.scan(history, set()); by = {r.run_id: r for r in recs}
     maa, first, okww, end = (by[f"2026-10-28/{u}/{s}"] for u, s in (("arknights", "MAA-05-01-00"), ("wuwa", "OK-WW-05-18-01"), ("wuwa", "OK-WW-05-19-51"), ("endfield", "MaaEnd-05-33-08")))
     ent = {"script": "MaaEnd", "run_id": end.run_id, "raw": dict(end.raw)}; got, ok_l = collector.resolve_history_log(history, ent), outcome.latest_okww_run_log(history)
-    two = "MaaEnd 这一轮有 2 项没干成，但它自己没报错：\n· 自动采集 真的走了路线：30 秒就报\n· 基质刷取 真的刷了：5 秒就报\n干成的：MaaEnd 跑完"
+    C, G = outcome.Check, makeup.GATHERING
+    two = outcome.verdict([C("自动采集 真的走了路线", False, "30 秒就报", key=G), C("基质刷取 真的刷了", False, "5 秒就报", key="基质刷取"), C("MaaEnd 跑完", True)], "MaaEnd")
+    st = outcome.verdict([C("自动采集的设置", False, "3 个路线选项", kind=outcome.SETTINGS)], "MaaEnd")
     w1 = "MaaEnd 这一轮有 1 项没干成，但它自己没报错：\n· 基质刷取 真的刷了：5 秒就报\n干成的：MaaEnd 跑完"
     stl = State(tmpdir() / "led"); stl.append_ledger(end); stl.mark_incomplete("2026-10-28", end.run_id, two)
     fw1 = '[2026-10-27 22:10:00.000][INF] x [msg=Node.Action.Starting] {"name":"AutoCollectRoute15End"}\n[2026-10-28 10:05:00.000][INF] x [msg=Node.Action.Starting] {"name":"AutoCollectRoute15Failed"}\n'
@@ -112,14 +114,14 @@ def _part_collect_history_db_and_main():
            (first.transitional, first.failed_tasks, first.script, okww.ok, end.ok, end.finished.astimezone(BJ).strftime("%H:%M")),
            (got.parts[-3:], collector.resolve_history_log(history, {"run_id": "2026-10-28/x/y"}), cr._history_log(history, ent) == got,
             ok_l[0].parts[-2] in ("978d8567-f7bf-4f9f-b402-6afca1880ba0", "a1a4259e-e90d-4749-bbbd-57f63d6ffd62"),
-            strip_incomplete_items(two, cr.GATHERING_UNDONE), stl.clear_incomplete_items("2026-10-28", end.run_id, cr.GATHERING_UNDONE), stl.read_ledger("2026-10-28")[0].get("incomplete"),
-            strip_incomplete_items("MaaEnd 这一轮有 1 项没干成，但它自己没报错：\n· 自动采集 真的走了路线：x", cr.GATHERING_UNDONE),
-            strip_incomplete_items("MaaEnd 这一轮没按你的设置跑：\n· 自动采集的设置：3 个路线选项", cr.GATHERING_UNDONE),
+            outcome.text(outcome.without(two, G)), stl.clear_incomplete_items("2026-10-28", end.run_id, G), outcome.text(stl.read_ledger("2026-10-28")[0].get("incomplete")),
+            outcome.without(outcome.verdict([C("自动采集 真的走了路线", False, "x", key=G)], "MaaEnd"), G),
+            outcome.without(st, G) == st,
             cr.judge(fw1, ["AutoCollectRoute15"], "2026-10-28 10:00:00"), cr.judge(fw2, ["AutoCollectRoute15"], "2026-10-27 23:57:00"))),
           ((4, sorted(["2026-10-28/arknights/MAA-05-01-00", "2026-10-28/wuwa/OK-WW-05-18-01", "2026-10-28/wuwa/OK-WW-05-19-51", "2026-10-28/endfield/MaaEnd-05-33-08"]), []),
            (True, "09:01", "09:17", 2, 24, {"4★": 2, "3★": 1}, "71bade62-8710-47f9-bd0d-3ef3f4efab47", "0.log"),
            (True, ["游戏更新成功，即将重启任务"], "OK-WW", True, True, "10:03"),
-           (("2026-10-28", "b6acb2fc-cd77-4f28-86dd-6f192c7d2f86", "0.log"), None, True, True, w1, True, w1, "", "MaaEnd 这一轮没按你的设置跑：\n· 自动采集的设置：3 个路线选项", {"AutoCollectRoute15": False}, {"AutoCollectRoute15": True})))
+           (("2026-10-28", "b6acb2fc-cd77-4f28-86dd-6f192c7d2f86", "0.log"), None, True, True, w1, True, w1, None, True, {"AutoCollectRoute15": False}, {"AutoCollectRoute15": True})))
 
     with _cap(logging.getLogger(collector.log.name), _Lines) as cap:
         bad = tmpdir() / "bad" / "automas"; (bad / "data").mkdir(parents=True); (bad / "history").mkdir()
@@ -712,7 +714,7 @@ def _part_hand_started_and_outcome_revert():
     TMP = tmpdir(); AUTOMAS, HIST = TMP / "AUTO-MAS", TMP / "history"; write_mas_yaml(AUTOMAS, scripts=[], queues=[]); (AUTOMAS / "debug").mkdir(); HIST.mkdir(); _env(TMP, ARK_AUTOMAS_DIR=str(AUTOMAS))
     from ark_relay.core import collector, texts
     from ark_relay.core.config import SERVER_TZ, RunRecord
-    from ark_relay.features import handle, makeup, report, runwatch, trigger
+    from ark_relay.features import handle, makeup, outcome, report, runwatch, trigger
 
     FX, RDAY, TASK = _fx("hand-started-1016"), "2026-10-16", "c6d40887-2c99-43e7-9bbf-a94f9bf49d6d"
     TODAY = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"); mv = lambda b: b.replace(RDAY.encode(), TODAY.encode())
@@ -819,8 +821,8 @@ def _part_hand_started_and_outcome_revert():
                       (e_ := _engine(_Notifier(), automas_dir=r, maaend_dir=None, history_dir=None)), setattr(e_, "_archive_maaend_evidence", lambda x: None), setattr(e_, "_maintenance_today", lambda g: False), e_)[2]
         rmk = lambda sc, st, ok=False, fl=None, rw=None: RunRecord(f"{TODAY}/{'arknights' if sc == 'MAA' else 'endfield'}/{sc}-{st:%H-%M-%S}", sc, "arknights" if sc == "MAA" else "endfield", st, st + timedelta(minutes=10), ok, list(fl or []), dict(rw or {}))
         for sc, gm, fl, rw, mkrw, undone, item, wl in (
-            ("MaaEnd", "终末地", ["基质刷取"], None, {"tasks_done": ["基质刷取"], "tasks_evidence": {"基质刷取": "x"}}, "MaaEnd 这一轮有 1 项没干成，但它自己没报错：\n· 基质刷取 真的刷了：日志里没有刷基质", "基质刷取", None),
-            ("MAA", "明日方舟", ["开始唤醒"], {"maa_unreachable": True}, None, "MAA 这一轮有 1 项没干成，但它自己没报错：\n· 基建换班：日志里没有换班", "基建换班", "明日方舟失败后自动补跑，还是没成（跑完了但没干完：基建换班）")):
+            ("MaaEnd", "终末地", ["基质刷取"], None, {"tasks_done": ["基质刷取"], "tasks_evidence": {"基质刷取": "x"}}, outcome.verdict([outcome.Check("基质刷取 真的刷了", False, "日志里没有刷基质", key="基质刷取")], "MaaEnd"), "基质刷取", None),
+            ("MAA", "明日方舟", ["开始唤醒"], {"maa_unreachable": True}, None, outcome.verdict([outcome.Check("基建换班", False, "日志里没有换班")], "MAA"), "基建换班", "明日方舟失败后自动补跑，还是没成（跑完了但没干完：基建换班）")):
             ev = bm(); fail = rmk(sc, atm(9, 5), fl=fl, rw=rw); handle._handle(ev, fail); ev._flush_pending(); mkr = makeup.maybe_run(ev, atm(10, 5))
             ev._verify_outcome = lambda r, m=undone: m; handle._handle(ev, rmk(sc, atm(10, 6), ok=True, rw=mkrw))
             ent = makeup.read_marker(ev.cfg.state_dir, TODAY)[sc]; fr = {x["run_id"]: x for x in ev.state.read_ledger(TODAY)}[fail.run_id]; tl = report._makeup_tech_line(ev.cfg.state_dir, TODAY)
@@ -828,7 +830,7 @@ def _part_hand_started_and_outcome_revert():
             check(f"revert {sc}", (mkr, ent["result"], ent["note"], (fr.get("raw") or {}).get("makeup_ok"), report.makeup_line(ev.cfg.state_dir, TODAY), f"还是没成（跑完了但没干完：{item}）" in tl and "走通了" not in tl, (tl == wl if wl else True), texts.plain(tl), am, pb, [t for t, _, a in ev.notifier.sent if a], dict(ev._pending)),
                   (True, makeup.FAILED, f"跑完了但没干完：{item}", None, "", True, True, [], (handle.UNRESOLVED, "补跑也没成"), [(sc, fail.user)], [texts.unresolved_undone(gm, "早班"), texts.unresolved(gm, "早班")], {}))
         e3 = bm(); makeup._write_marker(e3.cfg.state_dir, TODAY, {"MaaEnd": {"dispatched_at": atm(10, 5).isoformat(), "result": makeup.DISPATCHED, "tries": 1, "tasks": [makeup.WHOLE_MAAEND], "prep_note": "背包满了，但找不到存放背包"}})
-        r3m = rmk("MaaEnd", atm(10, 6), ok=True); makeup.on_record(e3, r3m); makeup._TIE_UP.pop(r3m.run_id, None); makeup.after_outcome(e3, r3m, f"MaaEnd 这一轮{texts.OUTCOME_SETTINGS_HEAD}\n· 基质刷取：被重置了"); ent3 = makeup.read_marker(e3.cfg.state_dir, TODAY)["MaaEnd"]
+        r3m = rmk("MaaEnd", atm(10, 6), ok=True); makeup.on_record(e3, r3m); makeup._TIE_UP.pop(r3m.run_id, None); makeup.after_outcome(e3, r3m, outcome.verdict([outcome.Check("基质刷取", False, "被重置了", kind=outcome.SETTINGS)], "MaaEnd")); ent3 = makeup.read_marker(e3.cfg.state_dir, TODAY)["MaaEnd"]
         e4 = bm(); handle._handle(e4, rmk("MAA", atm(9, 5), fl=["开始唤醒"], rw={"maa_unreachable": True})); e4._flush_pending(); makeup.maybe_run(e4, atm(10, 5)); e4._verify_outcome = lambda r: None; handle._handle(e4, rmk("MAA", atm(10, 6), ok=True)); n4 = len(e4.notifier.sent); e4._flush_pending()
         check("crash replay revert & passing control",
               (ent3["result"], "设置被重置成默认值：基质刷取" in ent3["note"], "背包满了" in ent3["note"], texts.plain(report.makeup_line(e3.cfg.state_dir, TODAY)),
@@ -930,9 +932,9 @@ def _part_preaudit_p2_p3():
         def __exit__(self, *a): return False
     btn = types.SimpleNamespace(Name="开始更新", ControlTypeName="ButtonControl", IsEnabled=True, GetChildren=lambda: [], GetInvokePattern=lambda: types.SimpleNamespace(Invoke=lambda: ev.append("invoke")))
     rc = types.SimpleNamespace(GetChildren=lambda: (ev.append("enum"), [types.SimpleNamespace(Name="鸣潮启动器", ControlTypeName="WindowControl", ClassName="LauncherWnd", IsEnabled=True, GetChildren=lambda: [btn])])[1])
-    wt = threading.Thread(target=lambda: ures.append(desktop.uia_click_button("title:鸣潮", "开始更新", uia=types.SimpleNamespace(UIAutomationInitializerInThread=FInit, GetRootControl=lambda: rc)))); wt.start(); wt.join(3.0)
-    okb, msgb = desktop.uia_click_button("title:鸣潮", "开始更新", uia=types.SimpleNamespace(UIAutomationInitializerInThread=BInit, GetRootControl=lambda: rc))
-    with _swap(config, IS_WINDOWS=False): nwin = desktop.uia_click_button("title:鸣潮", "开始更新")[1]
+    wt = threading.Thread(target=lambda: ures.append(desktop.uia_click_button(None, "开始更新", uia=types.SimpleNamespace(UIAutomationInitializerInThread=FInit, GetRootControl=lambda: rc)))); wt.start(); wt.join(3.0)
+    okb, msgb = desktop.uia_click_button(None, "开始更新", uia=types.SimpleNamespace(UIAutomationInitializerInThread=BInit, GetRootControl=lambda: rc))
+    with _swap(config, IS_WINDOWS=False): nwin = desktop.uia_click_button(None, "开始更新")[1]
 
     hc_n = next(n for n in ast.parse((HERE.parents[1] / "scripts" / "mac" / "lib" / "healthcheck.py").read_text(encoding="utf-8")).body if isinstance(n, ast.FunctionDef) and n.name == "read_modes")
     hc_ns = {"Path": Path}; exec(compile(ast.Module(body=[hc_n], type_ignores=[]), "healthcheck.py", "exec"), hc_ns)

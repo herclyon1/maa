@@ -19,7 +19,7 @@ relay picks up the new ones without a restart.
 from __future__ import annotations
 
 from collections import Counter, namedtuple
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import bisect
 import logging
@@ -1263,10 +1263,10 @@ def maaend_checks(text: str, on_error_names: list[str], own_log: bool = False,
             for key, evidence, what in _MAAEND_WORK:
                 if key not in name:
                     continue
-                out.append(Check(f"{key} 真的{what}", True) if evidence.search(seg)
+                out.append(Check(f"{key} 真的{what}", True, key=key) if evidence.search(seg)
                            else Check(key, True, kind=SATISFIED) if key == "基质刷取" and _MAAEND_ESSENCE_MET.search(seg)
                            else Check(key, True, kind=SKIPPED) if _MAAEND_SKIPPED.search(seg)
-                           else Check(f"{key} 真的{what}", False, f"{key} {secs} 秒就报「任务完成」，日志里没有{what}的痕迹"))
+                           else Check(f"{key} 真的{what}", False, f"{key} {secs} 秒就报「任务完成」，日志里没有{what}的痕迹", key=key))
             start = None
     # A route that hit 「战斗中无法使用」 gathered nothing (collector_maaend.blocked_routes): booked
     # as RETRY for collect_retry before power-off, not a failed Check; the retry decides the group alarm.
@@ -1372,7 +1372,8 @@ def maa_checks(text: str, *, raw: dict | None = None, expect_fight: bool | None 
     if dangling.get("CloseDown") and _closedown_after_all_done(text):
         del dangling["CloseDown"]
     out = [
-        Check("每一项都做到了结尾", not dangling, "" if not dangling else "开了没收尾：" + "、".join(sorted(dangling))),
+        Check("每一项都做到了结尾", not dangling, "" if not dangling else "开了没收尾：" + "、".join(sorted(dangling)),
+              data={"items": sorted(dangling)} if dangling else {}),
         Check("没有哪一项报错或被中止", not bad, "" if not bad else "、".join(sorted(set(bad)))),
     ]
     fs = fight_state(text, raw, expect_fight) if raw is not None else ""
@@ -1406,6 +1407,38 @@ def summarize(checks: list[Check], who: str) -> str | None:
     if ok := [c.label for c in checks if c.ok and c.kind not in (SKIPPED, SATISFIED, RETRY)]:
         lines.append("干成的：" + "、".join(ok))
     return "\n".join(lines)
+
+
+# 账本 incomplete 存的「没干完」：{"who", "checks"}，下游按 key / kind / data 判，中文只在推送和日报那一刻由
+# summarize 渲染。12-08 前的旧账本、以及结果核对本身出错时，存的是一段中文：照原样显示，不拆项。
+def verdict(checks: list[Check], who: str) -> "dict | None":
+    return {"who": who, "checks": [asdict(c) for c in checks]} if any(not c.ok for c in checks) else None
+
+
+def _bad(v) -> list[Check]:
+    return [c for c in (Check(**d) for d in v["checks"]) if not c.ok] if isinstance(v, dict) else []
+
+
+def text(v) -> str:
+    return (summarize([Check(**d) for d in v["checks"]], v["who"]) or "") if isinstance(v, dict) else str(v or "")
+
+
+def undone_items(v) -> list[str]:
+    """没干成的事（「基建换班」「自动采集」，开了没收尾的按任务链逐个列）；只剩设置被重置时列设置项。"""
+    bad = _bad(v)
+    return [x for c in ([c for c in bad if c.kind != SETTINGS] or bad) for x in (c.data.get("items") or [c.key or c.label])]
+
+
+def settings_only(v) -> bool:
+    return bool(bad := _bad(v)) and all(c.kind == SETTINGS for c in bad)
+
+
+def without(v, key: str):
+    """去掉 key 那一项没干成之后还剩的；什么都不剩时 None。旧账本的中文段落拆不了，原样返回。"""
+    if not isinstance(v, dict):
+        return v
+    checks = [d for d in v["checks"] if d["ok"] or d.get("key") != key]
+    return {**v, "checks": checks} if any(not d["ok"] for d in checks) else None
 
 
 # The module logger, so tests can capture it as <module>.log (scripts/mac/lib/loggernames.py).

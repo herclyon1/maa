@@ -948,7 +948,7 @@ def _part_flush_undone_and_verdict():
     _relay_env()
     from ark_relay.core import engine as eng, texts
     from ark_relay.core.config import SERVER_TZ, RunRecord
-    from ark_relay.features import errwatch, handle
+    from ark_relay.features import errwatch, handle, outcome
 
     TODAY = _snap_of([("MAA", "arknights", "完成"), ("OK-WW", "wuwa", "异常"), ("MaaEnd", "endfield", "运行")])
     rnds = lambda: [RunRecord(rid, "OK-WW", "wuwa", datetime(2026, 10, 1, *a, tzinfo=SERVER_TZ), datetime(2026, 10, 1, *b, tzinfo=SERVER_TZ), False, ["OK-WW 运行超时"], {})
@@ -980,10 +980,10 @@ def _part_flush_undone_and_verdict():
         lf, lo = run_fb(["down"]), run_fb([]); gv = getattr(lf[0], errwatch.ALARM, None)
     vr = tmpdir(); ev = types.SimpleNamespace(cfg=types.SimpleNamespace(maaend_dir=vr, maa_dir=None, automas_dir=None, state_dir=vr))
     mvr = lambda sc, lp=None: RunRecord(f"2026-10-12/u/{sc}-06-58-38", sc, "u", START, START + timedelta(minutes=40), True, log_path=lp)
-    mm = handle._verify_outcome(ev, mvr("MAA")) or ""
+    mm = outcome.text(handle._verify_outcome(ev, mvr("MAA")))
     check("undone fallback & missing history log",
           ((len(lf), gv[0], all(w in gv[1] for w in ("刷体力：没进本", "每日任务", "https://cos.example/okww.zip")), getattr(lo[0], errwatch.ALARM, None)),
-           [(m is not None, "AUTO-MAS 这一轮的运行日志" in (m or "")) for sc in ("MaaEnd", "OK-WW") for m in (handle._verify_outcome(ev, mvr(sc)),)],
+           [(m is not None, "AUTO-MAS 这一轮的运行日志" in outcome.text(m)) for sc in ("MaaEnd", "OK-WW") for m in (handle._verify_outcome(ev, mvr(sc)),)],
            (handle._verify_outcome(ev, mvr("MaaEnd", _write(vr / "e.log", ""))) is not None, "MAA 自己的日志" in mm, "AUTO-MAS 这一轮" in mm)),
           ((1, texts.ROUND_INCOMPLETE, True, None), [(True, True), (True, True)], (True, True, False)))
 

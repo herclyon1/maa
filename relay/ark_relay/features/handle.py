@@ -356,14 +356,14 @@ def _push_undone(eng, rec: RunRecord, msg: str, page: str) -> tuple[str, list]:
     # The caller has just tried the bundle (_ship_evidence); no second upload here.
     note = "" if page else texts.EVIDENCE_NOT_SHIPPED + "\n"
     # Settings reset to defaults is said as such, not as 「没干完」 (outcome.summarize).
-    if texts.outcome_settings_only(msg):
+    if outcome.settings_only(msg):
         title = texts.unresolved_settings(game, shift)
         first = texts._with_page(f"{game}{shift}跑完了，但新版本把设置重置成了默认值" + (f"：{u}" if (u := undone_label(msg)) else "") + "，这一类不补跑", page)
     else:
         title = texts.unresolved_undone(game, shift)
         first = texts.unresolved_undone_head(game, shift, undone_label(msg), page,
                                              _gathering_retry_note(eng, rec, msg))
-    body = first + note + "\n" + msg
+    body = first + note + "\n" + outcome.text(msg)
     return title, _push_now(eng, day, UNRESOLVED_KIND, rec.run_id, title, body)
 
 
@@ -374,7 +374,7 @@ def _gathering_retry_note(eng, rec: RunRecord, msg: str) -> str:
     the round's log names no such route, and when that cannot be read: the alarm goes out
     at once either way, this only keeps its first line true."""
     from ark_relay.features import collect_retry, makeup  # noqa: PLC0415
-    if rec.script != "MaaEnd" or makeup.GATHERING not in _undone_items(msg):
+    if rec.script != "MaaEnd" or makeup.GATHERING not in outcome.undone_items(msg):
         return ""
     try:
         names, state = collect_retry.retry_ahead(eng, rec)
@@ -928,9 +928,9 @@ def _healed_title(eng, rec: RunRecord, day: str) -> str:
     return texts.self_healed(rec.script)
 
 
-def _judged(rec: RunRecord, checks: list, who: str, **extra) -> str | None:
-    """outcome.summarize(checks, who)."""
-    return outcome.summarize(checks, who)
+def _judged(rec: RunRecord, checks: list, who: str, **extra) -> "dict | None":
+    """outcome.verdict(checks, who): what the ledger keeps; outcome.text renders it."""
+    return outcome.verdict(checks, who)
 
 
 def _activity_topup(eng, rec: RunRecord, text: str, checks: list) -> None:
@@ -942,7 +942,7 @@ def _activity_topup(eng, rec: RunRecord, text: str, checks: list) -> None:
         log.warning("鸣潮活跃晚班补没记上", exc_info=True)
 
 
-def _verify_outcome(eng, rec: RunRecord) -> str | None:
+def _verify_outcome(eng, rec: RunRecord) -> "dict | str | None":
     """Check against the evidence what this round actually accomplished; returns None when everything was done.
 
     The criteria live in `outcome.py`, with samples taken from real logs. This
@@ -1464,28 +1464,9 @@ def after_makeup(eng, rec, now: datetime | None = None) -> tuple[str, str]:
 
 # ------------------------------------------- rounds left undone (「没干完」)
 
-_DANGLING = "开了没收尾："
-
-
-def _undone_items(msg: str) -> list[str]:
-    """The items an outcome summary (outcome.summarize) lists as not done."""
-    out: list[str] = []
-    for line in (msg or "").splitlines():
-        if out and line.endswith(texts.OUTCOME_SETTINGS_HEAD):
-            break
-        if not line.startswith("· "):
-            continue
-        label, _, detail = line[2:].partition("：")
-        if detail.startswith(_DANGLING):
-            out += [x for x in detail[len(_DANGLING):].split("、") if x.strip()]
-        else:
-            out.append(label.split(" 真的", 1)[0].strip())
-    return out
-
-
-def undone_label(msg: str) -> str:
-    """「基建换班、自动采集」 for the alarm's head; '' when the summary lists none."""
-    items = list(dict.fromkeys(_undone_items(msg)))
+def undone_label(msg) -> str:
+    """「基建换班、自动采集」 for the alarm's head (outcome.undone_items); '' when none is known."""
+    items = list(dict.fromkeys(outcome.undone_items(msg)))
     return "、".join(items[:3]) + ("…" if len(items) > 3 else "")
 
 
@@ -1975,14 +1956,14 @@ def _handle_success(eng, rec: RunRecord, key: tuple) -> None:
         # Bundle first, so the alarm carries the link (the round is over: this
         # alarm is the final word on it, and the daily row gets the link too).
         page = _ship_evidence(eng, rec)
-        full = msg + (f"\n\n证据包：{page}" if page else "")
+        full = outcome.text(msg) + (f"\n\n证据包：{page}" if page else "")
         if rec.script in ("MAA", "MaaEnd"):
             title, errs = _push_undone(eng, rec, msg, page)
         else:
             title = texts.ROUND_INCOMPLETE
             errs = eng.notifier.send(title, full, alert=True)
         from ark_relay.features import errwatch as ew  # noqa: PLC0415
-        log.warning("⚠️ %s %s 有项目没干成：\n%s", rec.script, rec.run_id, msg,
+        log.warning("⚠️ %s %s 有项目没干成：\n%s", rec.script, rec.run_id, outcome.text(msg),
                     extra=ew.alarm(title, full) if errs else ew.group_pushed(title, errs, eng.notifier))
         return
     if wait_makeup:
@@ -2214,7 +2195,7 @@ def _hand_started_alarm(eng, rec: RunRecord, key: tuple) -> "tuple[str, str, str
         if msg := eng._verify_outcome(rec):
             eng.state.mark_incomplete(day, rec.run_id, msg)
             page = _ship_evidence(eng, rec)
-            return day, kind, texts.ROUND_INCOMPLETE, (texts.HAND_STARTED_NOTE + "\n" + msg
+            return day, kind, texts.ROUND_INCOMPLETE, (texts.HAND_STARTED_NOTE + "\n" + outcome.text(msg)
                                                        + (f"\n\n证据包：{page}" if page else ""))
         log.info("🖐 %s %s 是有人在 AUTO-MAS 上手动开的，跑完了，静默记账", rec.script, rec.run_id)
         return None

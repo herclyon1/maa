@@ -148,9 +148,6 @@ def blocked_route_ids(automas_log: str, shot_names: list[str], zh_cn: dict,
 _UNKNOWN_SAID: set[str] = set()
 
 
-# outcome.maaend_checks' undone item for gathering (「· 自动采集 真的走了路线：…」); the
-# settings item 「· 自动采集的设置：…」 is not the retry's to clear.
-GATHERING_UNDONE = "自动采集 真的"
 STAMP_FMT = "%Y-%m-%d %H:%M:%S"   # `since` for the maafw.log readers below (_after)
 
 
@@ -1105,7 +1102,7 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
     except Exception as exc:  # the retry must never take the service down
         log.exception("补跑本身出错")
         verdict, note = {r: None for r in routes}, f"补跑没跑起来：{type(exc).__name__}"
-    from ark_relay.features import errwatch  # noqa: PLC0415
+    from ark_relay.features import errwatch, makeup  # noqa: PLC0415
     from ark_relay.features.preupdate import going_down  # noqa: PLC0415
     if going_down():
         # 中继正在停止打断了补跑（尚未得出路线结论）：印记不写 finished，留待下次启动补跑；
@@ -1147,7 +1144,7 @@ def maybe_run(eng, now: datetime | None = None, day: str | None = None) -> bool:
                     ev["not_restored"])
     if not failed and not unknown:
         # 仅清除采集自身未完成项；首趟失败但补跑走通仍直推企微群报闭环并排查首趟失败原因。
-        eng.state.clear_incomplete_items(day, last["run_id"], GATHERING_UNDONE)
+        eng.state.clear_incomplete_items(day, last["run_id"], makeup.GATHERING)
         errs = eng.notifier.send(texts.COLLECT_RETRY_OK, body, alert=True)
         log.warning("自动采集补跑：首趟失败路线已补跑走通（%s），原故障仍须排查",
                     "、".join(route_label(r, zh) for r in routes),

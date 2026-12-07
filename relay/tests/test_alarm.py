@@ -831,8 +831,8 @@ def _part_unresolved():
     AUTOMAS = _automas([("早班", ["09:00"], ["MAA", "MaaEnd", "OK-WW"]), ("晚班", ["21:30"], ["MAA"])])
     D, at = _today()
     PAGE = "https://cos.example/run.zip"
-    MAA_UNDONE = "MAA 这一轮有 1 项没干成，但它自己没报错：\n· 基建换班：日志里没有换班"
-    MAA_X = "MAA 这一轮有 1 项没干成，但它自己没报错：\n· 基建换班：x"
+    MAA_UNDONE = outcome.verdict([outcome.Check("基建换班", False, "日志里没有换班")], "MAA")
+    MAA_X = outcome.verdict([outcome.Check("基建换班", False, "x")], "MAA")
     class Notes:
         def __init__(self, fail=False):
             self.sent, self.fail = [], fail
@@ -971,21 +971,21 @@ def _part_unresolved():
     run(e, rec("MAA", at(21, 35), ok=True), flush=False)
     check("晚班没干完：再报", alarms(e)[2:], [texts.unresolved_undone("明日方舟", "晚班")])
     print("\n[终末地只是设置被新版本重置：照样进群，但说「没按你的设置跑」，不说没干完]")
-    _reset = outcome.summarize([outcome.Check("任务全部完成（跑完没自己退出）", True),
+    _reset = outcome.verdict([outcome.Check("任务全部完成（跑完没自己退出）", True),
                                 *outcome._dropped_checks(["AutoStockBuyDailyGoodsValleyIV", "AutoStockBuyDailyGoodsWuling"])],
                                "MaaEnd")
     e = run(build(verify=_reset), rec("MaaEnd", at(9, 5), ok=True), flush=False)
     check("进群一条，标题是没按你的设置跑", alarms(e), [texts.unresolved_settings("终末地", "早班")])
     check("头一行", head(e), f"终末地早班跑完了，但新版本把设置重置成了默认值：自动囤货的设置，这一类不补跑（证据包 {PAGE}）")
     check("整条不说没干完 / 没干成", "没干" not in last_body(e), True)
-    _mixed = outcome.summarize([outcome.Check("自动采集 真的走了路线", False, "自动采集 38 秒就报「任务完成」，日志里没有走了路线的痕迹"),
+    _mixed = outcome.verdict([outcome.Check("自动采集 真的走了路线", False, "自动采集 38 秒就报「任务完成」，日志里没有走了路线的痕迹", key="自动采集"),
                                 *outcome._dropped_checks(["AutoCollectRoutes", "SendWrongGift"])], "MaaEnd")
     e = run(build(verify=_mixed), rec("MaaEnd", at(9, 5), ok=True), flush=False)
     check("真没干成 + 设置被重置：按没干完进群", alarms(e), [texts.unresolved_undone("终末地", "早班")])
     check("头一行只点名真没干成的那项，不把设置算进没干完", head(e), f"终末地早班跑完了但没干完：自动采集，这一类不补跑（证据包 {PAGE}）")
     check("设置那两行还在正文里", "· 自动采集的设置：" in last_body(e) and "· 其他的设置：" in last_body(e), True)
     print("\n[终末地没干完的是自动采集：照样当场进群，第一句不再说「这一类不补跑」，说路线会单独补（账本 #166 #170）]")
-    _only = outcome.summarize([outcome.Check("自动采集 真的走了路线", False, "路线2：协议纹石采集失败")], "MaaEnd")
+    _only = outcome.verdict([outcome.Check("自动采集 真的走了路线", False, "路线2：协议纹石采集失败", key="自动采集")], "MaaEnd")
     _routes = ["采集血菌", "采集协议纹石（路线2）"]
     _saved_ahead = _cr.retry_ahead
     COLLECT_UNDONE = f"终末地早班跑完了但没干完：自动采集，这一类不补跑（证据包 {PAGE}）"
@@ -1010,20 +1010,19 @@ def _part_unresolved():
     _cr.retry_ahead = lambda eng, r: _asked.append(r.script) or (list(_routes), _cr.AHEAD)
     for label, script, verify in (
             ("明日方舟的没干完不问采集路线，照旧说这一类不补跑", "MAA",
-             outcome.summarize([outcome.Check("基建换班 真的换了", False, "没换")], "MAA")),
+             outcome.verdict([outcome.Check("基建换班 真的换了", False, "没换", key="基建换班")], "MAA")),
             ("终末地没干完的不是自动采集：也不问，照旧", "MaaEnd",
-             outcome.summarize([outcome.Check("基质刷取 真的刷了", False, "没刷")], "MaaEnd"))):
+             outcome.verdict([outcome.Check("基质刷取 真的刷了", False, "没刷", key="基质刷取")], "MaaEnd"))):
         e = run(build(verify=verify), rec(script, at(9, 5), ok=True), flush=False)
         check(label, (_asked, "这一类不补跑" in head(e)), ([], True))
     _cr.retry_ahead = _saved_ahead
     print("\n[终末地只差自动采集 / 应急理智加强剂：照样进群]")
-    e = run(build(verify="MaaEnd 这一轮有 1 项没干成，但它自己没报错：\n"
-                         "· 自动采集 真的走了路线：自动采集 38 秒就报「任务完成」，日志里没有走了路线的痕迹\n干成的：MaaEnd 跑完"),
+    e = run(build(verify=outcome.verdict([outcome.Check("自动采集 真的走了路线", False, "自动采集 38 秒就报「任务完成」，日志里没有走了路线的痕迹", key="自动采集"),
+                                          outcome.Check("MaaEnd 跑完", True)], "MaaEnd")),
             rec("MaaEnd", at(9, 5), ok=True), flush=False)
     check("没干完只差自动采集：进群", alarms(e), [texts.unresolved_undone("终末地", "早班")])
     check("头一行写出自动采集", last_body(e).startswith("终末地早班跑完了但没干完：自动采集"), True)
-    e._verify_outcome = lambda r: ("MaaEnd 这一轮有 1 项没干成，但它自己没报错：\n"
-                                   "· 🧺自动采集 真的采集了：🧺自动采集 38 秒就报「任务完成」，日志里没有采集的痕迹")
+    e._verify_outcome = lambda r: outcome.verdict([outcome.Check("🧺自动采集 真的采集了", False, "🧺自动采集 38 秒就报「任务完成」，日志里没有采集的痕迹", key="自动采集")], "MaaEnd")
     run(e, rec("MaaEnd", at(9, 30), ok=True), flush=False)
     check("只有自动采集没收尾：也进群", len(alarms(e)), 2)
     e._verify_outcome = lambda r: None

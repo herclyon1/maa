@@ -438,12 +438,6 @@ def unresolved_undone(game: str, shift: str) -> str:
 OUTCOME_SETTINGS_HEAD = "这一轮没按你的设置跑（新版本把设置重置成了默认值）："
 
 
-def outcome_settings_only(msg: str) -> bool:
-    """An outcome summary that says only that settings were reset, nothing left undone."""
-    first = (msg or "").split("\n", 1)[0]
-    return first.endswith(OUTCOME_SETTINGS_HEAD) and not first.startswith("另外")
-
-
 # MaaEnd's essence farming in target mode ends with 「勾选武器的基质均已满足，结束任务」
 # when the ticked weapons' essences are already owned (upstream plan_action.go
 # "all targets satisfied"): nothing farmed, no sanity spent, not a fault.

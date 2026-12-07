@@ -438,7 +438,7 @@ def _part_replay():
     def verdict_judge(js: Path, day_root: Path, spec: dict) -> dict:
         """What the outcome check makes of one record, with its sidecar files where the relay reads them."""
         from ark_relay.core.ledger import State
-        from ark_relay.features import handle
+        from ark_relay.features import handle, outcome
         rec = collector.parse_record(js, day_root)
         with tempfile.TemporaryDirectory() as tmp:
             maaend = Path(tmp) / "maaend"
@@ -457,7 +457,7 @@ def _part_replay():
             eng.state = State(Path(tmp) / "state")
             eng.state.append_ledger(rec)
             handle._ship_evidence = lambda eng, rec: None      # never upload from a test
-            says = handle._verify_outcome(eng, rec)
+            says = outcome.text(handle._verify_outcome(eng, rec))
         return {"says": says.splitlines()[0] if says else None,
                 "maaend_no_self_exit": "maaend_no_self_exit" in rec.raw}
 

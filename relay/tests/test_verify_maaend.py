@@ -618,6 +618,7 @@ def _part_maaend_checks():  # noqa: C901
     and 自动采集 walking only routes 1-3 is work done."""
     from ark_relay.core import texts
     from ark_relay.features import handle, outcome
+    from ark_relay.features import outcome as _oc
     from ark_relay.features.outcome import maaend_checks, summarize
 
     HISTORY = "\n".join(f"[2026-08-29 09:3{i}:00.000] 任务开始: 任务{i}\n"
@@ -667,7 +668,8 @@ def _part_maaend_checks():  # noqa: C901
     check("会给出人话告警", msg is not None and "没干成" in msg)
     check("没干成只数真没干的那一项", msg.splitlines()[0], "MaaEnd 这一轮有 1 项没干成，但它自己没报错：")
     check("设置被重置另起一段，不算没干成", "另外这一轮没按你的设置跑（新版本把设置重置成了默认值）：" in msg)
-    check("同时有没干成时不算「只是设置」", texts.outcome_settings_only(msg), False)
+    check("同时有没干成时不算「只是设置」", _oc.settings_only(_oc.verdict(got, "MaaEnd")), False)
+    check("没干成的事只列自动采集（按 key，不抠中文）", _oc.undone_items(_oc.verdict(got, "MaaEnd")), ["自动采集"])
 
     print("\n[09:39 那趟：日常全做了、基质刷了三次——不能误伤]")
     got2 = maaend_checks((F10 / "MaaEnd-05-38-38.log").read_text(encoding="utf-8")
@@ -704,7 +706,8 @@ def _part_maaend_checks():  # noqa: C901
     msg3 = summarize(maaend_checks(hist1010 + "\n" + app1010, [], own_log=True), "MaaEnd") or ""
     check("只有设置被重置：不说「没干成」", "没干成" not in msg3)
     check("只有设置被重置：开头说没按你的设置跑", msg3.splitlines()[0], "MaaEnd 这一轮没按你的设置跑（新版本把设置重置成了默认值）：")
-    check("推送认得这是「只是设置」", texts.outcome_settings_only(msg3), True)
+    v3 = _oc.verdict(maaend_checks(hist1010 + "\n" + app1010, [], own_log=True), "MaaEnd")
+    check("推送认得这是「只是设置」", (_oc.settings_only(v3), _oc.text(v3) == msg3), (True, True))
     check("同一项出现几次只算一次", "6 个" in bad(maaend_checks("\n".join([app1010] * 3), [], own_log=True)).get("自动囤货的设置", ""))
     check("别的 WARN（隐藏主窗口失败）不算丢设置", not any(k.endswith("的设置") for k in bad(maaend_checks(
         "2026-10-10 09:14:22 WARN  [App] 自启动时隐藏主窗口失败: Command plugin:window|hide not allowed by ACL\n", []))))

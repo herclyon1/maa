@@ -1211,12 +1211,12 @@ def is_pending_ok(state_dir, rec) -> bool:
     return any(True for _ in _booked_ok(state_dir, script, started, run_id))
 
 
-def _undone_note(undone: str) -> str:
+def _undone_note(undone) -> str:
     """Short plain-Chinese reason for a make-up AUTO-MAS booked OK but outcome check rejected."""
-    from ark_relay.core import texts  # noqa: PLC0415
+    from ark_relay.features import outcome  # noqa: PLC0415
     from ark_relay.features.handle import undone_label  # noqa: PLC0415
     label = undone_label(undone)
-    if texts.outcome_settings_only(undone):
+    if outcome.settings_only(undone):
         return "跑完了，但设置被重置成默认值" + (f"：{label}" if label else "")
     return "跑完了但没干完" + (f"：{label}" if label else "")
 

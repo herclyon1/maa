@@ -565,7 +565,8 @@ def _part_maaend_log_parsing_and_sanity():
         p.write_text(tx, encoding="utf-8") if tx is not None else p.write_bytes(b"png"); os.utime(p, (w.timestamp(),) * 2)
     atx, hub = handle._maaend_app_log(rub, st1, un1), rub / "MaaEnd-11-23-07.log"
     hub.write_text("[2026-10-01 15:24:20.000] 任务开始: 🛍️信用点购物\n[2026-10-01 15:29:40.000] 任务完成: 🛍️信用点购物\n", encoding="utf-8")
-    mub = handle._verify_outcome(types.SimpleNamespace(cfg=types.SimpleNamespace(maaend_dir=rub, state_dir=rub)), RunRecord(run_id="2026-10-01/endfield/MaaEnd-11-23-07", script="MaaEnd", user="endfield", started=st1, finished=en1, ok=True, log_path=hub)) or ""
+    mub = handle._verify_outcome(types.SimpleNamespace(cfg=types.SimpleNamespace(maaend_dir=rub, state_dir=rub)), RunRecord(run_id="2026-10-01/endfield/MaaEnd-11-23-07", script="MaaEnd", user="endfield", started=st1, finished=en1, ok=True, log_path=hub))
+    mub = outcome.text(mub)
     check("sanity / anchor / fit / one-formula / upper-bound", (
         g1.get("sanity"), g1.get("sanity_cap"), g2.get("sanity"), g2.get("protocol_runs"), g2.get("sanity_exhausted"), g3.get("sanity"),
         "sanity" in ptxt("[2026-08-25 09:00:00.000] 任务完成: 🎁基建任务\n"), collector._END_SANITY_SEC_PER_POINT, collector._OKWW_SEC_PER_POINT,

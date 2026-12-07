@@ -561,7 +561,7 @@ def _part_archive_relay_and_held_evidence():  # noqa: C901
     os.environ.update(ARK_HISTORY_DIR=str(TMP / "history"), ARK_AUTOMAS_DIR=str(am), ARK_STATE_DIR=str(TMP / "state"), **_QUIET)
     from ark_relay.core import engine as eng_mod, ledger as core, statestore as techlog, texts
     from ark_relay.core.config import SERVER_TZ, Config, RunRecord
-    from ark_relay.features import errwatch, evidence, handle
+    from ark_relay.features import errwatch, evidence, handle, outcome
 
     # 1. _warn_if_evidence_stale & _archive_maaend_evidence
     at = lambda *a: datetime(*a, tzinfo=SERVER_TZ)
@@ -628,7 +628,7 @@ def _part_archive_relay_and_held_evidence():  # noqa: C901
         e3 = mk_e(tmpdir()); e3._already_alerted = lambda d, k: handle._already_alerted(e3, d, k); e3._mark_alerted = lambda d, k: handle._mark_alerted(e3, d, k)
         e3._unsent_unresolved, e3.SOFT_FAILS = [], {"应急理智加强剂", "自动采集"}
         r3 = mk_r(f"{day24}/arknights/MAA-17-30-02", "MAA", True); e3.state.append_ledger(r3)
-        e3._verify_outcome = lambda r: "MAA 这一轮有 1 项没干成，但它自己没报错：\n· 基建换班：没换上"; handle._handle_success(e3, r3, ("MAA", "u"))
+        e3._verify_outcome = lambda r: outcome.verdict([outcome.Check("基建换班", False, "没换上")], "MAA"); handle._handle_success(e3, r3, ("MAA", "u"))
         p3, ent3 = [(t, b) for t, b, a in e3.notifier.sent if a], e3.state.read_ledger(day24)[0]
     cfg_s = Config(); cfg_s.state_dir, cfg_s.history_dir = tmpdir(), None
     es = eng_mod.Engine(cfg_s, source=_NoSource(), state=core.State(cfg_s.state_dir), notifier=Notes())
@@ -642,7 +642,7 @@ def _part_archive_relay_and_held_evidence():  # noqa: C901
            [(t, a) for t, _, a in e1.notifier.sent[bn:]], any("只进日报" in m for m in hl.lines), e1._pending,
            len(al2), "证据包：https://cos.example/MAA.zip" in al2[0], (e2.state.read_ledger(day24)[0].get("raw") or {}).get("evidence_page"),
            [t for t, _, _ in e3.notifier.sent if t == texts.ROUND_INCOMPLETE], [t for t, _ in p3], p3[0][1].splitlines()[0],
-           ent3.get("incomplete"), (ent3.get("raw") or {}).get("evidence_page"), pg, len(sv), "里面 14 个文件" in sv[0] and "里面 1 个文件" not in sv[0]),
+           outcome.text(ent3.get("incomplete")), (ent3.get("raw") or {}).get("evidence_page"), pg, len(sv), "里面 14 个文件" in sv[0] and "里面 1 个文件" not in sv[0]),
           ([at24s(9, 2, 1)] * 2, False, 2, True, False, False, "https://cos.example/MAA.zip", "https://cos.example/MAA.zip", True, False, True, [],
            [(texts.self_healed("MAA"), True)], False, {}, 1, True, "https://cos.example/MAA.zip", [], [texts.unresolved_undone("明日方舟", "早班")],
            "明日方舟早班跑完了但没干完：基建换班，这一类不补跑（证据包 https://cos.example/MAA.zip）",

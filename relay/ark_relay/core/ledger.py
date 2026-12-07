@@ -394,7 +394,8 @@ DONE, UNFIXED, BLOCKED = "done", "unfixed", "blocked"
 def outcome(e: dict) -> dict:
     """{"state": DONE | UNFIXED | BLOCKED, "why": 说给人听的, "cause": core.causes 的键（被挡时）}。"""
     if e.get("ok"):
-        why = str(e.get("incomplete") or "").strip()
+        from ark_relay.features import outcome as verdicts  # noqa: PLC0415 - features import core
+        why = verdicts.text(e.get("incomplete")).strip()
         return {"state": UNFIXED, "why": why} if why else {"state": DONE, "why": ""}
     if (c := causes.of(e.get("raw"))) and not causes.CAUSES[c].shutdown_waits:
         return {"state": BLOCKED, "why": causes.CAUSES[c].why, "cause": c}
@@ -761,14 +762,15 @@ def split_test(entries: list[dict], windows: list[dict]) -> tuple[list[dict], li
     return real, test
 
 
-def _incomplete_note(text: str) -> str:
-    """The daily row's note for a round the outcome check found wanting.
+def _incomplete_note(v) -> str:
+    """The daily row's note for a round the outcome check found wanting (`incomplete`, outcome.verdict).
 
     summarize() writes one bullet per line; here the bullets are joined with 「；」,
     except right after a 「：」. Settings reset to defaults: the work was done, not
     left undone, and the summary's own head would say 「没按你的设置跑」 a second time.
     """
-    reset = texts.outcome_settings_only(text)
+    from ark_relay.features import outcome as verdicts  # noqa: PLC0415 - features import core
+    reset, text = verdicts.settings_only(v), verdicts.text(v)
     if reset:
         text = text.partition("\n· ")[2]
     why = text.replace("\n· ", "；").replace("\n", "；").replace("：；", "：")
@@ -861,7 +863,7 @@ def format_daily(day: str, entries: list[dict], prose: str = "",
         # 正常完成的轮次：若带 incomplete 或隐藏异常，标题不得标全绿（明细已推群并记技术日志），日报只展示已完成的正常产出
         if e.get("incomplete"):
             has_anomalies = True
-            tech.append(f"{e['run_id']} {_incomplete_note(str(e['incomplete']))}")
+            tech.append(f"{e['run_id']} {_incomplete_note(e['incomplete'])}")
         okww_unread = e.get("script") == "OK-WW" and (
             bool(raw.get("okww_step_errors"))
             or any(UNVERIFIED_STEP in str(s) or "没读到" in str(s) for s in (raw.get("okww_steps") or []))
@@ -967,42 +969,6 @@ def _json_lines(lines: "list[str]", bad_lines: "list[tuple[str, str]]"):
         yield i, stripped, entry
 
 
-_UNDONE_HEAD = re.compile(r"这一轮有 (\d+) 项没干成")
-
-
-def strip_incomplete_items(why: str, keyword: str) -> str:
-    """outcome.summarize's paragraph less the 「· …」 items naming `keyword`; "" when no
-    item is left. The 「有 N 项没干成」 head is recounted, or dropped with its items."""
-    lines = why.splitlines()
-    kept = [ln for ln in lines if not (ln.startswith("· ") and keyword in ln)]
-    if len(kept) == len(lines):
-        return why
-    if not any(ln.startswith("· ") for ln in kept):
-        return ""
-    out: list[str] = []
-    i = 0
-    while i < len(kept):
-        ln = kept[i]
-        if m := _UNDONE_HEAD.search(ln):
-            j = i + 1
-            while j < len(kept) and kept[j].startswith("· "):
-                j += 1
-            if j == i + 1:
-                # No undone item left under this head: the settings head after it, if
-                # any, said 「另外…」 and now opens the paragraph.
-                who = ln[:m.start()].strip()
-                if j < len(kept) and kept[j].startswith("另外"):
-                    kept[j] = f"{who} {kept[j][len('另外'):]}"
-                i = j
-                continue
-            out.append(ln[:m.start()] + f"这一轮有 {j - i - 1} 项没干成" + ln[m.end():])
-            out += kept[i + 1:j]
-            i = j
-            continue
-        out.append(ln)
-        i += 1
-    return "\n".join(out)
-
 class State:
     """Which runs have been handled, and today's ledger.
 
@@ -1106,11 +1072,10 @@ class State:
         """
         return self._rewrite_entry(day, run_id, incomplete=why)
 
-    def clear_incomplete_items(self, day: str, run_id: str, keyword: str) -> bool:
-        """Drop from the line's `incomplete` only the undone items naming `keyword`
-        (strip_incomplete_items); the field empties only when no undone item is left.
-        """
-        return self._rewrite_entry(day, run_id, strip_kw=keyword)
+    def clear_incomplete_items(self, day: str, run_id: str, key: str) -> bool:
+        """Drop from the line's `incomplete` only the undone check `key` (outcome.without);
+        the field empties only when nothing is left undone."""
+        return self._rewrite_entry(day, run_id, strip_kw=key)
 
     def mark_raw(self, day: str, run_id: str, key: str, value) -> bool:
         """Set one raw field on the day's ledger line (the line is written first)."""
@@ -1137,8 +1102,8 @@ class State:
                     if incomplete is not _UNSET:
                         entry["incomplete"] = incomplete
                     elif strip_kw is not None:
-                        if why := entry.get("incomplete"):
-                            entry["incomplete"] = strip_incomplete_items(str(why), strip_kw)
+                        from ark_relay.features import outcome as verdicts  # noqa: PLC0415
+                        entry["incomplete"] = verdicts.without(entry.get("incomplete"), strip_kw)
                     elif raw_kv is not None:
                         raw = entry.get("raw") if isinstance(entry.get("raw"), dict) else {}
                         raw[raw_kv[0]] = raw_kv[1]

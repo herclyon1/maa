@@ -226,7 +226,8 @@ def _part_shift_rounds_and_unfixed():
     """Restart-after-shift, _round_of_newest chaining, _shift_unfixed matrix, stale morning shift, makeup dispatch."""
     _, _, STATE = _relay_env(_shifts(_S123), **_NO_PUSH)
     from ark_relay.core.config import SERVER_TZ; from ark_relay.core.ledger import State
-    from ark_relay.features import collect_retry, evidence as error_evidence, selfcheck as shiftcheck, shutdown, trigger
+    from ark_relay.features import collect_retry, evidence as error_evidence, outcome, selfcheck as shiftcheck, shutdown, trigger
+    gathering = outcome.verdict([outcome.Check("自动采集 真的走了路线", False, "没走通", key="自动采集")], "MaaEnd")
     REAL_UNFIXED = _without_unfixed_gate(shutdown); at = lambda h, m, s=0: datetime(2026, 10, 1, h, m, s, tzinfo=SERVER_TZ)
     _ledger(STATE, "2026-10-01", [
         _rec(r, s, "u", a, b, ok is True, [] if ok is True else (["OK-WW 运行超时"] if ok == "超时" else ["赠送干员礼物", "装备制造"]))
@@ -304,7 +305,9 @@ def _part_shift_rounds_and_unfixed():
         (M, [urec("MAA", 9, 30, False, ["开始作战"], maa_sanity_short={"have": 17, "cost": 25})], (), []),
         (M, [urec("MAA", 9, 30, False, ["剿灭"], annihilation=True), urec("MAA", 9, 45, True, annihilation=False)], (), ["明日方舟剿灭（剿灭）"]),
         (M, [urec("OK-WW", 11, 0, True, incomplete="· 每日活跃：60/100")], (), ["鸣潮（没干完：· 每日活跃：60/100）"]),
-        (M, [urec("MaaEnd", 9, 34, True, incomplete="· 自动采集 真的没走通")], (), []),
+        (M, [urec("MaaEnd", 9, 34, True, incomplete=gathering)], (), []),
+        # 12-08 前旧账本的中文段落不拆项：拿不准剩的是不是只有采集，按没修好留机
+        (M, [urec("MaaEnd", 9, 34, True, incomplete="· 自动采集 真的没走通")], (), ["终末地（没干完：· 自动采集 真的没走通）"]),
         (M, [urec("OK-WW", 11, 0, False, ["x"], transitional=True), urec("OK-WW", 11, 5, True)], (), []),
         (M, [urec("MaaEnd", 9, 34, False, TASKS, transitional=True, maaend_update_restart="v2.40")], (), END_TASKS),
         (M, [urec("OK-WW", 11, 0, False, ["每日活跃奖励"])], (), ["鸣潮（每日活跃奖励）"]),

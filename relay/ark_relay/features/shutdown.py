@@ -211,17 +211,13 @@ def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict
 BOOT_SLACK_S = 120   # the boot time is now - uptime, so two reads of one boot differ by seconds
 
 
-def _incomplete_unfixed(e: dict) -> str:
-    """Remaining undone summary of an ok=True record after dropping gathering-only items
-    (which collect_retry re-runs at the power-off moment); '' when nothing else is undone."""
-    why = str(e.get("incomplete") or "").strip()
-    if not why:
-        return ""
-    if e.get("script") == "MaaEnd":
-        from ark_relay.core.ledger import strip_incomplete_items  # noqa: PLC0415
-        from ark_relay.features.collect_retry import GATHERING_UNDONE  # noqa: PLC0415
-        why = strip_incomplete_items(why, GATHERING_UNDONE).strip()
-    return why
+def _incomplete_unfixed(e: dict):
+    """What an ok=True record left undone (outcome.verdict) less gathering, which collect_retry
+    re-runs at the power-off moment; falsy when nothing else is undone."""
+    from ark_relay.features import outcome  # noqa: PLC0415
+    from ark_relay.features.makeup import GATHERING  # noqa: PLC0415
+    v = e.get("incomplete") or None
+    return outcome.without(v, GATHERING) if e.get("script") == "MaaEnd" else v
 
 
 _LEADING_EMOJI = re.compile(r"^[^\u4e00-\u9fffA-Za-z0-9]+")
