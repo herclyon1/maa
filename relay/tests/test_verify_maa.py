@@ -488,12 +488,12 @@ def _part_collector_and_episodes():
            (None, "2026-11-26/arknights/MAA-05-05-00", "2026-11-26/arknights/MAA-05-06-00", True), [("2026-10-28/endfield/MaaEnd-06-00-00", True)]))
 
     # 2. Episodes (09-02)
-    def mlog(gap=20, done=None, n=4):
+    def mlog(gap=20, done=None, n=4, close="⛔ 结束进程", close_ok=False):
         t, out = datetime(2026, 9, 2, 9, 56, 23), []
         for i, nm in enumerate(["🎁赠送干员礼物", "🔧装备制造", "🤝拜访好友", "🎁基建任务", "🛍️信用点购物"][:n]):
             out.append(f"[{t:%Y-%m-%d %H:%M:%S}.249] 任务开始: {nm}"); t += timedelta(seconds=gap)
             out.append(f"[{t:%Y-%m-%d %H:%M:%S}.717] 任务{'完成' if done == i else '失败'}: {nm}")
-        return "\n".join(out + [f"[{t:%Y-%m-%d %H:%M:%S}.145] 任务开始: ⛔ 结束进程", f"[{t:%Y-%m-%d %H:%M:%S}.595] 任务失败: ⛔ 结束进程"])
+        return "\n".join(out + [f"[{t:%Y-%m-%d %H:%M:%S}.145] 任务开始: {close}", f"[{t:%Y-%m-%d %H:%M:%S}.595] 任务{'完成' if close_ok else '失败'}: {close}"])
     ru = collector.parse_maaend_log(_write(tmpdir() / "MaaEnd-09-56-23.log", mlog()))
     ent = lambda rid, sc, h, m, d, ok, tr=False, rw=None, fl=None: {"run_id": rid, "script": sc, "user": "u", "ok": ok,
         "started": (s := datetime(2026, 9, 2, h, m, tzinfo=SERVER_TZ)).isoformat(), "finished": (s + timedelta(minutes=d)).isoformat(),
@@ -511,13 +511,13 @@ def _part_collector_and_episodes():
     md, rf = [ent("u", "MAA", 9, 0, 17, False, fl=["开始唤醒"], rw={"maintenance_day": True})], [ent("a", "OK-WW", 9, 18, 7, False), ent("b", "OK-WW", 9, 28, 13, True)]
     bul = json.loads(_fx("ef_bulletin_2026-09-02.json").read_text(encoding="utf-8"))
     check("episodes & daily & bulletin",
-          ([collector.maaend_unreachable(mlog(**kw)) for kw in ({}, {"done": 1}, {"gap": 300}, {"n": 2})], (ru.get("maaend_unreachable_shape"), "maaend_unreachable" in ru),
+          ([collector.maaend_unreachable(mlog(**kw)) for kw in ({}, {"done": 1}, {"gap": 300}, {"n": 2}, {"close": "❌关闭游戏（PC）", "close_ok": True})], (ru.get("maaend_unreachable_shape"), "maaend_unreachable" in ru),
            [k.get(x) for x in ("ww1", "ww2", "ww3", "ef1", "ef2", "ef3")], t0, "维护日跳过，其余全绿 ✅" in core.format_daily("2026-09-02", [x for x in tdy if x["run_id"] != "ww2"])[0],
            ("❌" in b0, b0.count("↪️ 鸣潮"), b0.count("⏸ 终末地"), "不算失败" in b0, "维护" in b0), dlgs,
            (core.episode_kinds(soft).get("s"), t_s, all(w not in b_s for w in ("❌", "失败于", "没走通", "不算失败", "上游问题")), any("路线15：红矛叶" in x for x in ts_l)),
            (core.episode_kinds(md), core.format_daily("2026-09-03", md)[0], core.episode_kinds(rf), core.episode_kinds([ent("a", "OK-WW", 9, 18, 1, False, True), ent("b", "OK-WW", 9, 20, 7, False)])),
            (efstatus.update_hint(datetime(2026, 9, 2, 10, 30, tzinfo=SERVER_TZ), fetch=lambda: bul), efstatus.update_hint(datetime(2026, 9, 3, 10, 30, tzinfo=SERVER_TZ), fetch=lambda: bul), efstatus.update_hint(fetch=lambda: (_ for _ in ()).throw(OSError())))),
-          ([True, False, False, False], (True, False), ["update", None, None, "maintenance", "maintenance", "maintenance"], "📋 09-02 · 今日日报", True, (False, 0, 3, False, True), [(True, False, True)] * 4,
+          ([True, False, False, False, True], (True, False), ["update", None, None, "maintenance", "maintenance", "maintenance"], "📋 09-02 · 今日日报", True, (False, 0, 3, False, True), [(True, False, True)] * 4,
            (None, "📋 09-03 · 今日日报", True, True), ({}, "📋 09-03 · 今日日报", {}, {}), ("官方公告：今天 09:00 「雪凇幽梦」版本更新", "", "")))
 
     # 3. Gathering route node failed (11-05)
@@ -613,6 +613,12 @@ def _part_activity_and_okww_weekly():
               (b_due, b_bsy, b_go, h_tr, b_done, (r4, activity.holding(e4, t), len(a4), "80 分" in a4[0] and "没派下去" in a4[0], len(alrm(g4))), (h5, ["还没有这一趟的记录" in b for b in alrm(g5)]), ["晚班没补上" in b for b in alrm(g6)],
                (activity.next_moment(sl, at(21, 41, 26, 11)), activity.next_moment(sl, at(21, 45, 26, 11)), activity.maybe_run(el, at(21, 46, 26, 11)), activity.next_moment(sl, at(21, 46, 26, 11)), activity.next_moment(sl, at(21, 41, 26, 11).astimezone(timezone.utc)))),
               ((False, "", at(21, 30)), (WAIT, False, []), (True, ["OK-WW"], False, WAIT), WAIT, ("", [False], 1), (["couldnt_run", "couldnt_run", "gave_up"], "", 1, True, 1), ("", [True]), [True], (rm, None, False, None, rm)))
+        # 跨零点：昨天 23:50 派出去的晚班补还没出结果，关机和日报都要等（同一个 holding）。
+        xm = tmpdir(); ex = types.SimpleNamespace(cfg=types.SimpleNamespace(state_dir=xm))
+        activity._write(xm, "2026-10-23", {"due": at(21, 30).isoformat(), "result": "dispatched", "dispatched_at": at(23, 50).isoformat()})
+        x_wait = activity.holding(ex, at(0, 10, 24)); x_stale = activity.holding(ex, at(23, 50) + activity.STALE + timedelta(minutes=1))
+        activity._write(xm, "2026-10-23", {"due": at(21, 30).isoformat(), "result": "dispatched", "dispatched_at": at(23, 50).isoformat(), "alarmed": True})
+        check("activity holding across midnight", (x_wait, x_stale, activity.holding(ex, at(0, 10, 24))), (WAIT, "", ""))
 
     # 2. NO_CLAIM 4c echo gate
     class FarmEchoTask:

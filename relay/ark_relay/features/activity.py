@@ -337,17 +337,23 @@ def morning(eng, rec, text: str, checks: list) -> None:
 
 
 def holding(eng, now: "datetime | None" = None) -> str:
-    """Why the report and the power-off wait for today's top-up; '' when they need not."""
+    """Why the report and the power-off wait for the top-up; '' when they need not.
+
+    日报和关机都只问这一处：今天订了还没落地的那一趟要等；昨天派出去、跨过零点
+    还没出结果的那一趟也要等（原来只有日报认昨天这条，关机不等，补刷跑到一半被关）。
+    """
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    day = now.strftime("%Y-%m-%d")
-    rec = read(eng.cfg.state_dir, day)
+    rec = read(eng.cfg.state_dir, now.strftime("%Y-%m-%d"))
     due = _at(rec.get("due"))
-    if not rec or due is None or now < due or rec.get("result") in ("landed", "gave_up"):
-        return ""
     sent = _at(rec.get("dispatched_at"))
-    if sent is not None and now - sent > STALE:
-        return ""
-    return texts.ACTIVITY_TOPUP_WAIT
+    if (rec and due is not None and now >= due and rec.get("result") not in ("landed", "gave_up")
+            and (sent is None or now - sent <= STALE)):
+        return texts.ACTIVITY_TOPUP_WAIT
+    old = read(eng.cfg.state_dir, (now - timedelta(days=1)).strftime("%Y-%m-%d"))
+    sent = _at(old.get("dispatched_at"))
+    if old.get("result") == "dispatched" and not old.get("alarmed") and sent is not None and now - sent <= STALE:
+        return texts.ACTIVITY_TOPUP_WAIT
+    return ""
 
 
 def maybe_run(eng, now: "datetime | None" = None) -> bool:

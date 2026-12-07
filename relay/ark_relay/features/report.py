@@ -258,12 +258,6 @@ def _report_wait(eng, now: datetime, entries: list[dict]) -> str | None:
         from ark_relay.features import activity  # noqa: PLC0415
         if why := activity.holding(eng, now):
             return why
-        if eng.cfg.state_dir:
-            old = activity.read(eng.cfg.state_dir, (now - timedelta(days=1)).strftime("%Y-%m-%d"))
-            if old.get("result") == "dispatched" and not old.get("alarmed"):
-                sent = activity._at(old.get("dispatched_at"))
-                if sent is not None and now - sent <= activity.STALE:
-                    return texts.ACTIVITY_TOPUP_WAIT
     except Exception:
         log.exception("读鸣潮活跃晚班补的状态出错，日报不等它")
     try:

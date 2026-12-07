@@ -1267,8 +1267,8 @@ def maaend_unreachable(text: str) -> bool:
         if not (m := _TASK_END.search(line)):
             continue
         name = m.group(3).strip()
-        if "结束进程" in name:
-            continue          # A wrap-up task, not an in-game one
+        if any(w in name for w in (*_END_CLOSING_TASKS, _END_STOP_MARK)):
+            continue          # 收尾任务（关闭游戏（PC）/结束进程/停止任务）不进游戏，不算数
         if m.group(2) == "完成":
             done += 1
             continue
