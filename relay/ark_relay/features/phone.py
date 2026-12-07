@@ -42,13 +42,8 @@ _log_inbox = logging.getLogger("ark.inbox")
 def _start_phone_channel(svc, cfg, engine, notifier, log):
     """拉起整条手机通道：信箱（ntfy + COS cmd/*）、按需心跳、状态防抖推送与两个后台守护线程。"""
     # 主状态写入 COS，ntfy 仅发短通知；同时挂载离线指令只写桶供开机与断流补收
-    box = _channel.Mailbox(cfg.phone_topic, cfg.phone_pin, cfg.state_dir, cos=_wire.state_cos(cfg))
-    if hasattr(box, "cmd_cos") and box.cmd_cos is None:
-        box.cmd_cos = _wire.diag_cos(cfg)
-    if hasattr(box, "_defer_cos_delete"):
-        box._defer_cos_delete = True
-    if hasattr(box, "_defer_claim"):
-        box._defer_claim = True
+    box = _channel.Mailbox(cfg.phone_topic, cfg.phone_pin, cfg.state_dir,
+                           cos=_wire.state_cos(cfg), cmd_cos=_wire.diag_cos(cfg))
     svc._mailbox = box
     _channel.clear_stop_pushed(cfg.state_dir)
 
@@ -79,22 +74,9 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
     backlog_lock = threading.Lock()
 
     def run_backlog(cmds) -> None:
+        # 逐条认领、执行；COS 副本执行完（或确认不执行）才删
         with backlog_lock, push_state.held():
-            if hasattr(box, "dispatch_backlog"):
-                box.dispatch_backlog(cmds, run_phone_cmd, started=started, log=log)
-                return
-            kept = _channel.boot_backlog(cmds, log, started)
-            kept_ids = {id(b) for b in kept}
-            for body in cmds:
-                done_safe = False
-                try:
-                    if id(body) in kept_ids:
-                        run_phone_cmd(body)
-                    done_safe = True
-                finally:
-                    # 开机补收的 COS 离线指令在确认执行/过滤后立即删除云端对象
-                    if done_safe and hasattr(box, "ack_cos_cmd"):
-                        box.ack_cos_cmd(body)
+            box.dispatch_backlog(cmds, run_phone_cmd, started=started, log=log)
 
     push_state("开机")
     if box.enabled:
@@ -109,8 +91,7 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
                 )
             return False
 
-        if hasattr(box, "_boot_async"):
-            box._boot_async = True
+        box._boot_async = True
 
         def _boot_backlog_worker() -> None:
             try:
@@ -119,8 +100,7 @@ def _start_phone_channel(svc, cfg, engine, notifier, log):
                 log.exception("开机补收手机离线积压指令没成功，实时通道照常运行")
             finally:
                 with backlog_lock:
-                    if hasattr(box, "_boot_async"):
-                        box._boot_async = False
+                    box._boot_async = False
 
         # 立刻拉起 ntfy 实时监听和心跳线程，开机积压（ntfy + COS cmd/*）在独立守护线程并行补收，
         # 绝不让开机 COS/ntfy 慢响应阻塞实时长连接线程启动。
@@ -145,13 +125,12 @@ def send_state(box, cfg, why: str, log=log) -> "tuple[bool, dict | None, str]":
     payload = None
     from ark_relay.features import snapshot  # noqa: PLC0415
     quiet = snapshot.no_process_query() if why in _channel.StatePusher.NEVER_HELD else contextlib.nullcontext()
-    box_lock = getattr(box, "_publish_lock", None)
     try:
         with quiet:
             payload = _channel.state_payload(cfg, cfg.state_dir)
-        with (box_lock if box_lock is not None else contextlib.nullcontext()):
+        with box._publish_lock:
             ok = box.publish(payload)
-            err = getattr(box, "last_error", "") or ""
+            err = box.last_error or ""
     except Exception as exc:
         log.warning("状态没能上报到手机（%s）", why, exc_info=True)
         return False, payload, f"{type(exc).__name__}: {exc}"[:160]

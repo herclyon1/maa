@@ -608,6 +608,7 @@ def _part_r11_ledger_15_and_boot_lock():
     check("after unlock, Mailbox skips msg-old-1 (0 replay) and delivers only msg-new-3",
           (mb._seen_loaded, [c.get("action") for c in cmds_after]),
           (True, ["status"]))
+    mb.dispatch_backlog(cmds_after, lambda _b: None)  # 读回来只是候选，逐条执行时才认领、记进去重名单
     disk_seen = statestore.StateStore(sd).get("queues", "phone_seen")
     check("phone_seen atomically merged preserving old IDs + new ID",
           set(disk_seen) >= {"msg-old-1", "msg-old-2", "msg-new-3"}, True)

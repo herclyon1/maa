@@ -10,7 +10,7 @@ from _parts import check, run_parts, tmpdir
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from _fakes import FakeHb, Grab, _stub_win32
+from _fakes import FakeHb, Grab, _stub_win32, mem_bucket
 
 
 def _part_wire_audit_final_race_and_hazards():  # noqa: C901
@@ -41,6 +41,7 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
     PIN = "9527"
     NOW = int(time.time())
 
+    @mem_bucket
     class _RaceCos:
         def __init__(self, del_delay: float = 0.0):
             self.o: dict[str, bytes] = {}
@@ -139,7 +140,8 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
         c1.o[f"cmd/{NOW}-{cid1}.json"] = raw1.encode("utf-8")
 
     c1.on_list = _hook_p1
-    boot1 = [x["action"] for x in channel.boot_backlog(b1.fetch(), wire.log, started=NOW - 5)]
+    boot1: list[str] = []
+    b1.dispatch_backlog(b1.fetch(), lambda x: boot1.append(x["action"]), started=NOW - 5, log=wire.log)
     b1.close()
     check("P1：实时执行 run_now 后开机不再重复交出且 COS 副本删净",
           (live1, boot1, list(c1.o)), (["run_now"], [], []))
@@ -163,40 +165,38 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
             check("V7c 并发巡检不死锁", not t.is_alive(), True)
 
     c2.on_get = _on_get_v7c
-    boot2 = [x["action"] for x in channel.boot_backlog(b2.fetch(), wire.log, started=NOW - 5)]
+    boot2: list[str] = []
+    b2.dispatch_backlog(b2.fetch(), lambda x: boot2.append(x["action"]), started=NOW - 5, log=wire.log)
     b2.close()
     check("V7c：开机与在线巡检合并后每条指令严格只执行 1 次且零并发 LIST",
           (sorted(sweep2 + boot2), c2.concurrent_list, list(c2.o)),
           (["run_now", "set_master"], 1, []))
 
     print("\n[3. Blocker #2：开机积压 [X1, X2, A旧] 逐条执行期间插入实时 B新 → A旧被拦截，最终值必为 B新]")
-    for defer_claim in (True, False):
-        c3 = _RaceCos(del_delay=0.18)
-        b3 = channel.Mailbox("t-p2", PIN, tmpdir(f"race-p2-{defer_claim}-"), cmd_cos=c3)
-        b3._defer_cos_delete = True
-        b3._defer_claim = defer_claim
-        order3: list[tuple[str, str]] = []
-        _seed_backlog(c3, "0000000")
-        acc3 = b3.fetch()
-        t3 = threading.Thread(
-            target=lambda: b3.dispatch_backlog(
-                acc3, lambda body: order3.append((body["path"], body["value"])),
-                started=NOW - 5, log=wire.log,
-            ),
-        )
-        t3.start()
-        time.sleep(0.08)
-        b3._handle_stream_line(
-            _line("nBnew", NOW, _env(NOW, f"{NOW * 1000}-0000bnew", _master("B新"))),
-            lambda x: order3.append((x["path"], x["value"])),
-        )
-        t3.join(5.0)
-        b3.flush_cos_cleanup(2.0)
-        b3.close()
-        stage_vals = [v for p, v in order3 if p == "关卡"]
-        check(f"P2(defer_claim={defer_claim})：A旧绝不覆盖 B新且 COS 全部删净",
-              (stage_vals, "A旧" in stage_vals, list(c3.o)),
-              (["B新"], False, []))
+    c3 = _RaceCos(del_delay=0.18)
+    b3 = channel.Mailbox("t-p2", PIN, tmpdir("race-p2-"), cmd_cos=c3)
+    order3: list[tuple[str, str]] = []
+    _seed_backlog(c3, "0000000")
+    acc3 = b3.fetch()
+    t3 = threading.Thread(
+        target=lambda: b3.dispatch_backlog(
+            acc3, lambda body: order3.append((body["path"], body["value"])),
+            started=NOW - 5, log=wire.log,
+        ),
+    )
+    t3.start()
+    time.sleep(0.08)
+    b3._handle_stream_line(
+        _line("nBnew", NOW, _env(NOW, f"{NOW * 1000}-0000bnew", _master("B新"))),
+        lambda x: order3.append((x["path"], x["value"])),
+    )
+    t3.join(5.0)
+    b3.flush_cos_cleanup(2.0)
+    b3.close()
+    stage_vals = [v for p, v in order3 if p == "关卡"]
+    check("P2：A旧绝不覆盖 B新且 COS 全部删净",
+          (stage_vals, "A旧" in stage_vals, list(c3.o)),
+          (["B新"], False, []))
 
     # 3b. 真实 _start_phone_channel 接线端到端复核 P2：真实 Mailbox + 慢 COS DELETE + 并发实时 B新
     import boot_stages as _bs
@@ -276,7 +276,7 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
           (stage_e2e, "A旧" in stage_e2e, list(c3_e2e.o)),
           (["B新"], False, []))
 
-    print("\n[4. Problem 5 & claim_for_exec：防乱序账持久化到 state.json，重启后仅 COS 旧指令 A旧仍被拦截]")
+    print("\n[4. Problem 5 & 认领闸门：防乱序账持久化到 state.json，重启后仅 COS 旧指令 A旧仍被拦截]")
     c4 = _RaceCos()
     sd4 = tmpdir("race-p3-")
     b4_first = channel.Mailbox("t-p3", PIN, sd4, cmd_cos=c4)
@@ -290,16 +290,15 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
     b4_first.flush_cos_cleanup(2.0)
     b4_first.close()
     b4_reboot = channel.Mailbox("t-p3", PIN, sd4, cmd_cos=c4)
-    for x in channel.boot_backlog(b4_reboot.fetch(), wire.log, NOW):
-        fin4["v"] = x["value"]
-    # 验证 claim_for_exec 直接原子闸门：同 cmd_id 仅首次 True，旧序 False
+    b4_reboot.dispatch_backlog(b4_reboot.fetch(), lambda x: fin4.update(v=x["value"]), started=NOW, log=wire.log)
+    # 逐条执行前的认领闸门：同 cmd_id 仅首次放行，旧序不放行
     probe_new = {**_master("C最新"), "_meta": {"sent": NOW, "cmd_id": f"{NOW * 1000}-cccccccc"}}
     probe_old = {**_master("D更旧"), "_meta": {"sent": NOW - 50, "cmd_id": f"{(NOW - 50) * 1000}-dddddddd"}}
     check("P3：重启后最终关卡仍为 B新且旧 COS 副本被删净", (fin4.get("v"), list(c4.o)), ("B新", []))
-    check("claim_for_exec：首次认领 True、同 cmd_id 二次 False、严格更旧 False",
-          (b4_reboot.claim_for_exec(probe_new),
-           b4_reboot.claim_for_exec(probe_new),
-           b4_reboot.claim_for_exec(probe_old)),
+    check("认领闸门：首次放行 True、同 cmd_id 二次 False、严格更旧 False",
+          (b4_reboot.dispatch_one(probe_new, lambda _b: None),
+           b4_reboot.dispatch_one(probe_new, lambda _b: None),
+           b4_reboot.dispatch_one(probe_old, lambda _b: None)),
           (True, False, False))
     b4_reboot.close()
 
@@ -312,7 +311,7 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
         c5.o[f"cmd/{NOW}-spam{i:03d}.json"] = _env(
             NOW, f"s{i}", {"action": "skip_shutdown"}, pin=f"guess{i}",
         ).encode("utf-8")
-    out5, _, err5 = wire.fetch_cos_cmds(c5, PIN, set(), now=NOW, auto_delete=False)
+    out5, _, err5 = wire.fetch_cos_cmds(c5, PIN, set(), now=NOW)
     wire.log.removeHandler(wh5)
     check("P4：50 个错 PIN 对象全部删净且只产生 1 条纯中文汇总 WARNING",
           (err5, out5, len(c5.o), len(recs5), texts.plain(recs5[0]) if recs5 else ["missing"]),

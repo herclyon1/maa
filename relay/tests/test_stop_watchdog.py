@@ -111,6 +111,7 @@ def _part_stop_push_watchdog():
 
         def __init__(self, topic, pin, state_dir, cos=None):
             self.enabled, self.last_error, self.last_route = True, "", "腾讯云"
+            self._publish_lock = threading.RLock()
             self.quota = phone.Quota(state_dir)
 
         def publish(self, body):

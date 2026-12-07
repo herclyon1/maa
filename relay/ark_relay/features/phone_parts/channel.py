@@ -69,7 +69,6 @@ from ark_relay.features.phone_parts.wire import (
 
 log = logging.getLogger("ark.phone")
 _log_monthcard = logging.getLogger("ark.monthcard")
-_REAL_SLEEP = time.sleep
 
 
 def _cmd_order_key(body: "dict | None") -> "tuple[str, str] | None":
@@ -111,11 +110,7 @@ class Mailbox:
         self.cos = cos
         # 离线指令只写桶（diag_cos，默认 ark-diag-1315873325）；None 时仅走 ntfy
         self.cmd_cos = cmd_cos
-        # 由 _start_phone_channel 置 True 时，把开机 COS 指令的 DELETE 延后到指令真正执行完成之后
-        self._defer_cos_delete = False
-        # 由 _start_phone_channel 置 True 时，把开机/迟到积压的去重与防乱序认领延后到逐条执行前的一刻
-        self._defer_claim = False
-        # 由 _start_phone_channel 置 True 表示开机积压在后台线程并行补收，初始长连接从开机时刻起订阅
+        # 开机积压在后台线程补收期间为 True（_start_phone_channel 置上、补收完放下）：这期间长连接从开机时刻起订阅
         self._boot_async = False
         self.cos_cmd_error = ""
         self._cos_cmd_down: "float | None" = None
@@ -124,8 +119,6 @@ class Mailbox:
         self._cmd_lock = threading.RLock()
         # 可重入 COS 巡检互斥锁：串行化开机补收与在线/退避巡检，绝不允许两路同时 LIST/GET 同一批 cmd/* 对象
         self._cos_sweep_lock = threading.RLock()
-        # 兼容默认 fetch()（已预登记 _seen）随后再逐条调用 claim_for_exec/dispatch_one 的一次性交接令牌
-        self._fetched_unclaimed: dict[int, str] = {}
         # 每个 `(类别, 目标键)` 已执行的最新指令毫秒时间戳（同步落盘 queues/phone_order），防跨通道或重启后旧值回盖
         self._applied_order: dict[tuple[str, str], int] = {}
         # 单线程异步清理在线 ntfy 已执行指令对应的 COS 副本（惰性启动，不阻塞实时长连接）
@@ -135,6 +128,8 @@ class Mailbox:
         self._cleanup_pending: set[str] = set()
         self._cleanup_stop = threading.Event()
         self._stop_ev = threading.Event()
+        # 开机读信箱重试、断线重连之间的等待：停服务时立刻醒来并返回 True
+        self._wait = self._stop_ev.wait
         self._cleanup_thread: "threading.Thread | None" = None
         self._mark_lock = threading.Lock()
         try:
@@ -460,31 +455,18 @@ class Mailbox:
             self._save_order()
         return True
 
-    def _register_fetched(self, body: dict) -> None:
-        """须已持有 `_cmd_lock`：为直接 `fetch()` 返回的指令登记一次性交接令牌，避免后续再走 `claim_for_exec` 被误拦。"""
-        self._fetched_unclaimed[id(body)] = self._body_dedup_id(body)
-        while len(self._fetched_unclaimed) > SEEN_KEEP:
-            self._fetched_unclaimed.pop(next(iter(self._fetched_unclaimed)))
-
     def _claim_locked(self, body: dict, *, check_live_only: bool = False) -> bool:
         """须已持有 `_cmd_lock`：唯一原子闸门，逐条完成去重核验、仅实时拦截、单调防乱序校验与落账。"""
         dedup_id = self._body_dedup_id(body)
         action = str((body or {}).get("action") or "").strip()
         self._ensure_seen()
-        handoff_id = self._fetched_unclaimed.pop(id(body), None)
-        pre_claimed = handoff_id is not None and handoff_id == dedup_id
-        if not pre_claimed and dedup_id and dedup_id in self._seen:
+        if dedup_id and dedup_id in self._seen:
             return False
         self._remember(dedup_id)
         if check_live_only and action in LIVE_ONLY_ACTIONS and _before(body, self._booted):
             log.info("跳过开机前遗留在云端的仅实时指令「%s」", action)
             return False
         return self._accept_order(body)
-
-    def claim_for_exec(self, body: dict) -> bool:
-        """单条指令执行前唯一原子认领闸门：锁内同时核验跨通道去重与单调防乱序，放行前即原子落账。"""
-        with self._cmd_lock:
-            return self._claim_locked(body)
 
     def dispatch_one(
         self,
@@ -509,7 +491,6 @@ class Mailbox:
         """把被开机过滤拦截的指令记入去重名单（不改写防乱序时间戳账），避免下次重读刷屏。"""
         dedup_id = self._body_dedup_id(body)
         with self._cmd_lock:
-            self._fetched_unclaimed.pop(id(body), None)
             if not dedup_id:
                 return
             self._ensure_seen()
@@ -620,12 +601,13 @@ class Mailbox:
             return False
         return True
 
-    def _fetch_cos(self, **kw) -> "list[dict] | None":
-        """按去重名单快照 LIST/GET 一次 COS `cmd/*`；失败记 `cos_cmd_error`（首次报群、恢复记 INFO）并返回 None。"""
+    def _fetch_cos(self) -> "list[dict] | None":
+        """按去重名单快照 LIST/GET 一次 COS `cmd/*`（拿到的指令先不删，执行完才删）；
+        失败记 `cos_cmd_error`（首次报群、恢复记 INFO）并返回 None。"""
         with self._cmd_lock:
             self._ensure_seen()
             seen_snap = set(self._seen)
-        cmds, _fresh, err = fetch_cos_cmds(self.cmd_cos, self.pin, seen_snap, timeout=self.COS_TIMEOUT, **kw)
+        cmds, _fresh, err = fetch_cos_cmds(self.cmd_cos, self.pin, seen_snap, timeout=self.COS_TIMEOUT)
         if err:
             self.cos_cmd_error = err
             if self._cos_cmd_down is None:
@@ -641,16 +623,16 @@ class Mailbox:
             self._cos_cmd_down = None
         return cmds
 
-    def _read_cos_cmds(self, *, auto_delete: bool, record_seen: bool) -> "list[dict]":
-        """执行 1 次 COS `cmd/*` 列表补收：串行化 COS 巡检锁，并在拉完后于 `_cmd_lock` 下复核实时去重表防并发重跑。"""
+    def _read_cos_cmds(self) -> "list[dict]":
+        """执行 1 次 COS `cmd/*` 列表补收：串行化 COS 巡检锁，并在拉完后于 `_cmd_lock` 下复核实时去重表防并发重跑。
+        只读不认领：去重名单留给逐条执行前的认领闸门去记；已经执行过的同一条，云端副本顺手删掉。"""
         if not self.enabled or self.cmd_cos is None:
             return []
         with self._cos_sweep_lock:
-            cmds = self._fetch_cos(auto_delete=auto_delete)
+            cmds = self._fetch_cos()
             if cmds is None:
                 return []
             kept: list[dict] = []
-            to_mark: list[str] = []
             dup_to_delete: list[dict] = []
             with self._cmd_lock:
                 # 必须复核当前最新的 self._seen：防止 fetch_cos_cmds 进行期间实时通道已执行同 cmd_id
@@ -658,15 +640,11 @@ class Mailbox:
                 for body in cmds:
                     dedup_id = self._body_dedup_id(body)
                     if dedup_id and dedup_id in live_seen:
-                        if not auto_delete:
-                            dup_to_delete.append(body)
+                        dup_to_delete.append(body)
                         continue
                     if dedup_id:
                         live_seen.add(dedup_id)
-                        if record_seen:
-                            to_mark.append(dedup_id)
                     kept.append(body)
-                self._remember(*to_mark)
             for body in dup_to_delete:
                 self.ack_cos_cmd(body)
             return kept
@@ -680,7 +658,7 @@ class Mailbox:
             return 0
         try:
             try:
-                cmds = self._fetch_cos(auto_delete=False)
+                cmds = self._fetch_cos()
             except SeenUnread as exc:
                 log.info("暂时拿不到去重名单（%s），本次跳过 COS 离线指令补收", exc)
                 return 0
@@ -696,29 +674,22 @@ class Mailbox:
 
     # ---------- 开机一次补收（ntfy 积压 + COS cmd/* 离线补收） ----------
 
-    def fetch(
-        self,
-        since: str = "24h",
-        *,
-        auto_delete: "bool | None" = None,
-        claim: "bool | None" = None,
-    ) -> "list[dict]":
+    def fetch(self, since: str = "24h") -> "list[dict]":
         """开机补收全部积压指令：先读 ntfy，再做 1 次 COS `cmd/*` 补收并按 cmd_id 跨通道去重与时间升序排列。
 
         就算开机时 ntfy 超时或 42908 失败，COS `cmd/*` 仍照常补收，保证关机期间配置指令不丢。
-        当 `claim=False`（生产 `_defer_claim=True`）时，仅过滤已执行与已过期旧序，不提前锁死 `_seen`/`_applied_order`，
-        交由 `dispatch_backlog` 在每条真正执行前一刻经唯一原子闸门认领。
+        这里只过滤已执行与已过期旧序，不提前记 `_seen`/`_applied_order`，交由 `dispatch_backlog`
+        在每条真正执行前一刻经唯一原子闸门认领；COS 副本也等执行完才删。
         """
         if not self.enabled:
             return []
-        should_claim = (not self._defer_claim) if claim is None else bool(claim)
         ntfy_cmds: list[dict] = []
         cos_cmds: list[dict] = []
         why, waited = "", 0.0
         for i in range(self.ATTEMPTS):
             hint = 0.0
             try:
-                ntfy_cmds = self._read_backlog(since, record=should_claim)
+                ntfy_cmds = self._read_backlog(since)
                 self.backlog_missed = False
                 if i:
                     log.info("开机读手机信箱第一次没成，%.0f 秒后再读一次，读到了（%d 条指令）\n第一次：%s",
@@ -745,9 +716,7 @@ class Mailbox:
             if retryable and i + 1 < self.ATTEMPTS and not self._stop_ev.is_set():
                 wait = max(self.RETRY_AFTER, min(hint, self.RETRY_AFTER_MAX))
                 log.info("开机读手机信箱没成（%s），%.0f 秒后再试一次", why, wait)
-                if self._sleep is not _REAL_SLEEP:
-                    self._sleep(wait)
-                elif self._stop_ev.wait(timeout=wait):
+                if self._wait(wait):
                     self.backlog_missed = True
                     self.backlog_why = why
                     break
@@ -758,15 +727,14 @@ class Mailbox:
             log.info("开机读手机信箱没成（%s），手机通道连上后再补读，补读完成后经群告警通道上报", self.backlog_why)
             break
         if self.cmd_cos is not None:
-            delete_now = (not self._defer_cos_delete) if auto_delete is None else auto_delete
             try:
-                cos_cmds = self._read_cos_cmds(auto_delete=delete_now, record_seen=should_claim)
+                cos_cmds = self._read_cos_cmds()
             except SeenUnread as exc:
                 log.info("开机拿不到去重名单（%s），暂不补收 COS 离线指令", exc)
             except Exception:
                 log.exception("开机补收云端离线指令没成功，稍后在通道重连时再试")
 
-        # 合并 ntfy 与 COS 两路积压：若延迟认领期间同一 cmd_id 同时出现在两路，只留 1 条并保留 cos_key 供执行后清理
+        # 合并 ntfy 与 COS 两路积压：若同一 cmd_id 同时出现在两路，只留 1 条并保留 cos_key 供执行后清理
         merged_by_id: dict[str, dict] = {}
         combined: list[dict] = []
         for body in (*ntfy_cmds, *cos_cmds):
@@ -788,27 +756,20 @@ class Mailbox:
         stale_to_ack: list[dict] = []
         with self._cmd_lock:
             for body in combined:
-                if should_claim:
-                    if self._accept_order(body):
-                        self._register_fetched(body)
-                        accepted.append(body)
-                    else:
-                        stale_to_ack.append(body)
+                if self._is_order_stale(body):
+                    self.mark_seen(body)
+                    stale_to_ack.append(body)
                 else:
-                    if self._is_order_stale(body):
-                        self.mark_seen(body)
-                        stale_to_ack.append(body)
-                    else:
-                        accepted.append(body)
+                    accepted.append(body)
         for body in stale_to_ack:
             # 被更新指令覆盖的旧 COS 副本在锁外顺手删掉，不留在桶里
             self.ack_cos_cmd(body)
         return accepted
 
-    def _read_backlog(self, since: str = "24h", *, record: "bool | None" = None) -> "list[dict]":
+    def _read_backlog(self, since: str = "24h") -> "list[dict]":
         """从 ntfy 拉取开机积压指令；统一优先用 `cmd_id`（无 `cmd_id` 回退 ntfy `id`）跨通道去重。
 
-        `record`（`fetch` 传入是否当场认领）为 None 时按 `_defer_claim` 决定是否把新指令 id 记进去重名单。
+        读到的新指令不记进去重名单（执行前一刻由认领闸门记）；只记超期丢弃的那些 ntfy id，免得每次重读都打日志。
         """
         with self._cmd_lock:
             self._ensure_seen()
@@ -822,7 +783,6 @@ class Mailbox:
         out: list[dict] = []
         fresh: list[str] = []
         newest = None
-        should_record = (not self._defer_claim) if record is None else record
         with self._cmd_lock:
             seen = set(self._seen)
             for line in raw.splitlines():
@@ -850,8 +810,6 @@ class Mailbox:
                     out.append(stamp(msg, env, "backlog"))
                     if dedup_id:
                         seen.add(dedup_id)
-                        if should_record:
-                            fresh.append(dedup_id)
                 elif mid and stale_cmd(self.pin, raw_msg):
                     # 超过 ntfy 24 小时上限丢弃：仅记 ntfy id 防止重打日志，不记 cmd_id 以免拦截 COS 7 天补收
                     seen.add(mid)
@@ -911,7 +869,7 @@ class Mailbox:
 
     OUTAGE_SEC = 0
 
-    def _late_backlog(self, on_cmd, on_backlog) -> None:
+    def _late_backlog(self, on_backlog) -> None:
         """开机读手机信箱失败、连上长连接后补读：开机读失败属于真实通道异常，保持 warning 直推企微群。"""
         raw_cmds = self._read_backlog()
         if len(raw_cmds) > 1:
@@ -919,34 +877,17 @@ class Mailbox:
         cmds: list[dict] = []
         with self._cmd_lock:
             for body in raw_cmds:
-                if self._defer_claim:
-                    if self._is_order_stale(body):
-                        self.mark_seen(body)
-                    else:
-                        cmds.append(body)
-                elif on_backlog is not None:
-                    if self._accept_order(body):
-                        self._register_fetched(body)
-                        cmds.append(body)
+                if self._is_order_stale(body):
+                    self.mark_seen(body)
                 else:
-                    if not self._is_order_stale(body):
-                        cmds.append(body)
+                    cmds.append(body)
         self.backlog_missed = False
         self.backlog_late = {"at": time.time(), "n": len(cmds), "why": self.backlog_why}
         from ark_relay.features import errwatch  # noqa: PLC0415
         log.warning("开机时没读到手机信箱，手机通道连上后补读到了 %d 条指令\n开机那次：%s",
                     len(cmds), self.backlog_why or "原因没记下", extra=errwatch.no_hold())
         try:
-            if on_backlog is not None:
-                on_backlog(cmds)
-            else:
-                for body in cmds:
-                    if self._defer_claim:
-                        self.dispatch_one(body, on_cmd, err_msg="补读到的手机指令执行没成功，通道继续运行")
-                    else:
-                        with self._cmd_lock:
-                            if self._accept_order(body):
-                                on_cmd(body)
+            on_backlog(cmds)
         except Exception:
             log.exception("补读到的手机指令执行没成功，通道继续运行")
         for body in raw_cmds:
@@ -978,23 +919,12 @@ class Mailbox:
             log.info("📱 手机通道又连上了（断了 %.0f 秒，断开期间的指令照样补收）",
                      time.time() - down_since)
 
-    def _online_clock(self) -> float:
-        """在线 COS 安全兜底巡检时钟：取当前时间与 ntfy 服务端事件时间戳的较大值。
-        真网下两者同步；测试灌入带递增服务端时间戳的 keepalive 流时也能按虚拟时间触发巡检。
-        """
-        now = time.time()
-        with self._mark_lock:
-            mark = self._mark
-        if isinstance(mark, int) and mark > now:
-            return float(mark)
-        return now
-
     def _maybe_online_cos_sweep(self, on_cmd, state: dict) -> None:
         """ntfy 长连接健康且本机未满额时，按 COS_ONLINE_SWEEP_SEC（默认 60s）最多执行 1 次 COS 安全兜底巡检。"""
         if self.cmd_cos is None or not self.connected or self.quota.full():
             return
         interval = max(0.05, float(COS_ONLINE_SWEEP_SEC))
-        now = self._online_clock()
+        now = time.time()
         next_at = state.get("online_sweep_at")
         if next_at is None:
             state["online_sweep_at"] = now + interval
@@ -1005,7 +935,7 @@ class Mailbox:
             return
         try:
             # 拿锁后再复核一次，防止主循环与后台巡检线程在边界时刻重叠发 LIST
-            now = self._online_clock()
+            now = time.time()
             if not self.connected or self.quota.full() or now < (state.get("online_sweep_at") or 0):
                 return
             # 先推后下次巡检时刻，保证无论本次 COS 耗时多久都绝不超过 1 LIST / COS_ONLINE_SWEEP_SEC
@@ -1080,7 +1010,7 @@ class Mailbox:
                 interval = max(0.05, float(COS_ONLINE_SWEEP_SEC))
                 next_at = sweep_state.get("online_sweep_at")
                 if next_at is not None and self.connected and not self.quota.full():
-                    wait_s = max(0.05, min(next_at - self._online_clock(), interval, 1.0))
+                    wait_s = max(0.05, min(next_at - time.time(), interval, 1.0))
                 else:
                     wait_s = min(interval, 1.0)
                 if sweep_stop.wait(wait_s) or stop():
@@ -1099,7 +1029,7 @@ class Mailbox:
         if not self.quota.full():
             cos_next_at, cos_step = None, 0
             if self.cmd_cos is not None and sweep_state["online_sweep_at"] is None:
-                sweep_state["online_sweep_at"] = self._online_clock() + max(0.05, float(COS_ONLINE_SWEEP_SEC))
+                sweep_state["online_sweep_at"] = time.time() + max(0.05, float(COS_ONLINE_SWEEP_SEC))
         elif self.cmd_cos is not None and cos_next_at is None:
             sweep_state["online_sweep_at"] = None
             cos_next_at, cos_step = time.time() + COS_FALLBACK_BACKOFF[0], 0
@@ -1110,7 +1040,7 @@ class Mailbox:
             if line:
                 self._handle_stream_line(line, on_cmd)
             if self.backlog_missed:
-                self._late_backlog(on_cmd, on_backlog)
+                self._late_backlog(on_backlog)
             if self.cmd_cos is not None and self.quota.full():
                 sweep_state["online_sweep_at"] = None
                 if cos_next_at is None:
@@ -1122,7 +1052,7 @@ class Mailbox:
                     self._maybe_online_cos_sweep(on_cmd, sweep_state)
         return cos_next_at, cos_step, False
 
-    def listen(self, on_cmd, stop, on_backlog=None) -> None:
+    def listen(self, on_cmd, stop, on_backlog) -> None:
         """保持 ntfy 长连接实时收指令；在线健康时每 60s 做 1 次有界 COS 兜底巡检，断流或本机 429/42908 时启用 30s→60s→120s 退避补收。"""
         if not self.enabled:
             return
@@ -1141,7 +1071,7 @@ class Mailbox:
                 try:
                     self._ensure_seen()
                     if self.backlog_missed:
-                        self._late_backlog(on_cmd, on_backlog)
+                        self._late_backlog(on_backlog)
                     url = f"{NTFY}/{self.topic}/json?since={self._since()}"
                     req = urllib.request.Request(url, headers={"User-Agent": _UA})
                     # 正常在线保持 90s 读超时；本机 ntfy 当日满额且配有 COS 指令桶时设为 60s（> 45s keepalive，避免每 35s 无谓断流重连）
@@ -1170,7 +1100,7 @@ class Mailbox:
                     idle = streaming and _idle_timeout(exc)
                     is_rate_limit = isinstance(exc, urllib.error.HTTPError) and exc.code == 429
                     why = _why(exc)
-                    if is_rate_limit and "42908" in why:
+                    if is_rate_limit and _ntfy_code(exc)[0] == 42908:
                         self.quota.mark_full(why)
                     self.connected, self.down_since = False, down_since
                     sweep_state["online_sweep_at"] = None
@@ -1203,11 +1133,8 @@ class Mailbox:
                             cos_next_at, cos_step = self._tick_cos_fallback(on_cmd, cos_next_at, cos_step)
                             continue
                         step = min(step, until_cos)
-                    if self._sleep is not _REAL_SLEEP:
-                        self._sleep(step)
-                    else:
-                        if self._stop_ev.wait(timeout=step):
-                            return
+                    if self._wait(step):
+                        return
                     remaining -= step
                     if self.cmd_cos is not None and cos_next_at is not None:
                         cos_next_at, cos_step = self._tick_cos_fallback(on_cmd, cos_next_at, cos_step)
@@ -1269,8 +1196,9 @@ def boot_backlog(cmds: list[dict], log, started: float | None = None) -> list[di
             meta = (body or {}).get("_meta") or {}
             sent = meta.get("sent") if isinstance(meta.get("sent"), (int, float)) and not isinstance(meta.get("sent"), bool) else meta.get("ntfy_time")
             if isinstance(sent, (int, float)) and not isinstance(sent, bool) and abs(ref_now - float(sent)) > COS_IMMEDIATE_MAX_AGE:
-                log.info("信箱里有一条已超过 12 小时的「%s」（%.1f 小时前发出），按 12 小时作废规矩开机不执行",
-                         action, (ref_now - float(sent)) / 3600)
+                log.info("信箱里有一条已超过 %s的「%s」（%.1f 小时前发出），按 %s作废规矩开机不执行",
+                         _span_words(COS_IMMEDIATE_MAX_AGE), action, (ref_now - float(sent)) / 3600,
+                         _span_words(COS_IMMEDIATE_MAX_AGE))
                 continue
         if action == "alarm_hold" and _before(body, started):
             if not (bool(body.get("off")) and bool(str(body.get("expected_at") or "").strip())):
@@ -1387,9 +1315,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     n += 1
                     continue
                 if cmd_expired(item):
-                    # 有效时长口径：COS 通道即时开跑 12 小时、配置 7 天；ntfy 通道 24 小时
-                    span = ("12 小时" if action in COS_IMMEDIATE_ACTIONS else "7 天") if meta.get("via") == "cos" else "24 小时"
-                    msg = (f"「{texts.action_name(action)}」等这一趟跑完时已过了 {span}，"
+                    msg = (f"「{texts.action_name(action)}」等这一趟跑完时已过了 {_span_words(_max_age(item['body']))}，"
                            "过期没执行；需要就重新发一次")
                     from ark_relay.features import errwatch  # noqa: PLC0415
                     log.warning("📱 排队的手机指令「%s」过期没执行\n指令编号：%s",
@@ -1424,10 +1350,8 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
             from ark_relay.features import snapshot as _snap  # noqa: PLC0415
             _snap.clear_okww_cache()
             # 立刻把最新在跑脚本与进度写入 COS 心跳（约 100ms、零 ntfy 额度），让 App 秒级拿到实时进度
-            if hasattr(hb, "cos_beat"):
-                hb.cos_beat()
-            answered = getattr(push_state, "answered", None)
-            if answered is not None and answered(meta.get("ntfy_time")):
+            hb.cos_beat()
+            if push_state.answered(meta.get("ntfy_time")):
                 return
             import boot_stages  # noqa: PLC0415
             boot_stages.ensure_automas()
@@ -1451,10 +1375,9 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                 log.debug("红按钮结果推送失败：%s", "；".join(str(e) for e in errs))
                 log.error("红按钮结果推送失败", extra=errwatch.no_hold())
             push_state("红按钮")
-            if hasattr(hb, "cos_beat"):
-                from ark_relay.features import snapshot as _snap  # noqa: PLC0415
-                _snap.clear_okww_cache()
-                hb.cos_beat()
+            from ark_relay.features import snapshot as _snap  # noqa: PLC0415
+            _snap.clear_okww_cache()
+            hb.cos_beat()
             return
         if action not in ("skip_shutdown", "debug_mode", "alarm_hold", "echo_farm_stop", "echo_farm_until",
                           "monthcard", "tacet_shots"):
@@ -1487,7 +1410,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     drain()
                 return
         _execute(body, action, sent, notify=True, meta=meta)
-        if action == "run_now" and hasattr(hb, "cos_beat"):
+        if action == "run_now":
             from ark_relay.features import snapshot as _snap  # noqa: PLC0415
             _snap.clear_okww_cache()
             hb.cos_beat()
@@ -2403,14 +2326,24 @@ class CmdQueue:
             return item
 
 
+def _max_age(body: dict) -> int:
+    """一条指令的有效期（秒）：COS 通道按动作区分（wire.cos_action_max_age），ntfy 通道 24 小时（MAX_AGE）。"""
+    if ((body or {}).get("_meta") or {}).get("via") == "cos":
+        return cos_action_max_age(str(body.get("action") or ""))
+    return MAX_AGE
+
+
+def _span_words(sec: int) -> str:
+    """有效期说成大白话（从常量算，常量改了文案跟着改）：两天及以上的整天说天，整小时说小时（一天说 24 小时），其余说分钟。"""
+    for unit, words in ((86400, "天"), (3600, "小时"), (60, "分钟")):
+        if sec % unit == 0 and (unit != 86400 or sec >= 2 * unit):
+            return f"{sec // unit} {words}"
+    return f"{sec} 秒"
+
+
 def cmd_expired(item: dict, now: "float | None" = None) -> bool:
-    """检查排队指令是否过期：ntfy 通道沿用 24 小时 MAX_AGE，COS 通道按动作区分 12 小时（即时开跑）与 7 天（配置）。"""
-    body = item.get("body") or {}
-    meta = body.get("_meta") or {}
-    if meta.get("via") == "cos":
-        limit = cos_action_max_age(str(body.get("action") or ""))
-    else:
-        limit = MAX_AGE
+    """检查排队指令是否过期：有效期见 `_max_age`。"""
+    limit = _max_age(item.get("body") or {})
     sent = item_sent(item)
     if sent is None:
         sent = item.get("queued")

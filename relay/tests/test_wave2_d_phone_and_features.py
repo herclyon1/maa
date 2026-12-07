@@ -26,8 +26,6 @@ def _part_phone_parts_hardening():
 
     sd = tmpdir()
     mb = channel.Mailbox("topic-1", "1234", sd, cos=None, cmd_cos=object())
-    mb._defer_cos_delete = True
-    mb._defer_claim = True
     deleted_keys = []
     mb.ack_cos_cmd = lambda body: deleted_keys.append(body)
     mb._ensure_seen = lambda: (_ for _ in ()).throw(channel.SeenUnread("db corrupt"))

@@ -216,6 +216,7 @@ def _part_process_plan_i18n():
     asked = []
     class _Pub:
         last_error = ""
+        _publish_lock = threading.RLock()
         quota = types.SimpleNamespace(total=lambda: 0)
         def publish(self, _p):
             return True

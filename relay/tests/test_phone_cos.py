@@ -24,7 +24,7 @@ from _parts import check, run_parts, tmpdir
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from _fakes import FakeHb, Grab, _FakeInboxCos, _stub_win32
+from _fakes import FakeHb, Grab, _FakeInboxCos, _stub_win32, mem_bucket
 
 PIN = "9527"
 ORDER_NOW = Path(__file__).resolve().parents[2] / "scripts" / "mac" / "order-now.sh"
@@ -59,6 +59,7 @@ class _Ctx:
         return False
 
 
+@mem_bucket
 class _MemCos:
     """In-memory cmd/* bucket (the ark-diag-1315873325 diagnosis bucket): records each LIST
     (as clock() at the time), GET and DELETE."""
@@ -162,6 +163,7 @@ def _part_blocker02_cos_cmd_and_dual_write():
     check("首次经 ntfy 收到 1 条指令且带上 cmd_id",
           (len(cmds_a), cmds_a[0].get("action"), cmds_a[0]["_meta"].get("cmd_id")),
           (1, "skip_shutdown", cid1))
+    box_a.dispatch_backlog(cmds_a, lambda b: None)          # 和生产一样：逐条认领执行，去重名单在这一刻记下
     # 下次开机：ntfy 缓存已空，但 COS cmd/* 上留着同 cmd_id 对象
     ntfy_reply[0] = b""
     box_b = phone.Mailbox("topic-b02", PIN, sd1, cmd_cos=cos1)
@@ -185,9 +187,12 @@ def _part_blocker02_cos_cmd_and_dual_write():
     phone.urllib = _fake_urllib(_open_rev)
     box_rev = phone.Mailbox("topic-rev", PIN, sd_rev, cmd_cos=cos_rev)
     got_boot = box_rev.fetch()
-    check("ntfy 开机失败时 COS 仍成功补收并立即删对象",
-          (len(got_boot), got_boot[0]["action"], k_rev in cos_rev.dels),
-          (1, "tacet_shots", True))
+    kept_rev = k_rev in cos_rev.o
+    ran_rev: list[dict] = []
+    box_rev.dispatch_backlog(got_boot, ran_rev.append)
+    check("ntfy 开机失败时 COS 仍成功补收；执行前 COS 副本留着，执行完才删",
+          (len(got_boot), got_boot[0]["action"], kept_rev, [b["action"] for b in ran_rev], k_rev in cos_rev.dels),
+          (1, "tacet_shots", True, ["tacet_shots"], True))
     ntfy_fail[0] = False
     got_late = box_rev._read_backlog()
     check("ntfy 恢复后重放同 cmd_id：被去重拦截 0 重复执行", got_late, [])
@@ -209,7 +214,6 @@ def _part_blocker02_cos_cmd_and_dual_write():
     }) + "\n"
     phone.urllib = _fake_urllib(lambda req, timeout=None: _FakeResp(ntfy_48h.encode("utf-8")))
     box2 = phone.Mailbox("topic-48h", PIN, sd2, cmd_cos=cos2)
-    box2._defer_cos_delete = True  # 模拟生产 _start_phone_channel：执行后再显式 ack_cos_cmd 删除
     cmds_48h = box2.fetch()
     check("48 小时离线指令 100% 补收（超 7 天与错 PIN 被过滤）",
           [(c["action"], c["_meta"].get("cmd_id"), c["_meta"].get("via")) for c in cmds_48h],
@@ -250,7 +254,7 @@ def _part_blocker02_cos_cmd_and_dual_write():
 
     phone.urllib = _fake_urllib(lambda req, timeout=None: _HealthyStream())
     box3_ok = phone.Mailbox("topic-ok", PIN, sd3, cmd_cos=cos3)
-    box3_ok.listen(lambda b: None, lambda: stop_healthy[0])
+    box3_ok.listen(lambda b: None, lambda: stop_healthy[0], box3_ok.dispatch_backlog)
     check("在线 ntfy 正常连接时 0 次轮询 COS", cos3.list_calls, [])
 
     # 3b. 在线遇到 42908 断流：验证 30s -> 60s -> 120s 退避触发 COS 补收并执行后立即 DELETE
@@ -276,8 +280,8 @@ def _part_blocker02_cos_cmd_and_dual_write():
             cmd_added[0] = True
             k_429.append(cos3b.put_cmd(int(fake_now[0]), cid_429, {"action": "skip_shutdown", "on": True}))
 
-    box3b._sleep = _advance
-    box3b.listen(lambda b: ran_429.append(b), lambda: fake_now[0] - t_start >= 245)
+    box3b._wait = _advance          # 断线重连之间的等待改成拨假时钟（不真等）
+    box3b.listen(lambda b: ran_429.append(b), lambda: fake_now[0] - t_start >= 245, box3b.dispatch_backlog)
     rel_calls = [round(t - t_start) for t in cos3b.list_calls]
     check("42908 断流触发 30s -> 60s -> 120s 退避序列（且第 3 次命中后重置为 +30s）",
           rel_calls, [30, 90, 210, 240])
@@ -405,8 +409,24 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
     ran_r1: list[dict] = []
     stop_r1 = [False]
     lines_r1 = [json.dumps({"id": f"k{i}", "time": now + 45 * i, "event": "keepalive"}) for i in range(100)]
-    phone.urllib = _fake_urllib(lambda r, timeout=None: _Stream(lines_r1, stop_r1))
-    box_r1.listen(ran_r1.append, lambda: stop_r1[0])
+    # 假时钟跟着 keepalive 的服务端时刻走：100 条 45 秒一条的 keepalive 就是 4455 秒
+    clock_r1 = [float(now)]
+
+    class _ClockStream(_Stream):
+        def __iter__(self):
+            for ln in self._lines:
+                clock_r1[0] = float(json.loads(ln)["time"])
+                yield (ln + "\n").encode("utf-8")
+            self._stop[0] = True
+
+    saved_time_r1 = phone.time
+    phone.time = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")})
+    phone.time.time = lambda: clock_r1[0]
+    phone.urllib = _fake_urllib(lambda r, timeout=None: _ClockStream(lines_r1, stop_r1))
+    try:
+        box_r1.listen(ran_r1.append, lambda: stop_r1[0], box_r1.dispatch_backlog)
+    finally:
+        phone.time = saved_time_r1
     box_r1.close()
     check("R1：本机 ntfy 健康且 quota 未满时在线巡检 COS 并执行 run_now",
           (box_r1.quota.full(), len(ran_r1), ran_r1[0]["action"] if ran_r1 else "", k_r1 in cos_r1.dels),
@@ -435,7 +455,7 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
     phone.COS_ONLINE_SWEEP_SEC = 0.08
     phone.urllib = _fake_urllib(lambda r, timeout=None: _BlockingStream())
     th_bg = threading.Thread(
-        target=lambda: box_bg.listen(lambda b: (ran_bg.append(b), got_bg.set()), stop_bg.is_set),
+        target=lambda: box_bg.listen(lambda b: (ran_bg.append(b), got_bg.set()), stop_bg.is_set, box_bg.dispatch_backlog),
         daemon=True,
     )
     th_bg.start()
@@ -502,7 +522,7 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
     listen_started = threading.Event()
 
     class _SlowBootBox:
-        def __init__(self, topic, pin, state_dir, cos=None):
+        def __init__(self, topic, pin, state_dir, cos=None, cmd_cos=None):
             self.topic, self.cos, self.enabled = topic, cos, True
             self.quota = phone.Quota(state_dir)
             self.last_error, self.last_route = "", ""
@@ -518,6 +538,9 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
 
         def listen(self, on_cmd, stop, **kw):
             listen_started.set()
+
+        def dispatch_backlog(self, cmds, on_cmd, **kw):
+            return 0
 
         def report(self):
             return {"connected": True, "down_since": None, "drops": [], "backlog_missed": False,
@@ -562,11 +585,11 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
     k_watch_1h = cos_ttl.put_cmd(now - 3600, f"{(now - 3600) * 1000}-r4000005", {"action": "watch"})
     out_ttl, _, _ = phone.fetch_cos_cmds(cos_ttl, PIN, set(), now=now)
     kept_ttl = phone.boot_backlog(out_ttl, phone.log, started=now)
-    check("R4：3 天前 run_now / 13h echo_farm / 1h watch 丢弃并删净；6h run_now 与 3 天配置保留",
+    check("R4：3 天前 run_now / 13h echo_farm / 1h watch 丢弃并删净；6h run_now 与 3 天配置保留（执行完才删，读的时候不删）",
           (sorted(b["action"] for b in kept_ttl),
            k_run_3d in cos_ttl.dels, k_farm_13h in cos_ttl.dels, k_watch_1h in cos_ttl.dels,
            k_run_6h in cos_ttl.dels, k_cfg_3d in cos_ttl.dels),
-          (["run_now", "set_master"], True, True, True, True, True))
+          (["run_now", "set_master"], True, True, True, False, False))
     # 直接喂给 boot_backlog 的超 12h run_now 也会被拦截
     check("boot_backlog 独立兜底拦截 3 天前 run_now",
           phone.boot_backlog([{"action": "run_now", "_meta": {"sent": t_3d, "via": "cos"}}], phone.log, started=now),
@@ -630,7 +653,7 @@ def _part_wire_audit_h1_m1_m2_m3_low():  # noqa: C901
         return _Stream([json.dumps({"id": "k", "time": now, "event": "keepalive"})], stop_to)
 
     phone.urllib = _fake_urllib(_open_cap_timeout)
-    box_to.listen(lambda b: None, lambda: stop_to[0])
+    box_to.listen(lambda b: None, lambda: stop_to[0], box_to.dispatch_backlog)
     box_to.close()
     check("满额且配有 COS 桶时 ntfy 读超时为 60s（>45s keepalive）", seen_timeouts, [60])
 
@@ -699,6 +722,7 @@ def _part_d2_signoff_fixes():
         def read(self):
             return b""
 
+    @mem_bucket
     class _BareCos:
         """Unsorted LIST, DELETE that answers None, nothing recorded."""
 

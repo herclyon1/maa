@@ -1785,11 +1785,13 @@ def _part_automas_keeper_and_boot():
     rec, clk[0] = _capture(logging.getLogger(errwatch.ARK), _LogGrab()), 0.0
 
     class _FakeBox:
-        def __init__(self, t, pin, sd, cos=None):
+        def __init__(self, t, pin, sd, cos=None, cmd_cos=None):
             self.topic, self.cos, self.enabled, self.quota, self.last_error = t, cos, True, phone.Quota(sd), ""
+            self._publish_lock = contextlib.nullcontext()
         def publish(self, b): return True
         def fetch(self): return []
-        def listen(self, on_cmd, stop, **kw): pass
+        def dispatch_backlog(self, cmds, on_cmd, **kw): return 0
+        def listen(self, on_cmd, stop, on_backlog): pass
 
     def _mk_cmd(*a, **k):
         fn = lambda b: None  # noqa: E731
@@ -1810,7 +1812,7 @@ def _part_automas_keeper_and_boot():
         time.sleep(0.05)
         down = [t for t, _, a in notes.sent if a and "AUTO-MAS" in t]
         ew_l = [r.getMessage() for r in rec.records if r.levelno >= logging.WARNING
-                and not getattr(r, errwatch.PUSHED, False) and not getattr(r, errwatch.RECOVERED, False)
+                and not getattr(r, errwatch.PUSHED, False)
                 and "AUTO-MAS" in r.getMessage()]
         has_err = any("秒内接口仍不通" in r.getMessage() for r in rec.records)
         rec.records.clear()

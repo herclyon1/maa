@@ -356,17 +356,6 @@ def diag_cos(cfg):
     return Cos(sid, skey, bucket, region)
 
 
-def _read_cos_object(cos, key: str, timeout: float) -> "tuple[bytes | None, str]":
-    """读取单个 COS 对象字节：测试假对象带 get_object 时直调，真实 evidence.Cos 走签名 cos_get。"""
-    if hasattr(cos, "get_object"):
-        try:
-            data = cos.get_object(key, timeout=timeout)
-            return (data, "") if data is not None else (None, "")
-        except Exception as exc:  # noqa: BLE001 - 读失败回报原因
-            return None, str(exc) or type(exc).__name__
-    return cos_get(cos, key, timeout)
-
-
 def _inspect_cos_cmd(pin: str, raw: str, *, now: float) -> "tuple[dict | None, str]":
     """核验单个 COS `cmd/*.json` 对象的格式、PIN、类型与按动作区分的有效期。
 
@@ -406,7 +395,6 @@ def fetch_cos_cmds(
     *,
     timeout: float = COS_TIMEOUT,
     now: "float | None" = None,
-    auto_delete: bool = True,
     max_sec: float = COS_FETCH_BUDGET_SEC,
 ) -> "tuple[list[dict], list[str], str]":
     """从 COS 离线指令桶补收 `cmd/*.json`（配置 7 天、即时开跑 12 小时、跨通道按 cmd_id 去重）。
@@ -416,7 +404,7 @@ def fetch_cos_cmds(
     - 已在 `seen` 里的重复指令：不返回执行，且立即 `DELETE` 清理云端残留；
     - 畸形 JSON / 坏信封 / 错 PIN / 非 cmd / 已超期（7 天或 12 小时）：立即 `DELETE` 清理；
       单轮错 PIN 仅在结尾汇总记 1 条纯中文 WARNING，防止匿名写入刷爆企微群；
-    - 有效新指令：按发出时刻升序返回；`auto_delete=True` 时当场删掉，`False` 时由调用方执行完后调 `ack_cos_cmd` 删除；
+    - 有效新指令：按发出时刻升序返回，这里不删：由调用方执行完（或确认不执行）后调 `ack_cos_cmd` 删除；
     - 单次调用受 `max_sec` 墙钟预算限制，防止异常堆积时无限阻塞开机或关机。
     """
     keys, err = cos_list(cos, COS_CMD_PREFIX, timeout)
@@ -438,7 +426,7 @@ def fetch_cos_cmds(
             log.info("本次 COS 离线指令补收达到 %.0f 秒预算上限（已处理 %d/%d 个），剩余留待下一轮巡检继续",
                      max_sec, idx, len(obj_keys))
             break
-        raw, gerr = _read_cos_object(cos, key, timeout)
+        raw, gerr = cos_get(cos, key, timeout)
         if raw is None:
             if gerr:
                 read_err_count += 1
@@ -466,9 +454,6 @@ def fetch_cos_cmds(
         fresh.append(dedup_id)
         env = {"id": "", "time": msg.get("ts"), "cos_key": key}
         out.append(stamp(msg, env, "cos"))
-        if auto_delete:
-            if derr := cos_delete(cos, key, timeout):
-                log.info("删除已补收 COS 离线指令 %s 没成（%s），已登记去重不会重跑", key, derr)
     if bad_pin_count:
         # 匿名只写桶允许外部写入，每轮最多汇总 1 条纯中文告警，杜绝错口令对象逐条刷群
         log.warning("云端补收发现 %d 条口令不对的离线指令，已忽略并清理", bad_pin_count)

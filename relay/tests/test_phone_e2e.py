@@ -255,7 +255,7 @@ log-level: "warn"
 
         def boot(self, listen: bool = True):
             """What _start_phone_channel does with the mailbox: construct, boot read
-        through boot_backlog under one held push, then hold the stream."""
+        through dispatch_backlog under one held push, then hold the stream."""
             os.environ["ARK_STATE_DIR"] = str(self.sd)
             os.environ["ARK_AUTOMAS_DIR"] = str(self.mas)
             self.box = box = phone.Mailbox(self.topic, PIN, self.sd)
@@ -267,11 +267,15 @@ log-level: "warn"
             run = phone._make_phone_cmd(engine, notifier, log, hb, push_state, self.sd)
             self.stop.clear()
             push_state("开机")
-            with push_state.held():
-                for body in phone.boot_backlog(box.fetch(), log):
-                    run(body)
+
+            def run_backlog(cmds):
+                # 和 _start_phone_channel 的 run_backlog 一样：一次推送里逐条认领、执行，执行完才删 COS 副本
+                with push_state.held():
+                    box.dispatch_backlog(cmds, run, started=None, log=log)
+
+            run_backlog(box.fetch())
             if listen:
-                self.thread = threading.Thread(target=box.listen, args=(run, self.stop.is_set),
+                self.thread = threading.Thread(target=box.listen, args=(run, self.stop.is_set, run_backlog),
                                                daemon=True)
                 self.thread.start()
                 until = _real_time.time() + 5

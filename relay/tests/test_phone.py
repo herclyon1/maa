@@ -306,21 +306,21 @@ def _part_mailbox_cos_and_quota():  # noqa: C901
     mb_sd = tmpdir(); mb2 = phone.Mailbox(TOPIC, PIN, mb_sd)
     lines = msg_lines(("m1", phone.pack(PIN, {"action": "run_now", "queue": "早班"})), ("m2", phone.pack("0000", {"action": "run_now"})),
                       ("m3", phone.pack(PIN, {"at": 1}, "state")), ("m4", "非JSON"), ("m5", phone.pack(PIN, {"action": "skip_shutdown"}))) + _ntfy_lines({"event": "keepalive"})
-    got, nf = fetched(mb2, lines)
+    got, nf = fetched(mb2, lines); mb2.dispatch_backlog(got, lambda c: None)  # 读回来只是候选，逐条执行时才认领记账
     logs = _hook(phone.log, _Logs(), logging.INFO); now = int(time.time())
     def raw_cmd(body, ts, pin=PIN, kind="cmd"): return json.dumps({"v": 1, "kind": kind, "pin": pin, "ts": ts, "body": body})
     OLD = raw_cmd({"action": "refresh"}, now - phone.MAX_AGE - 3600)
     stale_sd = tmpdir(); smb = phone.Mailbox(TOPIC, PIN, stale_sd)
     bl = msg_lines(("m-old", OLD), ("m-new", raw_cmd({"action": "refresh"}, now - 60)), ("m-foreign", raw_cmd({}, now - phone.MAX_AGE - 3600, pin="0000")), ("m-state", raw_cmd({}, now - 60, kind="state")))
-    gs1 = _with_net(_Net(_Resp(bl)), smb._read_backlog); smb2 = phone.Mailbox(TOPIC, PIN, stale_sd); b_old = sum("太老了" in x for x in logs.lines())
+    gs1 = _with_net(_Net(_Resp(bl)), smb._read_backlog); smb.dispatch_backlog(gs1, lambda c: None); smb2 = phone.Mailbox(TOPIC, PIN, stale_sd); b_old = sum("太老了" in x for x in logs.lines())
     gs2 = _with_net(_Net(_Resp(bl)), smb2._read_backlog); d_old = sum("太老了" in x for x in logs.lines()) - b_old
     live_sd = tmpdir(); lmb = phone.Mailbox(TOPIC, PIN, live_sd); cs = []
-    _with_net(_Net(_Resp(msg_lines(("s-old", OLD)))), lambda: lmb.listen(lambda c: None, lambda: (cs.append(1), len(cs) > 2)[1]))
+    _with_net(_Net(_Resp(msg_lines(("s-old", OLD)))), lambda: lmb.listen(lambda c: None, lambda: (cs.append(1), len(cs) > 2)[1], lambda cmds: lmb.dispatch_backlog(cmds, lambda c: None)))
     phone.log.removeHandler(logs)
     got_l: list = []; mb3 = phone.Mailbox(TOPIC, PIN, tmpdir())
     nl = _Net(_Resp(msg_lines(("s1", phone.pack("9999", {"action": "run_now"})), ("s2", phone.pack(PIN, {"at": 1}, "state")),
                               ("s3", phone.pack(PIN, {"action": "run_now", "queue": "早班"})), ("s3", phone.pack(PIN, {"action": "run_now", "queue": "早班"})))))
-    _with_net(nl, lambda: mb3.listen(got_l.append, lambda: bool(got_l) and not nl.queue))
+    _with_net(nl, lambda: mb3.listen(got_l.append, lambda: bool(got_l) and not nl.queue, lambda cmds: mb3.dispatch_backlog(cmds, got_l.append)))
     r = _Resp(b""); mb3._resp = r; mb3.close(); mb3.close()
     check("fetch/stale/listen/close",
           ((_bare(got), [(x["_meta"]["ntfy_id"], x["_meta"]["via"], isinstance(x["_meta"]["sent"], int)) for x in got], "poll=1" in nf.sent[0][0],
@@ -396,7 +396,7 @@ def _part_mailbox_cos_and_quota():  # noqa: C901
     fetched(mb_m, _ntfy_lines({"event": "message", "id": "x1", "time": now - 10800, "message": phone.pack(PIN, {"at": 1}, "state")}))
     sv = mark_disk(b4); mb_m._mark = sv + 60; mb_m._save_mark(); m_sk = mark_disk(b4)
     mb_m._mark = sv + phone.MARK_SAVE_SEC; mb_m._save_mark(); m_ht = mark_disk(b4); mb_m._mark = sv + phone.MARK_SAVE_SEC + 30; mb_m.close()
-    b5 = tmpdir(); mb5 = phone.Mailbox(TOPIC, PIN, b5); mb5._sleep = lambda _s: None
+    b5 = tmpdir(); mb5 = phone.Mailbox(TOPIC, PIN, b5); mb5._wait = lambda _s: False
     _with_net(_Net(urllib.error.URLError("err"), urllib.error.URLError("err")), mb5.fetch)
     check("空窗与mark落盘",
           ((phone.NTFY_CACHE_SEC, phone.Mailbox(TOPIC, PIN, b0).blind, phone.mailbox_status(b0), mb_gap.blind["from"], abs(mb_gap.blind["to"] - (now - 11 * 3600)) <= 5,
@@ -439,7 +439,7 @@ def _part_mailbox_cos_and_quota():  # noqa: C901
     orig_ntfy = phone.NTFY; phone.NTFY = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         box = phone.Mailbox("close-test", PIN, tmpdir()); stop = threading.Event()
-        lt = threading.Thread(target=box.listen, args=(lambda b: None, stop.is_set), daemon=True); lt.start()
+        lt = threading.Thread(target=box.listen, args=(lambda b: None, stop.is_set, lambda cmds: None), daemon=True); lt.start()
         h_ok = held.wait(5); end = time.time() + 5
         while not box.connected and time.time() < end: time.sleep(0.01)
         c_ok = box.connected; time.sleep(0.3); stop.set(); tc = time.time(); box.close(); took = time.time() - tc; lt.join(2.5)
@@ -477,7 +477,7 @@ def _part_phone_quiet():  # noqa: C901
         return (len(rec), texts.plain(first), int(row.get("pushed") or 0) >= 1, bool(row.get("recovered")))
     def quota_full(): return _ntfy_err(429, 42908, "limit reached: daily message quota reached")
     def mailbox(cos=None, sd=None):
-        mb = phone.Mailbox(TOPIC, PIN, sd or tmpdir(), cos=cos); mb.RETRY_AFTER, mb.slept = 1, []; mb._sleep = mb.slept.append; return mb
+        mb = phone.Mailbox(TOPIC, PIN, sd or tmpdir(), cos=cos); mb.RETRY_AFTER, mb.slept = 1, []; mb._sleep = mb._wait = mb.slept.append; return mb
     def box(*ans, cos=None, sd=None): mb, net = mailbox(cos, sd), _Net(*ans); _use_net(net); logs.clear(); return mb, net
     def timeouts(n=2): return [TimeoutError("The read operation timed out") for _ in range(n)]
     BIG = {"at": 1, "options": {"x": base64.b64encode(os.urandom(9600)).decode()}}
@@ -546,12 +546,12 @@ def _part_phone_quiet():  # noqa: C901
     mb, net = box(_Resp(_ntfy_lines({"id": "o", "time": t, "event": "open"}, {"id": "k", "time": t + 45, "event": "keepalive"})),
                   *timeouts(1), _ntfy_err(502), urllib.error.URLError(ConnectionResetError(10054, "reset")),
                   _Resp(_ntfy_lines({"id": "o2", "time": t + 90, "event": "open"})), TimeoutError("again"))
-    mb.listen(lambda b: None, lambda: len(net.sent) >= 6)
+    mb.listen(lambda b: None, lambda: len(net.sent) >= 6, on_backlog=lambda cmds: None)
     g1 = (warned_ok("手机通道连不上手机信箱"), len(logs.infos("手机通道断了")), [u.split("since=")[1] for u, *_ in net.sent[1:4]], bool(logs.infos("期间报过群")), [m for m in logs.warnings() if "手机通道断过" in m])
     mb, net = box(Idle(_ntfy_lines({"id": "o", "time": t, "event": "open"})), _Resp(_ntfy_lines({"id": "o2", "time": t + 90, "event": "open"})), TimeoutError("again"))
-    mb.listen(lambda b: None, lambda: len(net.sent) >= 3); g2 = (logs.warnings(), len(logs.infos("手机通道断了")), bool(logs.infos("又连上了")))
+    mb.listen(lambda b: None, lambda: len(net.sent) >= 3, on_backlog=lambda cmds: None); g2 = (logs.warnings(), len(logs.infos("手机通道断了")), bool(logs.infos("又连上了")))
     mb, net = box(TimeoutError("t1"), _ntfy_err(502), TimeoutError("t3"), _Resp(b""), TimeoutError("t5")); mb.OUTAGE_SEC = 0; bf = settled()
-    mb.listen(lambda b: None, lambda: len(net.sent) >= 4); w0 = (logs.warnings() or [""])[0]
+    mb.listen(lambda b: None, lambda: len(net.sent) >= 4, on_backlog=lambda cmds: None); w0 = (logs.warnings() or [""])[0]
     g3 = (len(logs.warnings()), "手机通道连不上手机信箱" in w0 and "手机发的指令到不了" in w0, len(pushed(bf + 1)) - bf, bool(logs.infos("期间报过群")))
     check("g:断线/Idle/持续断线", (g1, g2, g3), (((1, [], True, False), 2, [str(t + 15)] * 3, True, []), ([], 1, True), (1, True, 1, True)))
 
@@ -593,12 +593,13 @@ def _part_phone_channel_and_queue():  # noqa: C901
 
     # 1. _start_phone_channel boot warning + late backlog estop rule
     WHY, boxes, ran = "腾讯云 COS 没存上（回 403），ntfy 也没发出去（ntfy 回 502（试了 2 次））", [], []
-    class FakeBox:
-        def __init__(self, topic, pin, sd, cos=None):
-            self.topic, self.cos, self.enabled, self.quota, self.last_error, self.listened = topic, cos, True, phone.Quota(sd), WHY, {}; boxes.append(self)
+    class FakeBox(phone.Mailbox):
+        # 真信箱只换掉联网的三处：发不出、开机积压为空、长连接只记下回调；迟到补读走真的逐条认领执行
+        def __init__(self, topic, pin, sd, cos=None, cmd_cos=None):
+            super().__init__(topic, pin, sd, cos=cos, cmd_cos=cmd_cos); self.last_error, self.listened = WHY, {}; boxes.append(self)
         def publish(self, body): return False
         def fetch(self): return []
-        def listen(self, on_cmd, stop, **kw): self.listened = {"on_cmd": on_cmd, **kw}
+        def listen(self, on_cmd, stop, on_backlog): self.listened = {"on_cmd": on_cmd, "on_backlog": on_backlog}
     def fake_make_cmd(*a, **k):
         def run(b): ran.append(b)
         run.drain = lambda: None; return run
@@ -652,7 +653,7 @@ def _part_phone_channel_and_queue():  # noqa: C901
             for dt in (0, 4, -5 * 3600): fn_r({"action": "refresh", "_meta": {"ntfy_time": int(time.time()) + dt}})
             r_win = (list(pushed_r), len(ensured)); pusher_r._done -= phone.REFRESH_ANSWERED_SEC + 5
             fn_r({"action": "refresh", "_meta": {"ntfy_time": int(time.time())}}); plain_p = []
-            phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), plain_p.append)({"action": "refresh"})
+            phone._make_phone_cmd(_Eng(False), _Notes(), Log(), FakeHb(), phone.StatePusher(lambda w: plain_p.append(w) or True))({"action": "refresh"})
             r_exp = (list(pushed_r), plain_p); pushed_r.clear()
             with pusher_r.held():
                 for b in ({"action": "set_config"}, {"action": "skip_shutdown", "on": True}, {"action": "refresh", "_meta": {"ntfy_time": 0}}): fn_r(b)
@@ -1506,15 +1507,17 @@ def _part_concurrency():
 
     boxes: list = []
     class SlowBox:
-        def __init__(self, topic, pin, sd, cos=None):
+        def __init__(self, topic, pin, sd, cos=None, cmd_cos=None):
             boxes.append(self); self.topic, self.cos, self.enabled, self.quota, self.last_error, self.last_route, self._n = topic, cos, True, phone.Quota(sd), "", "", 0
+            self._publish_lock = threading.RLock()
         def publish(self, body):
             self._n += 1; time.sleep(0.02)
             if self._n == 2: self.last_route, self.last_error = "", "ntfy 回 502（试了 2 次）"; return False
             self.last_error, self.last_route = "", "腾讯云"; return True
         def report(self): return {"connected": True, "down_since": None, "drops": [], "backlog_missed": False, "backlog_why": "", "backlog_late": None}
         def fetch(self): return []
-        def listen(self, on_cmd, stop, **kw): return None
+        def dispatch_backlog(self, cmds, on_cmd, **kw): return 0
+        def listen(self, on_cmd, stop, on_backlog): return None
     class QuietHb(FakeHb):
         def cos_report(self): return {"cos": False}
     lg = logging.getLogger("ark.test_phone.conc"); lg.propagate = False; lg.addHandler(logging.NullHandler())

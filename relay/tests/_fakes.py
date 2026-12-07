@@ -43,11 +43,36 @@ class FakeHb:
     def __init__(self, *a, **k):
         pass
 
+    def cos_beat(self, bye=False):
+        return True
+
     def loop(self, stop):
         return None
 
     def watch(self):
         pass
+
+
+_BUCKETS: list = []
+
+
+def mem_bucket(cls):
+    """标在内存假桶类上：wire.cos_get 读到这种桶时直接从桶里取（返回约定同真读：有给字节、没有给 None、出错给原因），
+    其余桶照走真的签名读。只换掉网络这一层，读 cmd/* 的其余流程走真代码。"""
+    from ark_relay.features.phone_parts import wire  # noqa: PLC0415
+    if not _BUCKETS:
+        real = wire.cos_get
+
+        def get(cos, key, timeout):
+            if not isinstance(cos, tuple(_BUCKETS)):
+                return real(cos, key, timeout)
+            try:
+                return cos.get_object(key, timeout=timeout), ""
+            except Exception as exc:  # noqa: BLE001 - 同真读：出错只回原因
+                return None, str(exc) or type(exc).__name__
+        wire.cos_get = get
+    _BUCKETS.append(cls)
+    return cls
 
 
 class Grab(logging.Handler):
