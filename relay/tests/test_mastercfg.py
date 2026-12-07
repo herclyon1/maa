@@ -302,7 +302,7 @@ def _part_maaend_defs_migration_and_cache():
     """Controller enabledByController cache, v2.28 defs & orphan pruning, option/stock migrations, unread defs."""
     from ark_relay.core import mastercfg
     from ark_relay.core import texts as _tx
-    from ark_relay.features import makeup, sanity_plan
+    from ark_relay.features import makeup, masterhold, sanity_plan
 
     # 1. enabledByController cache parity across write_maaend / sanity_plan / makeup
     cp = lambda ca, ct, on: ({**(ca if isinstance(ca, dict) else {}), ct: on} if ct else ca)
@@ -346,7 +346,7 @@ def _part_maaend_defs_migration_and_cache():
         rt = _put_master(doc, tmpdir(), indent=2); cfg = types.SimpleNamespace(automas_dir=rt, state_dir=tmpdir(), maaend_dir=fxe); bf = _master_file(rt).read_bytes()
         ch, w = makeup.stash_first(cfg, run, makeup.datetime(2026, 10, 17, 4, 0, tzinfo=makeup.SERVER_TZ)); return doc, rt, cfg, bf, ch, w
     d1, r1, c1, _, ch1, w1 = srun("r1", False, True, False); kmk = {n: _task_of(d1, n) for n in ("ProtocolSpace", "AutoEssence", "DailyRewards")}
-    require("mk1", ch1 and w1 == ""); chkw("mk1c", r1, [makeup.STASH], kmk); makeup.restore(c1); require("mk restore", flgs(_read_master(r1)) == flgs(d1))
+    require("mk1", ch1 and w1 == ""); chkw("mk1c", r1, [makeup.STASH], kmk); masterhold.restore(c1); require("mk restore", flgs(_read_master(r1)) == flgs(d1))
     for run, ca in (("r2", {"ADB": False, ctrl: True}), ("r3", True)):
         _, rn, _, bn, ch, w = srun(run, True, ca); require(f"mk noop {run}", not ch and w == "" and _master_file(rn).read_bytes() == bn)
     _, r4, _, _, ch4, w4 = srun("r4", True, {"ADB": True, ctrl: False})

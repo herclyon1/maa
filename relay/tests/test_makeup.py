@@ -506,7 +506,7 @@ def _part_makeup_core():
     from ark_relay.core.config import SERVER_TZ, RunRecord
     from ark_relay.core.ledger import State
     from ark_relay.core.notify import route_of
-    from ark_relay.features import commands, gameupdate, handle, makeup, modes as _modes, report, shutdown, trigger
+    from ark_relay.features import commands, gameupdate, handle, makeup, masterhold, modes as _modes, report, shutdown, trigger
     from ark_relay.features.collector_maaend import BAG_FULL
 
     FX = _fx("maaend-2026-09-10"); MASTER = json.loads((FX / "master-before.json").read_text(encoding="utf-8"))
@@ -539,7 +539,7 @@ def _part_makeup_core():
                     for fl in (THREE, ["自动采集"], ["应急理智加强剂"], ["基质刷取"]) for doc in (MASTER, MSTASH))
         cfgn = types.SimpleNamespace(automas_dir=pm(MASTER), state_dir=tmpdir(), maaend_dir=FX)
         r2 = pm(MSTASH); c2 = types.SimpleNamespace(automas_dir=r2, state_dir=tmpdir(), maaend_dir=FX); sf1 = makeup.stash_first(c2, "r3", NOW); d2 = mof(r2)
-        st_t = next(t for t in d2["instances"][0]["tasks"] if t["taskName"] == "StashBackpack"); sf2 = makeup.stash_first(c2, "r3b", NOW); makeup.restore(c2)
+        st_t = next(t for t in d2["instances"][0]["tasks"] if t["taskName"] == "StashBackpack"); sf2 = makeup.stash_first(c2, "r3b", NOW); masterhold.restore(c2)
         eb = bld(pm(MSTASH)); hold(eb, rec("MaaEnd", earlier, fl=["基质刷取"], rw={"maaend_fail_causes": {"基质刷取": BAG_FULL}})); dispatched.clear()
         okb = makeup.maybe_run(eb, NOW); db = mof(eb.cfg.automas_dir); tksb = mkof(eb, "MaaEnd")["tasks"]; eb._verify_outcome = lambda x: None
         handle._handle(eb, rec("MaaEnd", NOW + timedelta(minutes=1), ok=True, rw={"tasks_done": ["基质刷取"], "tasks_evidence": {"基质刷取": "当前理智 234/360"}}))
@@ -547,7 +547,7 @@ def _part_makeup_core():
         m3 = copy.deepcopy(MASTER); t3 = m3["instances"][0]["tasks"]; t3.insert(3, {"taskName": "VisitFriends", "enabled": True})
         t3.insert(5, {"taskName": "SellProduct", "enabled": True, "enabledByController": {"Win32-Front": True}}); t3.append({"taskName": "StashBackpack", "enabled": False})
         r3 = pm(m3); c3 = types.SimpleNamespace(automas_dir=r3, state_dir=tmpdir(), maaend_dir=FX); sf3 = makeup.stash_first(c3, "rg", NOW); d3 = mof(r3)
-        noid = [t for t in d3["instances"][0]["tasks"] if "id" not in t]; makeup.restore(c3); lbls = makeup._labels(FX)
+        noid = [t for t in d3["instances"][0]["tasks"] if "id" not in t]; masterhold.restore(c3); lbls = makeup._labels(FX)
         check("eligible / no-narrow / stash_first / BAG_FULL / no-id",
               (el_r, (lbls.get("GiftOperator"), lbls.get("AutoEssence"), lbls.get("DailyRewards")), [n for n in ("plan_maaend", "narrow_master", "SKIP_TASKS", "NEVER_ENABLE") if hasattr(makeup, n)], nn_ok,
                (makeup.stash_first(cfgn, "r3", NOW), sf1, [t["taskName"] for t in d2["instances"][0]["tasks"] if not t["taskName"].startswith("__")][0], st_t["enabled"], st_t["enabledByController"], sf2, mof(r2) == MSTASH),
@@ -628,19 +628,19 @@ def _part_makeup_core():
         # 4. Backup/restore guards, midnight, boot restore, run_script, booked, incomplete, corrupt marker
         rb = pm(MSTASH); t0 = mp(rb).read_text(encoding="utf-8"); cfgb = types.SimpleNamespace(automas_dir=rb, state_dir=tmpdir(), maaend_dir=FX)
         nf, bfp, wr, raw_ = cfgb.state_dir / "makeup" / "narrow.json", cfgb.state_dir / "makeup" / "master-backup.json", [], makeup.atomic_write_text
-        with _swap(makeup, atomic_write_text=lambda p, d: (wr.append(Path(p).name), raw_(p, d))[1]): makeup.stash_first(cfgb, "rb", NOW)
-        beq = bfp.read_text(encoding="utf-8") == t0; nf.write_text("{坏", encoding="utf-8"); bok, berr = makeup.try_restore(cfgb)
+        with _swap(masterhold, atomic_write_text=lambda p, d: (wr.append(Path(p).name), raw_(p, d))[1]): makeup.stash_first(cfgb, "rb", NOW)
+        beq = bfp.read_text(encoding="utf-8") == t0; nf.write_text("{坏", encoding="utf-8"); bok, berr = masterhold.restore(cfgb)
         b_res1 = (wr, beq, "完整备份" in bok, berr, mp(rb).read_text(encoding="utf-8") == t0, nf.exists(), bfp.exists())
         makeup.stash_first(cfgb, "rc", NOW); nf.write_text("{坏", encoding="utf-8"); bfp.write_text("坏", encoding="utf-8"); nts = _Notes2()
-        b2, e2 = makeup.try_restore(cfgb, nts); makeup.try_restore(cfgb, nts); makeup.restore(cfgb, _Notes2()); chm = mp(rb).read_text(encoding="utf-8"); rsf = makeup.stash_first(cfgb, "rd", NOW)
-        er = bld(rb); er.cfg.state_dir = cfgb.state_dir; br = rec("MaaEnd", earlier, fl=THREE); hold(er, br); dispatched.clear(); mrr = makeup.maybe_run(er, NOW); mkr = mkof(er, "MaaEnd"); nf.unlink(); makeup.restore(cfgb)
-        r5 = pm(MSTASH); c5 = types.SimpleNamespace(automas_dir=r5, state_dir=tmpdir(), maaend_dir=FX); makeup.stash_first(c5, "re", NOW); mp(r5).write_text("{坏", encoding="utf-8"); b5, e5 = makeup.try_restore(c5)
+        b2, e2 = masterhold.restore(cfgb, None, nts); masterhold.restore(cfgb, None, nts); masterhold.restore(cfgb, None, _Notes2()); chm = mp(rb).read_text(encoding="utf-8"); rsf = makeup.stash_first(cfgb, "rd", NOW)
+        er = bld(rb); er.cfg.state_dir = cfgb.state_dir; br = rec("MaaEnd", earlier, fl=THREE); hold(er, br); dispatched.clear(); mrr = makeup.maybe_run(er, NOW); mkr = mkof(er, "MaaEnd"); nf.unlink(); masterhold.restore(cfgb)
+        r5 = pm(MSTASH); c5 = types.SimpleNamespace(automas_dir=r5, state_dir=tmpdir(), maaend_dir=FX); makeup.stash_first(c5, "re", NOW); mp(r5).write_text("{坏", encoding="utf-8"); b5, e5 = masterhold.restore(c5)
         mp(r5).write_text(json.dumps(MSTASH, ensure_ascii=False), encoding="utf-8")
-        with _swap(Path, unlink=lambda s, *a, **k: (_ for _ in ()).throw(PermissionError(13, "busy"))): b5u, e5u = makeup.try_restore(c5)
+        with _swap(Path, unlink=lambda s, *a, **k: (_ for _ in ()).throw(PermissionError(13, "busy"))): b5u, e5u = masterhold.restore(c5)
         e5m = bld(pm(MASTER)); r5m = rec("MaaEnd", earlier, fl=THREE); hold(e5m, r5m)
-        with _swap(makeup, try_restore=lambda c, notifier=None: (_ for _ in ()).throw(OSError("文件被占用"))): mr5 = makeup.maybe_run(e5m, NOW)
-        check("backup / double-corrupt / unlink / try_restore errors",
-              (b_res1, (b2, "都读不出来" in e2, [(t, a) for t, _, a in nts.sent], route_of(texts.MAKEUP_RESTORE_FAILED, alert=True), str(nf) in nts.sent[0][1], rsf, mp(rb).read_text(encoding="utf-8") == chm, mrr, dispatched, mkr.get("result"), "没能改回" in mkr.get("note", ""), makeup.holding(er, br, NOW), makeup.waiting(er, NOW), alrm(er), makeup.restore_broken(cfgb.state_dir)),
+        with _swap(masterhold, restore=lambda c, owner=None, notifier=None: (_ for _ in ()).throw(OSError("文件被占用"))): mr5 = makeup.maybe_run(e5m, NOW)
+        check("backup / double-corrupt / unlink / restore errors",
+              (b_res1, (b2, "都读不出来" in e2, [(t, a) for t, _, a in nts.sent], route_of(texts.MAKEUP_RESTORE_FAILED, alert=True), str(nf) in nts.sent[0][1], rsf, mp(rb).read_text(encoding="utf-8") == chm, mrr, dispatched, mkr.get("result"), "没能改回" in mkr.get("note", ""), makeup.holding(er, br, NOW), makeup.waiting(er, NOW), alrm(er), masterhold.broken(cfgb.state_dir)),
                ((b5, "读写不成" in e5, (c5.state_dir / "makeup" / "narrow.json").exists()), (b5u, "PermissionError" in e5u), (mr5, mkof(e5m, "MaaEnd").get("result"), "文件被占用" in mkof(e5m, "MaaEnd").get("note", ""), makeup.waiting(e5m, NOW), makeup.holding(e5m, r5m, NOW), makeup.next_moment(e5m.cfg.state_dir, NOW)))),
               ((["master-backup.json", "narrow.json", "mxu-MaaEnd.json"], True, True, "", True, False, False),
                ("", True, [(texts.MAKEUP_RESTORE_FAILED, True)], "group", True, (False, "上次临时改过的终末地设置还没改回，等我们这边改回"), True, False, [], makeup.GAVE_UP, True, False, [], [], False),

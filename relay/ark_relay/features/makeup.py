@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.core import causes
 from ark_relay.core.config import SERVER_TZ, atomic_write_text
-from ark_relay.features import collector_maa as _collector_maa
+from ark_relay.features import collector_maa as _collector_maa, masterhold
 from ark_relay.features.outcome import ZERO_FIGHT as _ZERO_FIGHT
 
 log = logging.getLogger("ark.makeup")
@@ -259,12 +259,6 @@ RETRY_CHAIN = timedelta(minutes=10)
 
 # ------------------------------------- MaaEnd master: 存放背包 in front
 
-def _narrow_file(state_dir) -> Path:
-    # Older relay versions wrote their narrowed-master save to this same file, so
-    # a leftover from them is put back by the same restore.
-    return _dir(state_dir) / "narrow.json"
-
-
 def _strip(name: str) -> str:
     from ark_relay.features.collector_maaend import _strip_emoji  # noqa: PLC0415
     return _strip_emoji(str(name or ""))
@@ -311,75 +305,11 @@ def _master_file(cfg) -> Path | None:
     return f if f and f.is_file() else None
 
 
-def _backup_file(state_dir) -> Path:
-    return _dir(state_dir) / "master-backup.json"
-
-
-def _broken_file(state_dir) -> Path:
-    return _dir(state_dir) / "restore-failed.json"
-
-
-_FLAG_KEYS = ("enabled", "enabledByController")
-
-
-def _flags_of(task: dict) -> dict:
-    """The task's enabled flags that are present."""
-    return {f: task[f] for f in _FLAG_KEYS if f in task}
-
-
-def _keys(tasks: list) -> list[str]:
-    """One key per task that survives moving a task: its id, else its taskName and
-    how many id-less tasks of that name come before it."""
-    out: list[str] = []
-    seen: dict[str, int] = {}
-    for t in tasks:
-        if t.get("id"):
-            out.append(f"id:{t.get('id')}")
-        else:
-            n = str(t.get("taskName") or "")
-            k = seen.get(n, 0)
-            seen[n] = k + 1
-            out.append(f"name:{n}#{k}")
-    return out
-
-
-def _snapshot(doc: dict) -> list[dict]:
-    """Per instance: the tasks' order and their enabled flags (present keys only)."""
-    out = []
-    for inst in doc.get("instances") or []:
-        tasks = inst.get("tasks") or []
-        keys = _keys(tasks)
-        out.append({"order": keys,
-                    "flags": {k: _flags_of(t) for k, t in zip(keys, tasks, strict=True)}})
-    return out
-
-
-def _read_json(path: Path):
-    """The parsed file, None when it is missing or cannot be read."""
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def _saved_ok(saved) -> bool:
-    return (isinstance(saved, dict) and saved.get("v") == 2 and isinstance(saved.get("instances"), list)
-            and all(isinstance(i, dict) and isinstance(i.get("order"), list) and isinstance(i.get("flags"), dict)
-                    for i in saved["instances"]))
-
-
-def restore_broken(state_dir) -> bool:
-    """A temporary change that could not be put back is waiting for a person (the
-    make-up does not touch the master until then)."""
-    return bool(state_dir) and _broken_file(state_dir).exists()
-
-
 def stash_first(cfg, run_id: str, now: datetime) -> tuple[bool, str]:
     """Switch 存放背包 on and move it in front of the first enabled task, in every
     instance that has it; every other task keeps its switch and its place. The
-    original flags and order go to state/makeup/narrow.json first, a full copy of
-    the master to master-backup.json before that (both written atomically); an
-    existing save is kept, never overwritten. Read back: anything but 存放背包
+    original is saved first and the master held for the make-up (masterhold.acquire;
+    an existing save is kept, never overwritten). Read back: anything but 存放背包
     changed, or 存放背包 not on, puts the original back.
 
     Returns (changed, why 存放背包 will not run first - '' when it will, whether it
@@ -387,15 +317,14 @@ def stash_first(cfg, run_id: str, now: datetime) -> tuple[bool, str]:
     f = _master_file(cfg)
     if f is None:
         return False, "找不到终末地的母本"
-    if restore_broken(cfg.state_dir):
+    if masterhold.broken(cfg.state_dir):
         from ark_relay.core import texts  # noqa: PLC0415
         return False, texts.MAKEUP_RESTORE_PENDING
     text = f.read_text(encoding="utf-8")
     doc = json.loads(text)
     if not has_stash(doc):
         return False, "母本里没有存放背包这一项，没法先清背包"
-    # Copies, not views: the snapshot must not share dicts with the doc _set_flag edits.
-    before = json.loads(json.dumps(_snapshot(doc)))
+    # A copy, not a view: it must not share dicts with the doc _set_flag edits.
     others0 = json.loads(json.dumps(_others(doc)))
     changed = False
     for inst in doc.get("instances") or []:
@@ -420,14 +349,7 @@ def stash_first(cfg, run_id: str, now: datetime) -> tuple[bool, str]:
             changed = True
     if not changed:
         return False, ""
-    nf, bf = _narrow_file(cfg.state_dir), _backup_file(cfg.state_dir)
-    nf.parent.mkdir(parents=True, exist_ok=True)
-    if not nf.exists():
-        # The full copy first: a narrow.json that exists always has its backup.
-        atomic_write_text(bf, text)
-        atomic_write_text(nf, json.dumps({"v": 2, "run_id": run_id, "at": now.isoformat(),
-                                          "instances": before}, ensure_ascii=False))
-    atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+    masterhold.acquire(cfg.state_dir, masterhold.MAKEUP, run_id, now, f, text, doc)
     back = json.loads(f.read_text(encoding="utf-8"))
     stash_on = all(t.get("enabled") for inst in back.get("instances") or []
                    for t in inst.get("tasks") or [] if t.get("taskName") == STASH)
@@ -435,7 +357,7 @@ def stash_first(cfg, run_id: str, now: datetime) -> tuple[bool, str]:
     if not stash_on or not others_same:
         log.warning("补跑：开存放背包后回读不对（存放背包%s、其他任务%s），改回原样、按原设置跑",
                     "开着" if stash_on else "没开", "没动" if others_same else "变了")
-        _, err = try_restore(cfg)
+        _, err = masterhold.restore(cfg, masterhold.MAKEUP)
         if err:
             log.debug("补跑：开存放背包回读失败后回滚母本也没成（%s）", err)
             log.warning("补跑：开存放背包核对失败后，恢复母本也没成")
@@ -449,167 +371,9 @@ def _others(doc: dict) -> list:
     out = []
     for inst in doc.get("instances") or []:
         tasks = inst.get("tasks") or []
-        pairs = [(k, t) for k, t in zip(_keys(tasks), tasks, strict=True) if t.get("taskName") != STASH]
-        out.append(([k for k, _ in pairs], {k: _flags_of(t) for k, t in pairs}))
+        pairs = [(k, t) for k, t in zip(masterhold.keys(tasks), tasks, strict=True) if t.get("taskName") != STASH]
+        out.append(([k for k, _ in pairs], {k: masterhold.flags_of(t) for k, t in pairs}))
     return out
-
-
-def restore_narrowed_master(
-    cfg,
-    *,
-    narrow_file: Path,
-    backup_file: Path,
-    broken_file: Path,
-    alert_title: str,
-    label: str,
-    ok_suffix: str,
-    notifier=None,
-    logger=None,
-) -> tuple[str, str]:
-    """公共母本恢复事务（makeup 与 essence 共用）：把临时改过的 MaaEnd 母本改回原样。
-
-    - 若 narrow.json 不存在，说明人工已按告警指引删掉 narrow.json（或本就未临时改动），
-      自动清理残留的 restore-failed.json 与孤立备份 master-backup.json；
-    - narrow.json 损坏时回退完整备份 master-backup.json；两者皆损坏时写 restore-failed.json 并群告警；
-    - 全部异常一律按 WARNING 记录，严禁静默降到 DEBUG。
-    """
-    lg = logger or log
-    try:
-        if not narrow_file.exists():
-            if broken_file.exists():
-                lg.info("%s：narrow.json 已不在，自动清理残留恢复失败标记 %s", label, broken_file.name)
-                broken_file.unlink(missing_ok=True)
-            if backup_file.exists():
-                lg.info("%s：清理孤立的母本备份 %s（无对应 narrow.json）", label, backup_file.name)
-                backup_file.unlink(missing_ok=True)
-            return "", ""
-        f = _master_file(cfg)
-        if f is None:
-            return "", "找不到终末地的母本"
-        saved = _read_json(narrow_file)
-        if not _saved_ok(saved):
-            return _restore_narrowed_from_backup(
-                f, narrow_file, backup_file, broken_file,
-                alert_title=alert_title, label=label, notifier=notifier, logger=lg,
-            )
-        try:
-            doc = json.loads(f.read_text(encoding="utf-8"))
-            for inst, s in zip(doc.get("instances") or [], saved["instances"], strict=False):
-                tasks = inst.get("tasks") or []
-                rank = {k: n for n, k in enumerate(s["order"])}
-                pairs = sorted(zip(_keys(tasks), tasks, strict=True), key=lambda kt: rank.get(kt[0], len(rank)))
-                for k, t in pairs:
-                    if not isinstance(old := s["flags"].get(k), dict):
-                        continue
-                    for fk in _FLAG_KEYS:
-                        if fk in old:
-                            t[fk] = old[fk]
-                        else:
-                            t.pop(fk, None)
-                if "tasks" in inst:
-                    inst["tasks"] = [t for _, t in pairs]
-            atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
-            back = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError, AttributeError) as exc:
-            lg.warning("%s：母本改回时读写不成", label, exc_info=True)
-            return "", f"母本改回时读写不成（{type(exc).__name__}: {exc}）"
-        got = _snapshot(back)
-        for i, s in enumerate(saved["instances"][:len(got)]):
-            g = got[i]
-            if (any(g["flags"].get(k) != v for k, v in s["flags"].items() if k in g["flags"])
-                    or [k for k in g["order"] if k in s["flags"]] != [k for k in s["order"] if k in g["flags"]]):
-                return "", "母本改回后读出来和原样不一样"
-        narrow_file.unlink()
-        backup_file.unlink(missing_ok=True)
-        broken_file.unlink(missing_ok=True)
-        return f"母本里的终末地任务已改回原样（{saved.get('run_id', '')} {ok_suffix}）", ""
-    except Exception as exc:  # noqa: BLE001
-        lg.warning("%s：母本改回时发生未预期异常", label, exc_info=True)
-        return "", f"母本改回时出错（{type(exc).__name__}: {exc}）"
-
-
-def _restore_narrowed_from_backup(
-    f: Path,
-    nf: Path,
-    bf: Path,
-    bfile: Path,
-    *,
-    alert_title: str,
-    label: str,
-    notifier,
-    logger,
-) -> tuple[str, str]:
-    try:
-        text = bf.read_text(encoding="utf-8")
-        json.loads(text)
-    except (OSError, ValueError):
-        _stamp_restore_failed(f, nf, bfile, alert_title=alert_title, label=label, notifier=notifier, logger=logger)
-        return "", "临时改动的记录和完整备份都读不出来，母本没法自动改回"
-    try:
-        atomic_write_text(f, text)
-        same = f.read_text(encoding="utf-8") == text
-    except OSError as exc:
-        logger.warning("%s：母本用完整备份改回时写不进去", label, exc_info=True)
-        return "", f"母本用完整备份改回时写不进去（{type(exc).__name__}: {exc}）"
-    if not same:
-        return "", "母本用完整备份改回后读出来不一样"
-    nf.unlink()
-    bf.unlink(missing_ok=True)
-    bfile.unlink(missing_ok=True)
-    logger.warning("%s：临时改动的记录读不出来，母本已用完整备份改回", label)
-    return "母本里的终末地任务已用完整备份改回原样（临时改动的记录读不出来）", ""
-
-
-def _stamp_restore_failed(
-    f: Path,
-    nf: Path,
-    bfile: Path,
-    *,
-    alert_title: str,
-    label: str,
-    notifier,
-    logger,
-) -> None:
-    from ark_relay.core import texts  # noqa: PLC0415
-    stamp = _read_json(bfile)
-    if not isinstance(stamp, dict):
-        stamp = {"at": datetime.now(tz=SERVER_TZ).isoformat(), "alerted": False,
-                 "master": str(f), "narrow": str(nf)}
-        logger.warning("%s：终末地母本临时改过，记录和备份都读不出来，没法自动改回（%s）", label, nf)
-    if not stamp.get("alerted") and notifier is not None:
-        errs = notifier.send(alert_title, f"终末地设置被临时改过，自动改回失败，已交给我们这边去改回。\n终末地设置文件：{f}\n临时改动前的开关记录（读不出来）：{nf}\n我们这边改好后会删掉这份记录，补跑才会再用；在那之前补跑不再改终末地的设置。", alert=True)
-        stamp["alerted"] = not errs
-    try:
-        bfile.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(bfile, json.dumps(stamp, ensure_ascii=False))
-    except OSError:
-        logger.warning("%s：没能记下母本改回失败（%s）", label, bfile, exc_info=True)
-
-
-def restore(cfg, notifier=None) -> str:
-    """Put the saved enabled flags and task order back. '' when there is nothing to
-    restore or it did not work (see `try_restore` for why)."""
-    return try_restore(cfg, notifier)[0]
-
-
-def try_restore(cfg, notifier=None) -> tuple[str, str]:
-    """(log line, '') when the master was put back, ('', '') when there was nothing to
-    put back, ('', why) when it could not be. Never raises on a bad file."""
-    from ark_relay.core import texts  # noqa: PLC0415
-    state_dir = getattr(cfg, "state_dir", None)
-    if not state_dir:
-        return "", ""
-    return restore_narrowed_master(
-        cfg,
-        narrow_file=_narrow_file(state_dir),
-        backup_file=_backup_file(state_dir),
-        broken_file=_broken_file(state_dir),
-        alert_title=texts.MAKEUP_RESTORE_FAILED,
-        label="补跑",
-        ok_suffix="补跑时临时改过",
-        notifier=notifier,
-        logger=log,
-    )
 
 
 # ---------------------------------------------------------------- dispatch
@@ -876,7 +640,7 @@ def _restore_at_top(eng, now: datetime, day: str, marker: dict) -> None:
     if "MaaEnd" in in_flight(eng.cfg.state_dir, now):
         return
     try:
-        back, err = try_restore(eng.cfg, eng.notifier)
+        back, err = masterhold.restore(eng.cfg, masterhold.MAKEUP, eng.notifier)
     except Exception as exc:  # noqa: BLE001 - a bad master must not raise every tick
         back, err = "", f"{type(exc).__name__}: {exc}"
     if back:
@@ -957,7 +721,7 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
             ok, ent = _prepare_maaend(eng, rec, ent, now)
         except Exception as exc:  # a bad master must not raise every tick
             log.warning("补跑：准备终末地母本出错", exc_info=True)
-            _, r_err = try_restore(eng.cfg, eng.notifier)    # never raises
+            _, r_err = masterhold.restore(eng.cfg, masterhold.MAKEUP, eng.notifier)    # never raises
             if r_err:
                 log.debug("补跑：准备终末地母本出错后回滚也没成（%s）", r_err)
                 log.warning("补跑：准备终末地母本失败后，恢复母本也没成")
@@ -982,7 +746,7 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
         ok, msg = False, f"{type(exc).__name__}: {exc}"
     if not ok:
         if rec.script == "MaaEnd":
-            _, r_err = try_restore(eng.cfg, eng.notifier)
+            _, r_err = masterhold.restore(eng.cfg, masterhold.MAKEUP, eng.notifier)
             if r_err:
                 log.debug("补跑：终末地派跑失败后母本没能改回（%s）", r_err)
                 log.warning("补跑：终末地派跑失败后母本没能改回")
@@ -1008,16 +772,13 @@ def _prepare_maaend(eng, rec, ent: dict, now: datetime) -> tuple[bool, dict]:
     if _master_file(cfg) is None:
         ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND], note="找不到终末地的母本")
         return False, ent
-    from ark_relay.features import essence  # noqa: PLC0415
-    # A leftover change (the make-up's own, then essence's) is not the user's own master.
-    for put_back, broken, narrow_file in ((try_restore, restore_broken, _narrow_file),
-                                          (essence.try_restore, essence.restore_broken, essence._narrow_file)):
-        _, err = put_back(cfg, eng.notifier)
-        if err or broken(cfg.state_dir) or narrow_file(cfg.state_dir).exists():
-            from ark_relay.core import texts  # noqa: PLC0415
-            ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND],
-                       note=f"上次临时改过的终末地设置没能自动改回（{err or texts.MAKEUP_WAIT_FOR_US}），这次不补")
-            return False, ent
+    # A leftover change (whoever made it) is not the user's own master.
+    _, err = masterhold.restore(cfg, None, eng.notifier)
+    if err or masterhold.broken(cfg.state_dir) or masterhold.holder(cfg.state_dir):
+        from ark_relay.core import texts  # noqa: PLC0415
+        ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND],
+                   note=f"上次临时改过的终末地设置没能自动改回（{err or texts.MAKEUP_WAIT_FOR_US}），这次不补")
+        return False, ent
     tasks, note = [WHOLE_MAAEND], ""
     if bag_full((rec.raw or {}).get("maaend_fail_causes")):
         changed, why_not = stash_first(cfg, rec.run_id, now)

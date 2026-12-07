@@ -201,7 +201,7 @@ def _part_automas_hooks():
 def _part_collect_makeup_essence_efstart_echofarm():
     from ark_relay.core import winproc
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import collect_retry, echofarm, efstart, essence, makeup
+    from ark_relay.features import collect_retry, echofarm, efstart, makeup, masterhold
 
     # 1. collect_retry: dead narrow/restore_master removed
     check("collect_retry removed restore_master", hasattr(collect_retry, "restore_master"), False)
@@ -245,25 +245,38 @@ def _part_collect_makeup_essence_efstart_echofarm():
     finally:
         winproc.any_running = real_any
 
-    # 2. makeup & essence: absent narrow.json clears restore-failed.json and orphan backup (matches alert guidance)
+    # 2. 母本没人占着（narrow.json 已被人按告警删掉）：清掉残留的恢复失败标记和孤立备份，旧版 state/essence/ 下的也清
     sd2 = tmpdir("mk-broken-")
-    broken = makeup._broken_file(sd2)
-    broken.parent.mkdir(parents=True, exist_ok=True)
-    broken.write_text(json.dumps({"at": "2026-12-05T10:00:00+08:00", "alerted": True}), encoding="utf-8")
-    backup = makeup._backup_file(sd2)
-    backup.write_text("{}", encoding="utf-8")
+    left = [sd2 / sub / name for sub in ("makeup", "essence") for name in ("restore-failed.json", "master-backup.json")]
+    for f in left:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"at": "2026-12-05T10:00:00+08:00", "alerted": True}), encoding="utf-8")
     cfg_min = types.SimpleNamespace(state_dir=sd2, automas_dir=None, maaend_dir=None)
-    msg, err = makeup.try_restore(cfg_min)
-    check("makeup.try_restore clears restore-failed.json & orphan backup when narrow.json absent",
-          (msg, err, broken.exists(), backup.exists()), ("", "", False, False))
+    check("masterhold.restore clears restore-failed.json & orphan backups when narrow.json absent",
+          (masterhold.restore(cfg_min), masterhold.broken(sd2), [f.exists() for f in left]), (("", ""), False, [False] * 4))
 
-    # essence delegates to makeup.restore_narrowed_master & clears its own broken_file too
-    ebroken = essence._broken_file(sd2)
-    ebroken.parent.mkdir(parents=True, exist_ok=True)
-    ebroken.write_text(json.dumps({"at": "2026-12-05T10:00:00+08:00", "alerted": True}), encoding="utf-8")
-    emsg, eerr = essence.try_restore(cfg_min)
-    check("essence.try_restore clears restore-failed.json when narrow.json absent",
-          (emsg, eerr, ebroken.exists()), ("", "", False))
+    # 旧版中继的基质补刷把占用记在 state/essence/（没有 owner 字段）：新代码照样认、照样改回，改回后那边清干净
+    am3, sd3 = tmpdir("mh-old-am-"), tmpdir("mh-old-sd-")
+    mf = am3 / "data" / "sid" / "Default" / "ConfigFile" / "mxu-MaaEnd.json"
+    mf.parent.mkdir(parents=True)
+    orig = json.dumps({"instances": [{"controllerName": "Win32-Front", "tasks": [
+        {"id": "a", "taskName": "AutoEssence", "enabled": True}, {"id": "b", "taskName": "DailyRewards", "enabled": True}]}]},
+        ensure_ascii=False, indent=2)
+    mf.write_text(orig, encoding="utf-8")
+    narrowed = json.loads(orig)
+    narrowed["instances"][0]["tasks"][1]["enabled"] = False
+    old = sd3 / "essence"
+    old.mkdir()
+    (old / "master-backup.json").write_text(orig, encoding="utf-8")
+    (old / "narrow.json").write_text(json.dumps({"v": 2, "run_id": "r-old", "at": "2026-12-07T09:00:00+08:00",
+                                                 "instances": masterhold._snapshot(json.loads(orig))}), encoding="utf-8")
+    mf.write_text(json.dumps(narrowed, ensure_ascii=False, indent=2), encoding="utf-8")
+    cfg3 = types.SimpleNamespace(state_dir=sd3, automas_dir=am3, maaend_dir=None)
+    held = (masterhold.holder(sd3), masterhold.held_by(sd3, masterhold.MAKEUP), masterhold.restore(cfg3, masterhold.MAKEUP))
+    check("legacy state/essence/narrow.json: essence's, put back by essence's restore only, whole tree clean after",
+          (held, bool(masterhold.restore(cfg3, masterhold.ESSENCE)[0]), mf.read_text(encoding="utf-8") == orig,
+           sorted(p.name for p in sd3.rglob("*.json"))),
+          (("essence", False, ("", "")), True, True, []))
 
     # makeup _TIE_UP persistence across restarts
     day = "2026-12-05"

@@ -35,6 +35,7 @@ from pathlib import Path
 
 from ark_relay.core import notify, texts
 from ark_relay.core.config import SERVER_TZ, atomic_write_text, backup_file, quarantine_corrupt_file, read_json_loud
+from ark_relay.features import masterhold
 from ark_relay.features.makeup import _at  # an ISO stamp read back, naive ones on SERVER_TZ
 
 log = logging.getLogger("ark.essence")
@@ -164,23 +165,6 @@ def _followup_file(state_dir, day: str) -> Path:
     return Path(state_dir) / "essence" / f"followup-{day}.json"
 
 
-def _narrow_file(state_dir) -> Path:
-    return Path(state_dir) / "essence" / "narrow.json"
-
-
-def _backup_file(state_dir) -> Path:
-    return Path(state_dir) / "essence" / "master-backup.json"
-
-
-def _broken_file(state_dir) -> Path:
-    return Path(state_dir) / "essence" / "restore-failed.json"
-
-
-def restore_broken(state_dir) -> bool:
-    """基质补刷临时改动母本后没能恢复原样，等人工清掉之前不再碰母本。"""
-    return bool(state_dir) and _broken_file(state_dir).exists()
-
-
 def busy(cfg, scripts_running) -> str:
     """Why the master must not be written now; '' when it may."""
     from ark_relay.features import makeup  # noqa: PLC0415
@@ -189,10 +173,8 @@ def busy(cfg, scripts_running) -> str:
     if (sd := getattr(cfg, "state_dir", None)) is not None:
         if "MaaEnd" in makeup.in_flight(sd):
             return "终末地补跑还没跑完"
-        if makeup._narrow_file(sd).exists():
-            return "补跑临时改过的母本还没改回"
-        if _narrow_file(sd).exists():
-            return "基质刷垫子补刷临时改过的母本还没改回"
+        if who := masterhold.holder(sd):
+            return f"{masterhold.LABEL.get(who, '中继')}临时改过的母本还没改回"
     return ""
 
 
@@ -203,9 +185,9 @@ def narrow_for_filler(cfg, run_id: str, now: datetime) -> "tuple[bool, str]":
     sd = getattr(cfg, "state_dir", None)
     if not sd:
         return False, "没有状态目录"
-    if restore_broken(sd) or makeup.restore_broken(sd):
+    if masterhold.broken(sd):
         return False, "上次临时改过的母本还没改回，先不动"
-    if makeup._narrow_file(sd).exists():
+    if masterhold.holder(sd) not in ("", masterhold.ESSENCE):
         return False, "补跑正在临时改动母本"
     if (f := makeup._master_file(cfg)) is None:
         return False, "找不到终末地的母本"
@@ -215,7 +197,6 @@ def narrow_for_filler(cfg, run_id: str, now: datetime) -> "tuple[bool, str]":
         return False, f"基质刷取当前不是随机地区刷垫子（是 {cur or '没设'}），先不动"
     if not any(t.get("taskName") == TASK for inst in doc.get("instances") or () for t in inst.get("tasks") or ()):
         return False, "母本里没有基质刷取这一项"
-    before = copy.deepcopy(makeup._snapshot(doc))
     ess_opts0 = [next((copy.deepcopy(x.get("optionValues")) for x in inst.get("tasks") or () if x.get("taskName") == TASK), None)
                  for inst in doc.get("instances") or ()]
     for inst in doc.get("instances") or ():
@@ -223,12 +204,7 @@ def narrow_for_filler(cfg, run_id: str, now: datetime) -> "tuple[bool, str]":
         for t in inst.get("tasks") or ():
             if not (tn := str(t.get("taskName") or "")).startswith("__"):
                 mastercfg.set_maaend_enabled(t, tn == TASK, ctrl)
-    nf, bf = _narrow_file(sd), _backup_file(sd)
-    nf.parent.mkdir(parents=True, exist_ok=True)
-    if not nf.exists():
-        atomic_write_text(bf, text)
-        atomic_write_text(nf, json.dumps({"v": 2, "run_id": run_id, "at": now.isoformat(), "instances": before}, ensure_ascii=False))
-    atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=2))
+    masterhold.acquire(sd, masterhold.ESSENCE, run_id, now, f, text, doc)
     back = json.loads(f.read_text(encoding="utf-8"))
     flags_ok = all(bool(t.get("enabled")) == (t.get("taskName") == TASK)
                    for inst in back.get("instances") or () for t in inst.get("tasks") or ()
@@ -237,28 +213,13 @@ def narrow_for_filler(cfg, run_id: str, now: datetime) -> "tuple[bool, str]":
                  for inst in back.get("instances") or ()]
     if not flags_ok or mode(back) != RANDOM or back_opts != ess_opts0:
         log.warning("基质刷垫子补刷：单跑设置写完后核对不对，改回原样")
-        _, r_err = try_restore(cfg)
+        _, r_err = masterhold.restore(cfg, masterhold.ESSENCE)
         if r_err:
             log.debug("基质刷垫子补刷：核对失败后把终末地母本改回原样也没成（%s）", r_err)
             log.warning("基质刷垫子补刷：核对失败后把终末地母本改回原样也没成")
             return False, f"单跑基质刷取后读出来不对，且改回原样失败（{r_err}）"
         return False, "单跑基质刷取后读出来不对，已改回原样"
     return True, ""
-
-
-def restore(cfg, notifier=None) -> str:
-    return try_restore(cfg, notifier)[0]
-
-
-def try_restore(cfg, notifier=None) -> "tuple[str, str]":
-    """把临时改为只跑基质刷取的 MaaEnd 母本改回原样；永不向外抛异常。"""
-    from ark_relay.features import makeup  # noqa: PLC0415
-    if not (sd := getattr(cfg, "state_dir", None)):
-        return "", ""
-    return makeup.restore_narrowed_master(
-        cfg, narrow_file=_narrow_file(sd), backup_file=_backup_file(sd), broken_file=_broken_file(sd),
-        alert_title=texts.ESSENCE_FOLLOWUP_RESTORE_FAILED, label="基质刷垫子补刷",
-        ok_suffix="切刷垫子补刷时临时改过", notifier=notifier, logger=log)
 
 
 def _read_followup(state_dir, day: str) -> dict:
@@ -298,20 +259,6 @@ def filler_still_running(state_dir, now: "datetime | None" = None) -> bool:
     return snap is not None and engine._script_unfinished(snap, "MaaEnd")
 
 
-def _narrow_created_at(sd) -> "datetime | None":
-    """narrow.json 是什么时候写下的：优先读里面的 at，读不出来就用文件修改时间。"""
-    nf = _narrow_file(sd)
-    if not nf.exists():
-        return None
-    saved, _corrupt = read_json_loud(nf, what="基质补刷临时改动记录", logger=log, expect_type=dict)
-    if isinstance(saved, dict) and (t := _at(saved.get("at"))) is not None:
-        return t
-    try:
-        return datetime.fromtimestamp(nf.stat().st_mtime, tz=SERVER_TZ)
-    except OSError:
-        return None
-
-
 def holding(eng, now: "datetime | None" = None) -> str:
     """日报与关机等待：切刷垫子后正在等/跑单跑补刷时返回中文原因，否则返回 ''。"""
     if not (sd := getattr(getattr(eng, "cfg", None), "state_dir", None)):
@@ -323,13 +270,13 @@ def holding(eng, now: "datetime | None" = None) -> str:
         if (d == today and rec.get("result") in ("booked", "couldnt_run")) or (
                 rec.get("result") == "dispatched" and (sent := _at(rec.get("dispatched_at"))) is not None and cur - sent <= FOLLOWUP_STALE):
             return texts.ESSENCE_FOLLOWUP_WAIT
-    if not _narrow_file(sd).exists():
+    if not masterhold.held_by(sd, masterhold.ESSENCE):
         _narrow_overdue_warned.difference_update({k for k in _narrow_overdue_warned if k[0] == str(sd)})
         _orphan_restore_warned.difference_update({k for k in _orphan_restore_warned if k[0] == str(sd)})
         return ""
-    if restore_broken(sd):
+    if masterhold.broken(sd):
         return ""                       # 改回已经彻底失败并发过群告警，不再挡关机和日报
-    if (created := _narrow_created_at(sd)) is None:
+    if (created := masterhold.since(sd)) is None:
         return ""
     if -FOLLOWUP_SLACK <= cur - created <= FOLLOWUP_STALE:
         return texts.ESSENCE_FOLLOWUP_WAIT
@@ -355,7 +302,7 @@ def next_moment(state_dir, now: "datetime | None" = None) -> "tuple[datetime, st
             cands.append((at, "基质刷垫子补刷再派一次"))
         elif res == "dispatched" and (at := sent + FOLLOWUP_STALE + timedelta(seconds=1)) > cur:
             cands.append((at, "核对基质刷垫子补刷有没有跑起来"))
-    if _narrow_file(state_dir).exists() and not restore_broken(state_dir) and (created := _narrow_created_at(state_dir)) is not None:
+    if masterhold.held_by(state_dir, masterhold.ESSENCE) and not masterhold.broken(state_dir) and (created := masterhold.since(state_dir)) is not None:
         if (at := created + FOLLOWUP_STALE + timedelta(seconds=1)) > cur:
             cands.append((at, "核对基质刷垫子临时母本是否已改回"))
     return min(cands) if cands else None
@@ -428,7 +375,7 @@ def on_record(eng, rec, day: str) -> None:
                 finished = rec.finished if rec.finished.tzinfo else rec.finished.replace(tzinfo=SERVER_TZ)
                 fup.update(result="landed", record=rec.run_id, finished_at=finished.astimezone(SERVER_TZ).isoformat())
                 _write_followup(sd, d, fup)
-            back, r_err = try_restore(cfg, getattr(eng, "notifier", None))
+            back, r_err = masterhold.restore(cfg, masterhold.ESSENCE, getattr(eng, "notifier", None))
             if back:
                 log.info("🔁 %s", back)
             elif r_err:
@@ -454,8 +401,8 @@ OS_ATTEMPTS = notify._RETRIES
 
 
 def _restore_logged(cfg, notifier, failed: str) -> None:
-    """try_restore, its success said at info and its failure logged as `failed` (one %s: why)."""
-    back, err = try_restore(cfg, notifier)
+    """masterhold.restore for essence's hold, its success said at info and its failure logged as `failed` (one %s: why)."""
+    back, err = masterhold.restore(cfg, masterhold.ESSENCE, notifier)
     if back:
         log.info("🔁 %s", back)
     elif err:
@@ -498,13 +445,13 @@ def _settle_followup(eng, at: datetime) -> None:
             if not eng._scripts_running():
                 _restore_logged(cfg, notifier, "跨天清理基质刷垫子补刷时母本没能改回（%s）")
             _alarm_followup(sd, d, fup, "跨天了还没安排上", at)
-        elif res in ("landed", "gave_up") and _narrow_file(sd).exists() and not eng._scripts_running():
+        elif res in ("landed", "gave_up") and masterhold.held_by(sd, masterhold.ESSENCE) and not eng._scripts_running():
             _restore_logged(cfg, notifier, "基质刷垫子补刷收尾时母本没能改回（%s）")
         if (d == today and fup.get("result") in ("booked", "couldnt_run")) or fresh:
             any_active = True
-    if not _narrow_file(sd).exists() or restore_broken(sd) or any_active or eng._scripts_running() or filler_still_running(sd, at):
+    if not masterhold.held_by(sd, masterhold.ESSENCE) or masterhold.broken(sd) or any_active or eng._scripts_running() or filler_still_running(sd, at):
         return
-    back, err = try_restore(cfg, notifier)
+    back, err = masterhold.restore(cfg, masterhold.ESSENCE, notifier)
     if back:
         log.info("🔁 %s", back)
         _orphan_restore_warned.difference_update({k for k in _orphan_restore_warned if k[0] == str(sd)})
@@ -594,7 +541,7 @@ def step(eng, now: datetime | None = None, *, friend_post=None, friend_sync: boo
         makeup._blocked(eng, at) or (
             "AUTO-MAS 还有任务在跑" if eng._scripts_running() else
             "终末地补跑还没跑完" if "MaaEnd" in makeup.in_flight(sd) else
-            "补跑临时改过的母本还没改回" if makeup._narrow_file(sd).exists() else ""
+            "补跑临时改过的母本还没改回" if masterhold.holder(sd) == masterhold.MAKEUP else ""
         )
     )
     if why:

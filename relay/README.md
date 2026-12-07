@@ -58,6 +58,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `trigger.py` | 识别脚本触发来源（排班队列、中继补跑、人工手动运行） |
 | `maintenance.py` | 三游戏官方停服维护公告与终末地开服状态读取 |
 | `makeup.py` | 明日方舟与终末地失败后的自动补跑及当天标记 |
+| `masterhold.py` | 终末地母本临时占用的唯一所有者（补跑、基质刷垫子补刷）：占用、谁占着、改回、改不回时报警 |
 | `activity.py` | 鸣潮每日活跃度不足 100 时的晚班补齐与告警 |
 | `ak_activity.py` | 明日方舟新开与复刻活动检测（官网活动公告 + MAA `StageActivityV2.json`）、状态去重与群/好友双路提醒 |
 | `friend_events.py` | 好友微信 4 类严格白名单事件源（次日新卡池、5 天内月卡、明日方舟开活动、终末地基质切刷垫子）、幂等队列与双硬锁门禁 |

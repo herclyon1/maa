@@ -30,7 +30,7 @@ JUST_OFF_GRACE = timedelta(minutes=2)
 
 def reasons(state_dir, now: datetime, *, scripts_running, games: bool = False, holds: bool = False) -> list[str]:
     """不该关机 / 不该插手的原因；空表＝空闲。"""
-    from ark_relay.features import collect_retry, echofarm, essence, makeup, modes  # noqa: PLC0415
+    from ark_relay.features import collect_retry, echofarm, makeup, masterhold, modes  # noqa: PLC0415
     state_dir = Path(state_dir)
     why = []
     if scripts_running():
@@ -52,10 +52,8 @@ def reasons(state_dir, now: datetime, *, scripts_running, games: bool = False, h
         why.append(f"刷声骸在跑（{farm.get('name') or '?'}，到 {farm.get('until')}）")
     if going := makeup.in_flight(state_dir, now):
         why.append(f"补跑在跑（{'、'.join(going)}）")
-    if makeup._narrow_file(state_dir).exists():
-        why.append("补跑临时改过的母本还没改回")
-    if essence._narrow_file(state_dir).exists():
-        why.append("基质刷垫子补刷临时改过的母本还没改回")
+    if who := masterhold.holder(state_dir):
+        why.append(f"{masterhold.LABEL.get(who, '中继')}临时改过的母本还没改回")
     if holds:
         if hold := modes.alarm_hold_info(state_dir, now):
             why.append(f"故障留机锁开着（留机至 {hold.get('until') or '未知'}，{hold.get('reason') or '有未修完的故障'}）")

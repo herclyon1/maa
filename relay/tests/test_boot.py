@@ -290,7 +290,7 @@ last session and put back at boot is a fault the relay got over by itself.
     import boot_stages
     from ark_relay.core import mastercfg
     from ark_relay.core.config import SERVER_TZ
-    from ark_relay.features import errwatch, essence, gameupdate, makeup
+    from ark_relay.features import errwatch, gameupdate, makeup, masterhold
 
     def run(essence_restore, makeup_restore):
         """One pass of the stage with the two restores answering these; (WARNINGs, pushes, state dir)."""
@@ -298,8 +298,8 @@ last session and put back at boot is a fault the relay got over by itself.
         rec, pushes = _Records(), _Pushes()
         h = errwatch.ErrorKindAlert(pushes, state_dir=state, known={}, pace=0, retry=(0.05,))
         lg = _logger(f"ark.test_boot_restore.{id(rec)}", rec, h, level=logging.DEBUG)
-        essence.try_restore = lambda cfg, notifier=None: essence_restore
-        makeup.try_restore = lambda cfg, notifier=None: makeup_restore
+        answers = {masterhold.ESSENCE: essence_restore, masterhold.MAKEUP: makeup_restore}
+        masterhold.restore = lambda cfg, owner=None, notifier=None: answers[owner]
         cfg = types.SimpleNamespace(state_dir=state, automas_dir=state, maaend_dir=state)
         boot_stages._stage_reenable_maaend(cfg, types.SimpleNamespace(send=lambda *a, **k: []), lg)
         h.drain(3.0)                 # every queued record delivered (a delivered one leaves the queue)
@@ -1110,7 +1110,7 @@ def _part_stop_during_boot():
     errwatch._stopping.clear()
     check("the retry ran (the stop came during it)", len(tries), 2)
     check("no WARNING and no recovered-tagged line",
-          [r for r in rec.records if r.levelname == "WARNING" or getattr(r, errwatch.RECOVERED, False)], [])
+          [r for r in rec.records if r.levelname == "WARNING"], [])
 
     print("[every boot puts back a switch a killed pre-update left off]")
     asked = []

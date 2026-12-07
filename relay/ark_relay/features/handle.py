@@ -4,7 +4,6 @@ window registered today, and which alarm keys were already marked sent today
 """
 from __future__ import annotations
 
-import importlib
 import json
 import logging
 import re
@@ -750,20 +749,17 @@ def _restore_after_maaend(eng) -> None:
     # The make-up's narrowing (makeup.py): AUTO-MAS writes a script's records
     # once all its attempts are over, so the make-up run and its own retries
     # are done by now.
-    # The essence filler make-up (essence.py) narrows its own copy the same way.
-    for name, what in (("makeup", "补跑的母本"), ("essence", "基质刷垫子补跑的母本")):
-        try:
-            back, err = importlib.import_module(f"ark_relay.features.{name}").try_restore(eng.cfg, eng.notifier)
-            if back:
-                log.info("🔁 %s", back)
-            elif err:
-                # A failure, so it reaches the group (errwatch pushes every
-                # WARNING). makeup's own alarm (both files unreadable) may say
-                # the same; try_restore does not tell whether it sent one, so this
-                # line is not held back on a guess.
-                log.warning("%s没能改回（%s）", what, err)
-        except Exception:
-            log.exception("%s改回出错", what)
+    # The essence filler make-up (essence.py) holds it the same way; whoever holds it is put back.
+    from ark_relay.features import masterhold  # noqa: PLC0415
+    back, err = masterhold.restore(eng.cfg, None, eng.notifier)     # never raises
+    if back:
+        log.info("🔁 %s", back)
+    elif err:
+        # A failure, so it reaches the group (errwatch pushes every
+        # WARNING). masterhold's own alarm (both files unreadable) may say
+        # the same; restore does not tell whether it sent one, so this
+        # line is not held back on a guess.
+        log.warning("临时改过的终末地母本没能改回（%s）", err)
 
 
 def _confirm_unreachable(eng, rec: RunRecord) -> None:

@@ -1051,16 +1051,14 @@ def _stage_reenable_maaend(cfg, notifier, log) -> None:
     except Exception:
         log.exception("迁移 MaaEnd 设置格式出错")
     # 补跑与基质刷垫子临时改过的母本同样在开机时核查改回（若进程仍在跑则等记录出来再改回）。
-    from ark_relay.features import essence as _es, makeup as _mk  # noqa: PLC0415
-    for label, still_fn, restore_fn in (
-        ("补跑", _mk.maaend_still_running, _mk.try_restore),
-        ("基质刷垫子补跑", _es.filler_still_running, _es.try_restore),
-    ):
+    from ark_relay.features import essence as _es, makeup as _mk, masterhold as _mh  # noqa: PLC0415
+    for owner, still_fn in ((_mh.MAKEUP, _mk.maaend_still_running), (_mh.ESSENCE, _es.filler_still_running)):
+        label = _mh.LABEL[owner]
         try:
             if still_fn(cfg.state_dir):
                 log.info("开机：终末地%s还在跑，母本等它的记录出来再改回", label)
             else:
-                back, err = restore_fn(cfg, notifier)
+                back, err = _mh.restore(cfg, owner, notifier)
                 if back:
                     log.warning("开机：%s（上次关机前没改回，这次开机改回了）", back)
                 elif err:

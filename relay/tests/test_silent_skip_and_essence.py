@@ -406,7 +406,10 @@ def _part_maaend_essence_sanity_cases():
 def _part_essence_followup_lifecycle():
     from ark_relay.core import engine
     from ark_relay.core.config import SERVER_TZ, RunRecord
-    from ark_relay.features import essence, hardlock, makeup, modes, report, shutdown
+    from ark_relay.features import essence, hardlock, makeup, masterhold, modes, report, shutdown
+
+    def held_files(sd):
+        return Path(sd) / "makeup" / "narrow.json", Path(sd) / "makeup" / "master-backup.json"
 
     def setup(prefix: str, mode_name: str = "Target"):
         """MaaEnd task defs, an AUTO-MAS master and an engine under a fresh tmpdir(prefix)."""
@@ -469,7 +472,7 @@ def _part_essence_followup_lifecycle():
           tasks_map, {"__Entry": True, "AutoEssence": True, "AutoDaily": False})
     check("narrowed master keeps Random mode", essence.mode(doc_narrowed), essence.RANDOM)
     check("narrow.json and master-backup.json exist",
-          essence._narrow_file(cfg2.state_dir).exists() and essence._backup_file(cfg2.state_dir).exists(), True)
+          all(f.exists() for f in held_files(cfg2.state_dir)) and masterhold.holder(cfg2.state_dir), masterhold.ESSENCE)
 
     # Report wait & ShutdownFSM Gate 10 hold with code == "essence-filler"：只暂缓关机，不写 shutdown_forfeit
     eng2.cfg.automas_dir = am2
@@ -515,7 +518,7 @@ def _part_essence_followup_lifecycle():
     restored_map = {t["taskName"]: bool(t["enabled"]) for t in doc_restored["instances"][0]["tasks"]}
     check("master AutoDaily restored to True", restored_map, {"__Entry": True, "AutoEssence": True, "AutoDaily": True})
     check("narrow files removed after landing",
-          not essence._narrow_file(cfg2.state_dir).exists() and not essence._backup_file(cfg2.state_dir).exists(), True)
+          any(f.exists() for f in held_files(cfg2.state_dir)), False)
     check("essence.holding clears after landing", essence.holding(eng2, t_base + timedelta(minutes=9)), "")
 
     # Dispatch failure -> immediate restore, backoff retry, gave_up alarm at MAX_TRIES
@@ -538,13 +541,13 @@ def _part_essence_followup_lifecycle():
           any(alarm and alarm[0] == essence.texts.ESSENCE_FOLLOWUP_FAILED for _, _, alarm in grab_ess.recs),
           True)
 
-    # Boot fallback try_restore via master-backup.json + restore_broken guard
+    # Boot fallback restore via master-backup.json
     eng4, cfg4, _, master4 = setup("ark-ess-bak-", "Random")
     orig_txt = master4.read_text(encoding="utf-8")
     ok_n, _ = essence.narrow_for_filler(cfg4, "r-bak", t_base)
     check("narrow_for_filler ok", ok_n, True)
-    essence._narrow_file(cfg4.state_dir).write_text("{broken json", encoding="utf-8")
-    back, err = essence.try_restore(cfg4, eng4.notifier)
+    held_files(cfg4.state_dir)[0].write_text("{broken json", encoding="utf-8")
+    back, err = masterhold.restore(cfg4, masterhold.ESSENCE, eng4.notifier)
     check("corrupt narrow falls back to master-backup.json", (bool(back), err, master4.read_text(encoding="utf-8") == orig_txt), (True, "", True))
     # Also before_power_cut block sanity check: 08:30 blocks followup
     check("08:30 before_power_cut active", hardlock.before_power_cut(datetime(2026, 11, 29, 8, 30, tzinfo=SERVER_TZ)), True)
@@ -577,8 +580,8 @@ def _part_essence_followup_lifecycle():
     essence.step(eng5, t_base + essence.FOLLOWUP_STALE + timedelta(seconds=5))
     f5 = essence._read_followup(cfg5.state_dir, "2026-11-29")
     check("stale followup gave_up and restored",
-          (f5.get("result"), bool(f5.get("alarmed")), essence._narrow_file(cfg5.state_dir).exists()),
-          ("gave_up", True, False))
+          (f5.get("result"), bool(f5.get("alarmed")), masterhold.holder(cfg5.state_dir)),
+          ("gave_up", True, ""))
     check("stale followup alarmed once",
           sum(1 for _, _, al in grab_s5.recs if al and al[0] == essence.texts.ESSENCE_FOLLOWUP_FAILED),
           1)
