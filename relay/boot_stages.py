@@ -1076,15 +1076,6 @@ def _stage_collect_watch(cfg, notifier, log) -> None:
         log.exception("挂 MaaEnd 日志监听出错，采集路线失败记不下来")
 
 
-def _stage_display_wake(cfg, notifier, log) -> None:
-    """Arm the watch on AUTO-MAS's log that wakes the display while Endfield's launcher starts."""
-    try:
-        from ark_relay.core import desktop  # noqa: PLC0415
-        desktop.start(cfg)
-    except Exception:
-        log.exception("挂调度程序日志监听出错，终末地开游戏时不会叫醒屏幕")
-
-
 def _stage_maa_start_watch(cfg, notifier, log) -> None:
     """Arm the watch on MAA's asst.log that ends a hung Arknights start so AUTO-MAS restarts it (#137)."""
     try:

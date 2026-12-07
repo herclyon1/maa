@@ -15,7 +15,7 @@ try:
 except ImportError:
     win32event = None  # type: ignore[assignment]
 from ark_relay.core import winproc
-from ark_relay.core.config import PROGRAMDATA, SERVER_TZ
+from ark_relay.core.config import PROGRAMDATA, SCRIPT_PROCS, SERVER_TZ
 
 GOING_DOWN_SETTLE_SECONDS = 15.0
 SHUTDOWN_EVENT_WINDOW_SECONDS = 3600
@@ -139,8 +139,9 @@ def _uptime() -> str:
     return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}"
 
 
-# 进程启动监听默认关注的目标宿主（AUTO-MAS 后台为 python.exe，OK-WW 为 pythonw.exe）
-WATCH_TARGETS = ("python.exe", "pythonw.exe")
+# 进程启动监听默认关注的目标（AUTO-MAS 后台为 python.exe，OK-WW 为 pythonw.exe；MAA.exe、MaaEnd.exe
+# 一起来就叫醒主循环，好让它马上看到有脚本开跑、保持亮屏：desktop.KeepAwake）
+WATCH_TARGETS = ("python.exe", "pythonw.exe") + SCRIPT_PROCS
 # 基于 winproc.snapshot() 差量对比的扫描间隔（进程内直接调用原生 API，耗时 <1ms、零子进程、零 COM）
 POLL_INTERVAL_SECONDS = 2.0
 

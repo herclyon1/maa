@@ -363,9 +363,6 @@ class AppHost:
         boot_stages._stage_collect_watch(cfg, notifier, log)
         if self._stop_in_boot(log):
             return
-        boot_stages._stage_display_wake(cfg, notifier, log)
-        if self._stop_in_boot(log):
-            return
         boot_stages._stage_maa_start_watch(cfg, notifier, log)
         if self._stop_in_boot(log):
             return

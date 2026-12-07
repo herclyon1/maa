@@ -14,10 +14,9 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.core import config as _config, winproc
-from ark_relay.core.config import SERVER_TZ, atomic_write_text
+from ark_relay.core.config import atomic_write_text
 
 _log_procs = logging.getLogger("ark.procs")
 
@@ -672,7 +671,7 @@ class Desktop:
 
     def wake(self, timeout: float = 30) -> bool:
         """Wake the display (WakeDisplay: a zero-distance mouse move), no picture, no
-        window brought to the front. For display_wake.py: the Hypergryph launcher
+        window brought to the front. For KeepAwake below: the Hypergryph launcher
         keeps its window hidden while the display is off."""
         data = self.run([{"act": "wake"}], timeout=timeout)
         return bool(data.get("ok")) and "wake" in [str(x) for x in (data.get("log") or [])]
@@ -921,220 +920,113 @@ def kill(*names: str) -> bool:
     return ok
 
 
-# ---------------------------------------------------------------- display wake (Endfield launcher)
+# ---------------------------------------------------------------- 跑脚本期间保持亮屏
 
 _dw_log = logging.getLogger("ark.display_wake")
+# wakepy 开不了时，跑脚本期间隔多久物理叫醒一次屏幕。
 REWAKE_SECONDS = 60
-WINDOW_SECONDS = 300
-# Measured: the launcher checks the display 3 s after the hand-off (games.log
-# 13:21:31.616 「display off」); a missed notification costs at most this much.
-POLL_SECONDS = 10.0
-COALESCE_SECONDS = 0.5
-_DW_STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| MaaEnd 自动代理 \| "
-_DW_HANDOFF = re.compile(_DW_STAMP + r"启动方式为「(?:启动器启动|MaaEnd 启动)」")
-_DW_GAME_UP = re.compile(_DW_STAMP + r"运行脚本任务")
-_DW_LAUNCH_FAILED = re.compile(_DW_STAMP + r".*游戏启动失败")
 
 
-class Waker:
-    """Decides when to wake the display from app.log lines. File-free and clock-free for tests."""
-
-    def __init__(self):
-        self.until: datetime | None = None      # end of the current window; None when idle
-        self.last_wake: datetime | None = None
-        self.warned = False                     # a failed wake already went to the group this attempt
-
-    def feed(self, lines) -> None:
-        for line in lines:
-            if "MaaEnd 自动代理" not in line:
-                continue
-            if m := _DW_HANDOFF.match(line):
-                self.until = datetime.fromisoformat(m.group(1)).replace(tzinfo=SERVER_TZ) + timedelta(seconds=WINDOW_SECONDS)
-                self.last_wake, self.warned = None, False    # a new attempt: wake at once
-            elif self.until is not None and (_DW_GAME_UP.match(line) or _DW_LAUNCH_FAILED.match(line)):
-                self.until = None
-
-    def due(self, now: datetime) -> bool:
-        """True when a wake should be issued now; the caller then sets last_wake."""
-        if self.until is None or now >= self.until:
-            self.until = None
-            return False
-        return self.last_wake is None or (now - self.last_wake).total_seconds() >= REWAKE_SECONDS
+def _presenting():
+    """wakepy 的「保持亮屏」模式（keep.presenting：不息屏、不睡眠）；激活不了不抛错，只是 active 为假。"""
+    from wakepy import keep  # noqa: PLC0415 - 只在真要亮屏时才导入
+    return keep.presenting(on_fail="pass")
 
 
-class Tail:
-    """What app.log gained since the last read; follows AUTO-MAS's rotation at its start."""
+class KeepAwake:
+    """有脚本在跑就保持亮屏，不跑了就放手。主循环每次醒来调 step（automas_keeper._loop），不另开线程盯日志。
 
-    def __init__(self, path: Path, from_end: bool = True):
-        self.path, self._offset, self._tail, self._read_err_warned = path, 0, "", False
-        if from_end:
-            try:
-                self._offset = path.stat().st_size   # from now, not the lines of an earlier run
-            except FileNotFoundError:
-                pass
-            except OSError:
-                _dw_log.debug("初始化读取调度程序日志大小失败（%s）", path, exc_info=True)
-                _dw_log.info("初始化读取调度程序日志大小失败", exc_info=True)
+    - 刚开始跑：开 wakepy 防息屏，再物理叫醒一次屏幕。屏幕关着时终末地官方启动器不显示窗口，
+      AUTO-MAS 等不到就算开游戏失败（10-16 13:21、13:23 两次就是这样）；
+    - 跑着、wakepy 开着：什么都不做；wakepy 开不了：每 REWAKE_SECONDS 叫醒一次，cap_wait 让主循环按时醒；
+    - 不跑了：释放 wakepy，交回系统电源计划。
+    物理叫醒放在一次性的后台线程里：要等桌面排他锁、可能冷启 pwsh，不能卡住主循环。
+    """
 
-    def read(self) -> list[str]:
-        try:
-            if self.path.stat().st_size < self._offset:
-                self._offset, self._tail = 0, ""
-            with self.path.open("rb") as fh:
-                fh.seek(self._offset)
-                data = fh.read()
-        except FileNotFoundError:
-            return []
-        except OSError:
-            if not self._read_err_warned:
-                self._read_err_warned = True
-                _dw_log.debug("读取调度程序日志失败（%s）", self.path, exc_info=True)
-                _dw_log.info("读取调度程序日志失败，终末地亮屏监测暂时失明", exc_info=True)
-            return []
-        self._read_err_warned = False
-        if not data:
-            return []
-        self._offset += len(data)
-        text, _, self._tail = (self._tail + data.decode("utf-8", "replace")).rpartition("\n")
-        return text.splitlines()
+    def __init__(self, wake, presenting=_presenting):
+        self._wake, self._presenting = wake, presenting   # wake：叫醒屏幕一次，返回成没成
+        self._mode = None             # 开着的 wakepy 模式；None＝没开
+        self.running = False          # 上一次 step 时有没有脚本在跑
+        self.last_wake = None         # 上一次物理叫醒的时刻（time.monotonic）
+        self.warned = False           # 这一轮跑脚本里叫醒失败已经报过群
+        self.thread = None            # 正在叫醒屏幕的后台线程
 
-
-class KeepAwakeGuard:
-    """基于 wakepy 的原生防息屏守卫：窗口期内原生持锁防息屏，摆脱每 60 秒冷启 pwsh；
-    若本机无法激活 wakepy 则安全退回旧版周期叫醒兜底。"""
-
-    def __init__(self, mode_factory=None):
-        self._factory = mode_factory
-        self._mode = None
+    @classmethod
+    def for_cfg(cls, cfg) -> "KeepAwake":
+        """生产用：持桌面排他锁、经 Desktop.wake 叫醒屏幕。"""
+        def wake() -> bool:
+            with acquire_desktop_lock(timeout=30.0):
+                return Desktop(Path(cfg.state_dir)).wake()
+        return cls(wake)
 
     @property
     def active(self) -> bool:
         return self._mode is not None and bool(getattr(self._mode, "active", False))
 
-    def hold(self) -> bool:
-        """进入防息屏状态；激活成功返回 True，未激活或异常返回 False（由上层走周期兜底）。"""
-        if self.active:
-            return True
-        self.release()
+    def step(self, running: bool, now: float) -> None:
+        """按这次醒来时有没有脚本在跑，开/放 wakepy、叫醒屏幕。now 是 time.monotonic()。"""
+        if not running:
+            if self.running:
+                self.running = False
+                self.release()
+            return
+        if not self.running:
+            self.running, self.last_wake, self.warned = True, None, False
+            self._hold()
+            self._kick(now)
+        elif not self.active and now - (self.last_wake or now) >= REWAKE_SECONDS:
+            self._kick(now)
+
+    def cap_wait(self, wait_s: float, now: float) -> float:
+        """wakepy 没开着又在跑：主循环最晚在下一次该叫醒屏幕时醒来。"""
+        if not self.running or self.active or self.last_wake is None:
+            return wait_s
+        return min(wait_s, max(1.0, self.last_wake + REWAKE_SECONDS - now))
+
+    def _hold(self) -> None:
         try:
-            if self._factory is not None:
-                mode = self._factory()
-            else:
-                from wakepy import keep  # noqa: PLC0415 - 仅在启用防息屏时按需导入
-                mode = keep.presenting(on_fail="pass")
+            mode = self._presenting()
             entered = mode.__enter__()
             target = entered if entered is not None else mode
             if getattr(target, "active", False):
                 self._mode = target
-                _dw_log.info("终末地开游戏：已开启 wakepy 原生防息屏（%s），窗口期内不再每 %d 秒冷启 pwsh",
-                             getattr(target, "active_method", "") or "native", REWAKE_SECONDS)
-                return True
-            try:
-                mode.__exit__(None, None, None)
-            except Exception:  # noqa: BLE001
-                pass
-            _dw_log.info("终末地开游戏：wakepy 防息屏未激活，退回每 %d 秒叫醒屏幕兜底", REWAKE_SECONDS)
-            return False
-        except Exception as exc:  # noqa: BLE001 - 任何环境缺失或后端异常都安全退回原唤醒逻辑
-            _dw_log.info("终末地开游戏：wakepy 防息屏不可用（%s: %s），退回原唤醒兜底", type(exc).__name__, exc)
-            return False
+                _dw_log.info("有脚本在跑：已开 wakepy 防息屏（%s），跑完再放", getattr(target, "active_method", "") or "native")
+                return
+            mode.__exit__(None, None, None)
+            _dw_log.info("有脚本在跑：wakepy 防息屏没开起来，改成每 %d 秒叫醒一次屏幕", REWAKE_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - 缺库或后端出错都退回周期叫醒
+            _dw_log.info("有脚本在跑：wakepy 防息屏用不了（%s: %s），改成每 %d 秒叫醒一次屏幕",
+                         type(exc).__name__, exc, REWAKE_SECONDS)
 
     def release(self) -> None:
-        """离开启动窗口后立即释放 wakepy 锁，不长期占用电源计划。"""
+        """不跑了（或主循环退出）：放掉 wakepy，交回系统电源计划。"""
         mode, self._mode = self._mode, None
         if mode is None:
             return
         try:
             mode.__exit__(None, None, None)
-            _dw_log.info("终末地开游戏：已释放 wakepy 原生防息屏，恢复系统电源计划")
-        except Exception:
-            _dw_log.debug("释放 wakepy 防息屏失败", exc_info=True)
+            _dw_log.info("脚本都跑完了：已放掉 wakepy 防息屏，交回系统电源计划")
+        except Exception:  # noqa: BLE001
+            _dw_log.info("放掉 wakepy 防息屏出错", exc_info=True)
 
+    def _kick(self, now: float) -> None:
+        """在后台线程里叫醒一次屏幕；上一次还没叫完就不再叠一次。"""
+        self.last_wake = now
+        if self.thread is not None and self.thread.is_alive():
+            return
+        self.thread = threading.Thread(target=self._wake_once, name="display-wake", daemon=True)
+        self.thread.start()
 
-def step(waker: Waker, tail: Tail, wake, now: datetime, *,
-         guard: "KeepAwakeGuard | None" = None) -> bool:
-    """读取 app.log 增量并按需保持屏幕点亮；返回本轮是否触发了叫醒动作。
-
-    接入 wakepy 守卫（guard）后：
-    - 刚进启动窗口（last_wake is None）：开启 wakepy 原生防息屏并执行 1 次物理亮屏；
-    - 窗口持续期内若 wakepy 已激活：不再每 60 秒冷启 pwsh；若未激活则照旧走周期兜底；
-    - 窗口关闭（游戏拉起/失败/超时）：立即释放 wakepy 锁。
-    """
-    waker.feed(tail.read())
-    if waker.until is None or now >= waker.until:
-        waker.until = None
-        if guard is not None:
-            guard.release()
-        return False
-    if guard is not None:
-        if waker.last_wake is None:
-            guard.hold()
-        elif guard.active:
-            return False
-    if not waker.due(now):
-        return False
-    waker.last_wake = now
-    # Every WARNING goes to the group (errwatch): once per attempt, the retries
-    # inside the same attempt only to the log.
-    level = logging.INFO if waker.warned else logging.WARNING
-    why = ("终末地经官方启动器开游戏：叫醒屏幕没成功，%d 秒后再试；屏幕关着时启动器不显示窗口，"
-           "调度程序等不到就会算开游戏失败")
-    try:
-        ok = bool(wake())
-    except Exception:
-        waker.warned = True
-        _dw_log.log(level, why, REWAKE_SECONDS, exc_info=True)
-        return True
-    if ok:
-        _dw_log.info("终末地经官方启动器开游戏：已叫醒屏幕（屏幕关着时启动器不显示窗口）")
-    else:
-        waker.warned = True
-        _dw_log.log(level, why, REWAKE_SECONDS)
-    return True
-
-
-def start(cfg) -> bool:
-    """Arm the thread. False (and a log line) off Windows or without an AUTO-MAS log to read."""
-    from ark_relay.core import watch  # noqa: PLC0415
-    if not _config.IS_WINDOWS:
-        return False
-    if not cfg.automas_dir:
-        _dw_log.info("没配调度程序目录，终末地开游戏时不叫醒屏幕")
-        return False
-    debug = Path(cfg.automas_dir) / "debug"
-    if not debug.is_dir():
-        _dw_log.info("调度程序的 debug 目录不存在（%s），终末地开游戏时不叫醒屏幕", debug)
-        return False
-    desk, waker, tail, guard = Desktop(Path(cfg.state_dir)), Waker(), Tail(debug / "app.log"), KeepAwakeGuard()
-    changed, coalesce = threading.Event(), threading.Event()
-    watching = watch.start(debug, changed)
-    if not watching:
-        _dw_log.debug("挂不上调度程序 debug 目录变更通知（%s），退回每 %.0f 秒检查一次", debug, POLL_SECONDS)
-        _dw_log.info("挂不上调度程序日志目录变更通知，终末地亮屏监测退回每 %.0f 秒检查一次", POLL_SECONDS)
-
-    def run() -> None:
+    def _wake_once(self) -> None:
+        # 每条 WARNING 都进群（errwatch）：一轮跑脚本只报头一次，之后的失败只进日志。
+        level = logging.INFO if self.warned else logging.WARNING
+        why = "有脚本在跑：叫醒屏幕没成功，%d 秒后再试；屏幕关着时终末地启动器不显示窗口，调度程序等不到就会算开游戏失败"
         try:
-            while True:
-                if watching and waker.until is None:
-                    wait_s = None
-                elif waker.until is not None:
-                    wait_s = min(POLL_SECONDS, max(0.5, (waker.until - datetime.now(tz=SERVER_TZ)).total_seconds()))
-                else:
-                    wait_s = POLL_SECONDS
-                if changed.wait(timeout=wait_s):
-                    changed.clear()
-                    coalesce.wait(COALESCE_SECONDS)
-                try:
-                    def _wake():
-                        with acquire_desktop_lock(timeout=30.0):
-                            return desk.wake()
-                    step(waker, tail, _wake, datetime.now(tz=SERVER_TZ), guard=guard)
-                except Exception:
-                    _dw_log.exception("盯调度程序日志（叫醒屏幕）出错，继续")
-        finally:
-            guard.release()
-
-    threading.Thread(target=run, name="display-wake", daemon=True).start()
-    _dw_log.info("已挂上调度程序日志监听：终末地经官方启动器开游戏时优先 wakepy 防息屏并叫醒屏幕%s",
-                 "" if watching else f"（没有目录变更通知，每 {POLL_SECONDS:.0f} 秒看一次）")
-    return True
+            ok, broke = bool(self._wake()), False
+        except Exception:  # noqa: BLE001
+            ok, broke = False, True
+        if ok:
+            _dw_log.info("有脚本在跑：已叫醒屏幕")
+            return
+        self.warned = True
+        _dw_log.log(level, why, REWAKE_SECONDS, exc_info=broke)

@@ -33,7 +33,7 @@ python-statemachine==3.2.2
 # 跨平台目录实时监听（ark_relay/core/watch.py 递归事件监听，保 10s 定时兜底）。
 watchdog==7.1.1
 
-# 启动窗口期亮屏保活（ark_relay/features/display_wake.py，替代每 60s 冷启 pwsh）。
+# 跑脚本期间保持亮屏（ark_relay/core/desktop.py KeepAwake，替代每 60s 冷启 pwsh）。
 wakepy==1.0.0
 
 # 现代同步 HTTP(S) 客户端（ark_relay/features/needtable.py open_domestic_url 严格国内域名白名单与逐跳护栏）。

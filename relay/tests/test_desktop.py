@@ -1,4 +1,4 @@
-"""Desktop window interaction, display wake, and relay self-update."""
+"""Desktop window interaction, keeping the display on while scripts run, and relay self-update."""
 from __future__ import annotations
 
 # ruff: noqa: PLC0415
@@ -471,15 +471,18 @@ def _part_spawn_direct():
 
 
 def _part_display_wake():
-    """display_wake: the display is woken while AUTO-MAS starts Endfield through its launcher."""
+    """跑脚本期间保持亮屏（desktop.KeepAwake）：真实 AUTO-MAS app.log（10-16）重放成主循环的醒来时刻，
+    在不在跑按 AUTO-MAS 自己记的「开始运行任务」/「任务结束」算（生产里问的是 busy，同一件事的另一面）。"""
     import threading
     from datetime import datetime, timedelta
     from types import SimpleNamespace
 
     from _fakes import Grab2
-    from ark_relay.core import config, desktop, watch
+    from ark_relay.core import config, desktop
     from ark_relay.core.config import SERVER_TZ
     from ark_relay.core import desktop as dw
+    from ark_relay.core import winproc
+    from ark_relay.features import automas_keeper as ak, procwatch
 
     FIX = fx_dir(Path(__file__), "fixtures") / "display-wake-2026-10-16" / "app.log"
     LINES = FIX.read_text(encoding="utf-8").splitlines()
@@ -487,156 +490,124 @@ def _part_display_wake():
     def at(hms: str) -> datetime:
         return datetime.fromisoformat(f"2026-10-16 {hms}").replace(tzinfo=SERVER_TZ)
 
-    class _ClockTail:
-        """app.log as the thread sees it at `now`: every line written by then, once."""
+    def mono(t: datetime) -> float:
+        return (t - at("00:00:00")).total_seconds()
 
-        def __init__(self, lines):
-            self.lines, self.i, self.now = lines, 0, None
+    class _Mode:
+        """wakepy 模式的替身：active 决定开没开起来；进出都记下来。"""
+        def __init__(self, log, active=True):
+            self.log, self.active, self.active_method = log, active, ("SetThreadExecutionState" if active else None)
 
-        def read(self):
-            out = []
-            while (self.i < len(self.lines)
-                   and datetime.fromisoformat(self.lines[self.i][:23]).replace(tzinfo=SERVER_TZ) <= self.now):
-                out.append(self.lines[self.i])
-                self.i += 1
-            return out
+        def __enter__(self):
+            return self.log.append(f"enter:{self.active}") or self
 
-    def replay(lines, start: str, end: str, every: float = dw.POLL_SECONDS):
-        """Run the thread's step on a fake clock that looks every `every` seconds (the
-    backstop alone, no change notification). Returns the moments a wake was issued."""
-        waker, tail, wakes = dw.Waker(), _ClockTail(lines), []
-        now, stop = at(start), at(end)
-        while now <= stop:
-            tail.now = now
-            dw.step(waker, tail, lambda: wakes.append(tail.now) or True, now)
-            now += timedelta(seconds=every)
-        return wakes
+        def __exit__(self, *a):
+            return self.log.append("exit") or False
 
-    def step_at(times, wake):
-        """dw.step on a fresh Waker over the lone hand-off line, at each of `times`."""
-        waker, tail = dw.Waker(), _ClockTail(only)
-        for hms in times:
-            tail.now = at(hms)
-            dw.step(waker, tail, lambda: wake(tail.now), at(hms))
+    def replay(start: str, end: str, presenting, running_at_start=False, wake_ok=True):
+        """主循环在 [start, end] 的醒来：每行 app.log（记录落盘、进程起来都会让它醒）＋在跑时每 60 秒的
+        在跑巡查＋KeepAwake.cap_wait 自己要的时刻。返回 (叫醒时刻, KeepAwake, 各时刻在不在跑)。"""
+        wakes, seen = [], []
+        ka = dw.KeepAwake(lambda: wakes.append(now[0]) or wake_ok, presenting=presenting)
+        ka._kick = lambda t: (setattr(ka, "last_wake", t), ka._wake_once())   # 同步叫醒，好按时刻核对
+        running, now = running_at_start, [at(start)]
+        events = sorted(at(ln[11:23]) for ln in LINES if at(start) <= at(ln[11:23]) <= at(end))
+        lines: dict = {}
+        for ln in LINES:
+            lines[at(ln[11:23])] = lines.get(at(ln[11:23]), "") + ln + "\n"
+        t, stop = at(start), at(end)
+        while t <= stop:
+            line = lines.get(t, "")
+            if "业务调度 | 开始运行任务" in line:
+                running = True
+            elif "业务调度 | 任务结束" in line:
+                running = False
+            now[0] = t
+            ka.step(running, mono(t))
+            seen.append((t, running))
+            nxt = [e for e in events if e > t]
+            wait = ka.cap_wait(60.0 if running else 3600.0, mono(t))
+            t = min([t + timedelta(seconds=wait)] + nxt[:1])
+        return wakes, ka, seen
 
-    print("[attempt 1, 13:21: the display is woken right after AUTO-MAS hands off to the launcher]")
-    HANDOFF1, TIMEOUT1 = at("13:21:28.423"), at("13:23:36.444")
-    wakes = replay(LINES, "13:21:00", "13:27:00")
-    first = wakes[0] if wakes else None
-    check("a wake is issued for attempt 1", first is not None)
-    if first:
-        check(f"first wake {first:%H:%M:%S} within one backstop look of the hand-off line",
-              HANDOFF1 <= first <= HANDOFF1 + timedelta(seconds=dw.POLL_SECONDS))
-        check("well inside AUTO-MAS's 120 s launcher wait", first < HANDOFF1 + timedelta(seconds=120))
-    att1 = [w for w in wakes if w < TIMEOUT1]
-    check("re-woken at most every REWAKE_SECONDS during attempt 1",
-          all((b - a).total_seconds() >= dw.REWAKE_SECONDS for a, b in zip(att1, att1[1:], strict=False)))
-    HANDOFF2, UP2 = at("13:23:36.799"), at("13:26:14.036")
-    att2 = [w for w in wakes if w >= TIMEOUT1]
-    check("attempt 2 (retry) re-arms and wakes at once",
-          bool(att2) and att2[0] <= HANDOFF2 + timedelta(seconds=dw.POLL_SECONDS))
-    check("no wake after AUTO-MAS logs 运行脚本任务 (game up, 13:26:14)", [w for w in wakes if w > UP2], [])
-    print(f"    wakes: {', '.join(f'{w:%H:%M:%S}' for w in wakes)}")
+    print("[wakepy 开得起来：开跑那一下开锁＋叫醒一次，跑着不再叫，跑完放掉]")
+    mode_log: list[str] = []
+    wakes, ka, _seen = replay("09:33:50", "13:55:00", lambda: _Mode(mode_log), running_at_start=True)
+    check("09:33:50 队列在跑（OK-WW 收尾）：开锁并叫醒一次", (wakes[:1], mode_log[:1]), ([at("09:33:50")], ["enter:True"]))
+    check("09:34:05.030 任务结束：放掉 wakepy", mode_log[:2], ["enter:True", "exit"])
+    run2 = [w for w in wakes if w > at("10:00:00")]
+    check("13:21:27.414 开始运行任务：当场叫醒一次，早于 13:21:28.423 交给启动器", run2[:1], [at("13:21:27.414")])
+    check("一直跑到 13:54:52（两次启动器超时重试都在内）只叫醒这一次，wakepy 一直开着",
+          (len(run2), mode_log, ka.active), (1, ["enter:True", "exit", "enter:True"], True))
+    ka.release()
+    check("主循环退出时放掉", mode_log[-1], "exit")
 
-    print("\n[a change notification: the wake follows the hand-off line within a second or two]")
-    wakes = replay(LINES, "13:21:27", "13:21:40", every=1.0)
-    check("woken by 13:21:30", bool(wakes) and wakes[0] <= at("13:21:30"))
+    print("\n[wakepy 开不起来（缺库）：退回每 REWAKE_SECONDS 叫醒一次，跑完不再叫]")
 
-    print("\n[attempt 3, 13:53: woken, then left alone once the game is up]")
-    wakes = replay(LINES, "13:52:50", "14:05:00")
-    check("one wake right after 13:53:33.918",
-          bool(wakes) and at("13:53:33.918") <= wakes[0] <= at("13:53:44"))
-    check("none after 13:54:52 (运行脚本任务)", [w for w in wakes if w > at("13:54:52.502")], [])
+    def _no_wakepy():
+        raise ImportError("No module named 'wakepy'")
 
-    print("\n[no MaaEnd launch, no wake: OK-WW finishing and MaaEnd refused at its config check, 09:33-09:34]")
-    check("no wake 09:33:50-09:40:00", replay(LINES, "09:33:50", "09:40:00"), [])
+    wakes, ka, seen = replay("13:00:00", "13:40:00", _no_wakepy)
+    check("13:21:27.414 开跑当场叫醒", wakes[:1], [at("13:21:27.414")])
+    gaps = [(b - a).total_seconds() for a, b in zip(wakes, wakes[1:], strict=False)]
+    check(f"之后每 {dw.REWAKE_SECONDS} 秒左右叫醒一次（{len(wakes)} 次，间隔 {min(gaps):.0f}–{max(gaps):.0f} 秒）",
+          bool(gaps) and all(dw.REWAKE_SECONDS <= g < dw.REWAKE_SECONDS + 1 for g in gaps), True)
+    check("13:23:36 第一次启动器超时前至少叫醒 3 次（原来只在交接那 5 分钟里叫）",
+          len([w for w in wakes if w < at("13:23:36.444")]) >= 3, True)
+    check("13:00–13:21 没在跑：一次没叫", [w for w in wakes if w < at("13:21:27.414")], [])
+    off_log: list[str] = []
+    wakes, ka, _s = replay("13:00:00", "13:30:00", lambda: _Mode(off_log, active=False))
+    check("wakepy 进得去但没激活：退出那个模式，照样周期叫醒", (off_log, len(wakes) > 3), (["enter:False", "exit"], True))
 
-    print("\n[bounded: a hand-off with no end line wakes for WINDOW_SECONDS at most]")
-    only = [ln for ln in LINES if ln.startswith("2026-10-16 13:21:28.423")]
-    wakes = replay(only, "13:21:00", "13:45:00")
-    check("hand-off line alone gives wakes", bool(wakes))
-    check(f"at most {dw.WINDOW_SECONDS // dw.REWAKE_SECONDS} wakes ({len(wakes)})",
-          len(wakes) <= dw.WINDOW_SECONDS // dw.REWAKE_SECONDS)
-    check("none later than WINDOW_SECONDS after the hand-off",
-          all(w < HANDOFF1 + timedelta(seconds=dw.WINDOW_SECONDS) for w in wakes))
+    print("\n[没在跑就什么都不做：09:34:05 之后到 13:21 之前]")
+    wakes, ka, _s = replay("09:34:06", "13:21:00", lambda: _Mode([]))
+    check("没叫醒、没开锁", (wakes, ka.active, ka.running), ([], False, False))
 
-    print("\n[an old hand-off line read again (app.log re-read from its start) wakes nothing]")
-    waker = dw.Waker()
-    waker.feed(only)
-    check("not due 10 minutes later", waker.due(at("13:31:30")), False)
-
-    print("\n[a failed wake is retried after REWAKE_SECONDS]")
-    calls = []
-    step_at(("13:21:29", "13:21:59", "13:22:29", "13:22:30"), lambda now: calls.append(now) or False)
-    check("tried at 13:21:29 and again at 13:22:29", calls, [at("13:21:29"), at("13:22:29")])
-
-    print("\n[AUTO-MAS v5.7.0-beta.5: the bare mode line arms it, for 「MaaEnd 启动」 too (10-17)]")
-    B5 = "2026-10-16 15:00:03.832 | INFO     | MaaEnd 自动代理 | "
-    B5_UP = "2026-10-16 15:01:30.100 | INFO     | MaaEnd 自动代理 | 运行脚本任务: D:\\ark\\maaend\\MaaEnd.exe"
-    for mode in ("MaaEnd 启动", "启动器启动"):
-        wakes = replay([B5 + f"启动方式为「{mode}」", B5_UP], "15:00:00", "15:10:00")
-        check(f"「{mode}」 alone: woken within one backstop look",
-              bool(wakes) and wakes[0] <= at("15:00:03.832") + timedelta(seconds=dw.POLL_SECONDS))
-        check(f"「{mode}」: none after 运行脚本任务", [w for w in wakes if w > at("15:01:30.100")], [])
-    check("「MAS 启动」 (Endfield.exe started directly, no launcher window): no wake",
-          replay([B5 + "启动方式为「MAS 启动」"], "15:00:00", "15:10:00"), [])
-    check("the scheduler's own mode line (MaaEnd 调度器, before the hand-off): no wake",
-          replay([ln for ln in LINES if "MaaEnd 调度器 | 启动方式为" in ln], "13:21:00", "13:30:00"), [])
-
+    print("\n[叫醒失败：一轮跑脚本只报一次群（WARNING），之后只进日志]")
     lv = Grab2()
     dw._dw_log.addHandler(lv)
     dw._dw_log.setLevel(logging.DEBUG)
+    try:
+        replay("13:21:00", "13:24:00", _no_wakepy, wake_ok=False)
+    finally:
+        dw._dw_log.removeHandler(lv)
+    fails = [lvl for lvl, m in lv.recs if "叫醒屏幕没成功" in m]
+    check("头一次 WARNING，后面 INFO", (fails[:1], set(fails[1:])), ([logging.WARNING], {logging.INFO}))
 
-    def _boom(_now):
-        raise OSError("no agent")
+    print("\n[物理叫醒在后台线程里做，上一次没叫完不叠]")
+    gate, calls = threading.Event(), []
+    ka = dw.KeepAwake(lambda: calls.append(1) or gate.wait(2.0), presenting=_no_wakepy)
+    ka.step(True, 0.0)
+    ka.step(True, dw.REWAKE_SECONDS + 1.0)
+    gate.set()
+    ka.thread.join(2.0)
+    check("开跑 1 次；卡着时到点不再起第二个", calls, [1])
 
-    step_at(("13:21:29", "13:22:29", "13:23:29"), _boom)
-    check("a failing wake goes to the group (WARNING) once per attempt, then only to the log",
-          [lvl for lvl, _m in lv.recs], [logging.WARNING, logging.INFO, logging.INFO])
+    print("\n[主循环接线：busy 说在跑就开，空闲就放]")
+    st = tmpdir()
+    awake = SimpleNamespace(calls=[], step=lambda r, n: awake.calls.append(r))
+    eng = SimpleNamespace(cfg=SimpleNamespace(state_dir=str(st)), scripts_running=lambda: flag[0])
+    flag, was = [True], config.IS_WINDOWS
+    config.IS_WINDOWS = True
+    try:
+        ak._keep_display(awake, eng, logging.getLogger("ark.test"))
+        flag[0] = False
+        ak._keep_display(awake, eng, logging.getLogger("ark.test"))
+    finally:
+        config.IS_WINDOWS = was
+    check("调度程序有任务＝在跑，没有＝不跑", awake.calls, [True, False])
 
-    print("\n[Tail: starts at the end of app.log, follows AUTO-MAS's rotation]")
-    f = tmpdir() / "app.log"
-    f.write_text("\n".join(LINES[:40]) + "\n", encoding="utf-8")
-    t = dw.Tail(f)
-    check("lines from before the start are not read", t.read(), [])
-    with f.open("a", encoding="utf-8") as fh:
-        fh.write(LINES[57] + "\n" + LINES[58][:30])
-    check("an appended line is read, a half line is held", t.read(), [LINES[57]])
-    f.write_text(LINES[58] + "\n", encoding="utf-8")
-    check("after rotation the new file is read from its start", t.read(), [LINES[58]])
+    print("\n[MaaEnd.exe / MAA.exe 一起来就叫醒主循环（进程监听目标）]")
+    seq = iter([(winproc.ProcState.ALIVE, []),
+                (winproc.ProcState.ALIVE, [winproc.ProcInfo(7, "MaaEnd.exe", "", (), 1.0)])])
+    src = procwatch._SnapshotSource(threading.Event(), snapshot_fn=lambda: next(seq), interval=0.01)
+    check("新起的 MaaEnd.exe 触发 event", src.wait(), "event")
 
     print("\n[Desktop.wake: in-process wake act without spawning any external window]")
     woke_n = []
     dk = desktop.Desktop(tmpdir() / "state",
                          runner=lambda acts, focus, shot: desktop._run_local(acts, focus, shot, wake_fn=lambda: woke_n.append(1)))
     check("wake() reports success and triggers wake_fn once", (dk.wake(), woke_n), (True, [1]))
-
-    print("\n[start(): the thread reads a live app.log and wakes (Windows switched on, the agent faked)]")
-    woken, changed = threading.Event(), []
-    config.IS_WINDOWS = True
-    watch.start = lambda path, ev: changed.append(ev) or False      # no change notification: the backstop alone
-    desktop.Desktop.wake = lambda self: woken.set() or True
-    dw.POLL_SECONDS = 0.3
-    root = tmpdir()
-    (root / "debug").mkdir()
-    applog = root / "debug" / "app.log"
-    applog.write_text(LINES[0] + "\n", encoding="utf-8")
-    try:
-        check("start() arms the thread", dw.start(SimpleNamespace(automas_dir=str(root), state_dir=str(tmpdir()))), True)
-        now = datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        with applog.open("a", encoding="utf-8") as fh:
-            fh.write(f"{now}.423 | INFO     | MaaEnd 自动代理 | 启动方式为「启动器启动」，将由 MAS 经终末地官方启动器拉起游戏\n")
-        check("woken within 3 s of the hand-off line landing", woken.wait(3.0))
-    finally:
-        # The thread has no stop of its own: its next wait on the event start() handed to
-        # watch.start ends it (SystemExit ends a thread quietly), within one 0.3 s look.
-        for ev in changed:
-            ev.wait = lambda timeout=None: sys.exit()
-        for t in [t for t in threading.enumerate() if t.name == "display-wake"]:
-            t.join(2.0)
-
-    check("no AUTO-MAS folder: start() returns False",
-          dw.start(SimpleNamespace(automas_dir=None, state_dir=str(tmpdir()))), False)
 
 
 def _part_selfupdate_atomic_sha256():
@@ -1172,55 +1143,14 @@ def _part_c2_uia():
     check("进程表 UNKNOWN 时按进程名查找严格 fail-closed 不点击", click("开始游戏", "Games"), False)
 
 
-def _part_c2_wakepy_and_taskshots():
-    """C2 专项验收：display_wake.py wakepy 原生防息屏（退化回原周期兜底）+ task_shots.py 排他锁串行化。"""
+def _part_c2_taskshots():
+    """C2 专项验收：task_shots.py 排他锁串行化（亮屏那半见 _part_display_wake）。"""
     import threading
-    from datetime import datetime, timedelta
 
     from ark_relay.core import desktop as D
-    from ark_relay.core.config import SERVER_TZ
-    from ark_relay.core import desktop as dw
     from ark_relay.features import task_shots as ts
 
-    print("[1. display_wake.py wakepy 原生防息屏 + 激活失败退回周期兜底]")
-    mode_log: list[str] = []
-
-    class _FakeMode:
-        def __init__(self, active=True):
-            self.active, self.active_method = active, ("SetThreadExecutionState" if active else None)
-
-        def __enter__(self):
-            return mode_log.append(f"enter:{self.active}") or self
-
-        def __exit__(self, *a):
-            return mode_log.append("exit") or False
-
-    def setup(hms, active):
-        """An app.log holding one launcher hand-off at 09:`hms`, a Waker, and a guard whose wakepy mode is (in)active."""
-        log_f = tmpdir("c2-wake-") / "app.log"
-        log_f.write_text(f"2026-11-29 09:{hms}.100 | INFO | MaaEnd 自动代理 | 启动方式为「启动器启动」\n", encoding="utf-8")
-        return (log_f, dw.Waker(), dw.Tail(log_f, from_end=False),
-                dw.KeepAwakeGuard(mode_factory=lambda: _FakeMode(active=active)), [0])
-
-    log_f, waker, tail, guard, wakes = setup("00:00", True)
-    t0 = datetime(2026, 11, 29, 9, 0, 0, tzinfo=SERVER_TZ)
-    step = lambda s: dw.step(waker, tail, lambda: wakes.__setitem__(0, wakes[0] + 1) or True,  # noqa: E731
-                             t0 + timedelta(seconds=s), guard=guard)
-    check("进窗口首次触发：激活 wakepy 并做 1 次物理亮屏", (step(1), guard.active, wakes[0]), (True, True, 1))
-    check("窗口内 65s/130s 后 wakepy 持续生效，不再冷启 pwsh（wakes 保持 1）",
-          (step(65), step(130), wakes[0]), (False, False, 1))
-    with log_f.open("a", encoding="utf-8") as fh:
-        fh.write("2026-11-29 09:02:30.000 | INFO | MaaEnd 自动代理 | 运行脚本任务: MaaEnd.exe\n")
-    check("游戏拉起后立即释放 wakepy 锁", (step(151), guard.active, mode_log), (False, False, ["enter:True", "exit"]))
-
-    # wakepy 未激活时无缝退回每 60s 周期叫醒兜底
-    _log_f, waker, tail, guard, wakes = setup("10:00", False)
-    t0 = datetime(2026, 11, 29, 9, 10, 0, tzinfo=SERVER_TZ)
-    step(1)
-    step(65)
-    check("wakepy 未激活时无缝退回每 60s 周期叫醒兜底（wakes == 2）", (guard.active, wakes[0]), (False, 2))
-
-    print("\n[2. task_shots.py 持全局桌面排他锁串行化截图]")
+    print("[task_shots.py 持全局桌面排他锁串行化截图]")
     shot_order: list[str] = []
     hold_ev = threading.Event()
     go_ev = threading.Event()
@@ -1252,4 +1182,4 @@ if __name__ == "__main__":
     sys.exit(run_parts([_part_desktop_focus, _part_desktop_kill, _part_desktop_no_window, _part_desktop_screenshot,
                         _part_desktop_workfiles, _part_spawn_direct, _part_display_wake, _part_selfupdate_atomic_sha256,
                         _part_selfupdate_cos, _part_selfupdate_doors, _part_selfupdate_exit, _part_c2_desktop_lock,
-                        _part_c2_uia, _part_c2_wakepy_and_taskshots]))
+                        _part_c2_uia, _part_c2_taskshots]))

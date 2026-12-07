@@ -290,7 +290,7 @@ _WIN32 = ("win32serviceutil", "win32service", "win32event", "win32api", "win32co
           "win32process", "win32security", "win32ts", "win32profile", "wmi", "pythoncom")
 _BOOT = ("flush_copies", "patch_okww", "automas_jobfix", "backfill_manual_stops", "announce_update", "evidence_sources",
          "inbox_and_phone", "stagegate", "endfield_start", "selfcheck", "preupdate", "reenable_maaend", "collect_watch",
-         "display_wake", "maa_start_watch", "gameupdate", "annihilation")
+         "maa_start_watch", "gameupdate", "annihilation")
 _TOUCH = ["patch_okww", "stagegate", "endfield_start", "preupdate"]
 
 

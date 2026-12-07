@@ -15,7 +15,7 @@ try:
 except ImportError:
     win32api = win32con = win32file = win32event = None  # type: ignore[assignment]
 from pathlib import Path
-from ark_relay.core import winproc
+from ark_relay.core import config, desktop, winproc
 from ark_relay.core.config import atomic_write_bytes, SERVER_TZ
 from datetime import datetime, timedelta
 from ark_relay.features import procwatch, procwatch as wmi_diag, procwatch as shutdown_signs, selfupdate_idle
@@ -405,6 +405,7 @@ def _loop(svc, cfg, engine, notifier, inbox, collect, deferred_inbox, log) -> No
     watch = _DirWatch(cfg, notifier, log)
     keeper = _AutomasKeeper(log, notifier)
     dayroll = _DayRoll(cfg, log)
+    awake = desktop.KeepAwake.for_cfg(cfg)
     # If every alarm is far away (or there are none), still wake
     # occasionally: an alarm-clock with a bug in it must degrade into
     # lateness, not into a relay that sleeps forever.
@@ -440,6 +441,7 @@ def _loop(svc, cfg, engine, notifier, inbox, collect, deferred_inbox, log) -> No
         wait_s = keeper.cap_wait(wait_s)
         wait_s = dayroll.cap_wait(wait_s)
         wait_s = watch.cap_wait(wait_s)
+        wait_s = awake.cap_wait(wait_s, time.monotonic())
         if not inbox.last_fetch_ok:
             wait_s = min(wait_s, 300)   # wake in time for the fetch retry
 
@@ -448,6 +450,7 @@ def _loop(svc, cfg, engine, notifier, inbox, collect, deferred_inbox, log) -> No
         fired = _fired(handles, rc)
         if 0 in fired:
             log.info("收到停止信号，退出")
+            awake.release()
             keeper.stopping()     # what has not recovered by now is pushed
             watch.stopping()
             watch.close()
@@ -471,8 +474,10 @@ def _loop(svc, cfg, engine, notifier, inbox, collect, deferred_inbox, log) -> No
         except Exception:
             log.exception("本轮处理出错，继续")
         dayroll.check()
+        _keep_display(awake, engine, log)
         if selfupdate_idle.maybe(engine):
             log.info("闲着换上了新版，主循环退出等重启")
+            awake.release()
             keeper.stopping()
             watch.stopping()
             watch.close()
@@ -487,6 +492,20 @@ def _loop(svc, cfg, engine, notifier, inbox, collect, deferred_inbox, log) -> No
             collect("重试")
 
         keeper.check(bool(keeper.handle) and automas_idx in fired, time.monotonic())
+
+
+def _keep_display(awake, engine, log) -> None:
+    """有脚本在跑就保持亮屏（core/desktop.KeepAwake）。在不在跑只问 busy 的「在跑」那一类：
+    调度程序有任务或脚本进程在，或中继自己的采集补跑、刷声骸、补跑在跑。"""
+    if not config.IS_WINDOWS:
+        return
+    try:
+        from ark_relay.features import busy  # noqa: PLC0415
+        running = bool(busy.reasons(engine.cfg.state_dir, datetime.now(tz=SERVER_TZ),
+                                    scripts_running=engine.scripts_running))
+        awake.step(running, time.monotonic())
+    except Exception:
+        log.exception("判断要不要保持亮屏出错，下次醒来再看")
 
 
 def _fired(handles: list, rc: int) -> "set[int]":
@@ -760,7 +779,7 @@ Two of the four things that can wake the loop live here: the backend dying,
                              extra=errwatch.no_hold())
 
     def on_process_started(self) -> None:
-        """A python.exe has started: if it is the backend, take the handle at once instead of waiting for the next liveness check."""
+        """A python.exe (or a script, procwatch.WATCH_TARGETS) has started: if it is the backend, take the handle at once instead of waiting for the next liveness check."""
         if self.handle:
             return
         self.handle = _automas_handle()
