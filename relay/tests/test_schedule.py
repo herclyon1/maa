@@ -1129,6 +1129,16 @@ def _part_dispatch_guard():
                                           r"C:\Py\python.exe winrun-123.py OK-WW", r"C:\Py\python.exe x.py --script ok-ww", r"C:\Py\pythonservice.exe")]),
         ([0, 3, 3, 3], True, True, [True, True, False, False, False]))
 
+    # 1b. 机上还是没有 busy 模块的旧中继（本分支首次部署前）：只看进程，不炸
+    import ark_relay.features as feats
+    had = feats.__dict__.pop("busy", None)
+    try:
+        with mock.patch.dict(sys.modules, {"ark_relay.features.busy": None}):
+            check("旧中继没有 busy：_relay_busy 回空、status 照常", (g0._relay_busy(), _out(g0.status)[0]), ([], []))
+    finally:
+        if had is not None:
+            feats.busy = had
+
     # 2. live_tasks, stop_all, _wait_gone, corrupt test-windows
     g1 = _guard(fresh=True)
     def snps(*ans):

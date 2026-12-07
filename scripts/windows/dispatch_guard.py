@@ -336,7 +336,10 @@ def _relay_busy() -> list:
     not put back - the relay's own busy check (ark_relay/features/busy.py, the one every shutdown
     guard asks), without games (running() has them) and holds (a dispatch is not a power-off)."""
     from ark_relay.core.engine import Engine  # noqa: PLC0415 - the machine's relay code
-    from ark_relay.features import busy as relay_busy  # noqa: PLC0415 - here `busy` is a list of names
+    try:
+        from ark_relay.features import busy as relay_busy  # noqa: PLC0415 - here `busy` is a list of names
+    except ImportError:     # 机上还是没有 busy 的旧中继（本分支首次部署前）：只看进程，和原来一样
+        return []
     return relay_busy.reasons(STATE_DIR, datetime.now(TZ_BJ), scripts_running=Engine._scripts_running)
 
 
