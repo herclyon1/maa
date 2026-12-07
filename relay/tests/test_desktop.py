@@ -1150,18 +1150,7 @@ def _part_c2_uia():
             ("仅允许 ButtonControl，绝不点 HyperlinkControl（即使子串或整名匹配）", "查看开始游戏", "Games"),
             ("不点禁用 ButtonControl", "禁用按钮", "Games")):
         check(label, click(word, focus), False)
-    check("title: 匹配按浏览器 PID(msedge) 与标题后缀(Firefox)双排除，绝不点浏览器",
-          (click("确定", "title:鹰角官网"), click("确定", "title:鹰角网络")), (False, False))
-
-    # 中等隐患 1/2（按钮防子串误触 + 9 款国产浏览器排除）与 UNKNOWN fail-closed
-    def ok_window(title="鹰角活动页", **kw):
-        """A desktop with one window `title` holding an invokable 确定 button."""
-        return uia_of(_Ctrl(title, "WindowControl", children=[_Ctrl("确定", "ButtonControl", invoke=True)], **kw))
-
-    def clicked_in(cases, focus):
-        return [name for name, uia in cases
-                if desk.click_uia("确定", focus=focus(name) if callable(focus) else focus, uia=uia)]
-
+    # 中等隐患 1：按钮防子串误触；进程表 UNKNOWN 时 fail-closed
     trap_uia = uia_of(_Ctrl("启动器", "WindowControl", pid=4101, children=[
         _Ctrl("开始游戏", "ButtonControl", invoke=True, enabled=False),
         _Ctrl("开始游戏说明", "ButtonControl", invoke=True),
@@ -1179,30 +1168,7 @@ def _part_c2_uia():
           (desk.click_uia("更新游戏", focus="Games", uia=prefix_uia), invoked),
           (True, ["立即更新游戏"]))
 
-    # 中等隐患 2 / 三振重建回归：进程表 UNKNOWN 时，结构化窗口类、进程形态与严格标题后缀全覆盖且零误杀游戏标题
     winproc.find_by_name = lambda *_a, **_k: (winproc.ProcState.UNKNOWN, [])
-    winproc.snapshot = lambda: (winproc.ProcState.UNKNOWN, [])
-    cn_browser_titles = [f"鹰角网络 - {b}" for b in (
-        "360安全浏览器 15.0", "360极速浏览器X", "QQ浏览器", "搜狗高速浏览器", "夸克", "百度浏览器", "2345加速浏览器",
-        "UC浏览器", "猎豹浏览器", "傲游浏览器", "Maxthon", "世界之窗浏览器", "联想浏览器", "华为浏览器",
-        "Cent Browser", "Google Chrome", "Microsoft Edge")] + ["鹰角网络 — Mozilla Firefox"]
-    check("三振重建：18 款国内外浏览器在 title: 模式下 0 次误点",
-          clicked_in([(t, ok_window(t, pid=777)) for t in cn_browser_titles], "title:鹰角网络"), [])
-    # 结构化窗口类守卫：即便标题完全不含浏览器字样、进程表不可读，通用引擎窗类仍直接拦截
-    check("结构化 OS 窗口类守卫拦截 Chromium/Gecko/Trident/TheWorld 窗类",
-          clicked_in([(c, ok_window(cname=c)) for c in ("Chrome_WidgetWin_1", "Chrome_WidgetWin_0",
-                                                        "MozillaWindowClass", "IEFrame", "TheWorld_MainFrame")],
-                     "title:鹰角活动页"), [])
-    # 结构化进程名守卫：常见国内外浏览器可执行名一律拦截
-    check("结构化进程形态守卫拦截 13 类国内外浏览器进程名",
-          clicked_in([(p, ok_window(pname=p)) for p in (
-              "360se", "qqbrowser.exe", "sogouexplorer", "quark", "baidubrowser", "2345explorer", "ucbrowser",
-              "liebao", "maxthon", "theworld", "lenovobrowser", "huaweibrowser", "centbrowser.exe")],
-              "title:鹰角活动页"), [])
-    # 零误杀校验：「终末地 - Edge of Dawn」「终末地 - Edge of Dawn 活动」「Browser 游戏中心」绝不误判为浏览器
-    games = ["终末地 - Edge of Dawn", "终末地 - Edge of Dawn 活动", "Browser 游戏中心"]
-    check("游戏/启动器标题（Edge of Dawn / Browser 游戏中心）不被误判为浏览器",
-          clicked_in([(g, ok_window(g)) for g in games], lambda g: f"title:{g[:4]}"), games)
     check("进程表 UNKNOWN 时按进程名查找严格 fail-closed 不点击", click("开始游戏", "Games"), False)
 
 

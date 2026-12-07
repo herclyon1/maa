@@ -270,40 +270,26 @@ _CONTRAST_LUT = [min(255, max(0, int(v * 3.0 - 255))) for v in range(256)]
 
 
 def _focus_window(focus: str) -> "tuple[bool, tuple[int, int, int, int] | None, str]":
-    """在当前交互桌面（Session 1）按进程名或 title:子串定位并置前台目标窗口。"""
+    """在当前交互桌面（Session 1）按进程名定位并置前台目标窗口。"""
     import win32gui  # noqa: PLC0415 - Windows only
     import win32process  # noqa: PLC0415
 
     hwnd, desc = 0, ""
-    by_title = focus.startswith("title:")
-    want = focus[6:] if by_title else ""
-    pid_map = _uia_pid_map() if by_title else {}
-    pids: set[int] = set()
-    if not by_title:
-        exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
-        state, infos = winproc.find_by_name((exe_name,))
-        pids = {int(p.pid) for p in infos if int(p.pid) > 0} if state is winproc.ProcState.ALIVE else set()
+    exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
+    state, infos = winproc.find_by_name((exe_name,))
+    pids = {int(p.pid) for p in infos if int(p.pid) > 0} if state is winproc.ProcState.ALIVE else set()
 
-    if by_title or pids:
+    if pids:
         def _enum(h, _extra):
             nonlocal hwnd, desc
             if hwnd or not win32gui.IsWindowVisible(h):
-                return True
-            title = win32gui.GetWindowText(h) or ""
-            if by_title and want not in title:
                 return True
             try:
                 pid = int(win32process.GetWindowThreadProcessId(h)[1])
             except Exception:  # noqa: BLE001
                 pid = 0
-            if by_title:
-                info = pid_map.get(pid) if pid else None
-                if info is not None and _is_browser_exe(info.name, info.exe):
-                    return True
-                hwnd, desc = h, f"focus(enum): {focus}"
-                return False
             if pid in pids:
-                hwnd, desc = h, f"focus: {focus} 「{title}」"
+                hwnd, desc = h, f"focus: {focus} 「{win32gui.GetWindowText(h) or ''}」"
                 return False
             return True
 
@@ -738,51 +724,9 @@ class Desktop:
 
 
 _UIA_MAX_NODES = 500
-# [3STRIKE-REBUILD] 结构化浏览器识别规则：
-# 1) 优先按 Windows 通用浏览器引擎窗口类（Chromium/Gecko/Trident 及主流壳窗类）判定；
-# 2) 其次按进程可执行路径/内核 DLL/通用命名形态判定；
-# 3) 仅在缺失 ClassName（如合成替身）时按严格浏览器后缀标题规则兜底，绝不误伤游戏标题。
-_BROWSER_CLASS_EXACT = frozenset({
-    "mozillawindowclass",  # Gecko / Firefox 通用顶层窗口类
-    "ieframe",             # Trident / IE 通用顶层窗口类
-})
-_BROWSER_CLASS_PREFIXES = (
-    "chrome_widgetwin_",     # Chromium/Blink 通用窗口类（覆盖 Chrome/Edge/360/QQ/搜狗/夸克/百度/2345/UC/猎豹/傲游/联想/华为/Cent/Brave/Opera/Vivaldi）
-    "qqbrowser_widgetwin_",  # QQ 浏览器定制 Chromium 窗口类
-    "360se",                 # 360 安全浏览器壳窗口类（如 360se6_Frame）
-    "se_sogouexplorer",      # 搜狗高速浏览器壳窗口类
-    "maxthon",               # 傲游壳窗口类
-    "theworld",              # 世界之窗壳窗口类
-)
-_BROWSER_ENGINE_DLLS = ("chrome_elf.dll", "msedge_elf.dll", "xul.dll")
-_BROWSER_ENGINE_STEMS = frozenset({
-    "chrome", "chromium", "msedge", "firefox", "iexplore", "brave", "opera", "vivaldi", "maxthon", "theworld", "quark", "liebao",
-})
-_BROWSER_DIR_NAMES = frozenset({
-    "chrome", "chromium", "edge", "firefox", "brave-browser", "opera", "vivaldi",
-    "maxthon", "theworld", "quark", "liebao", "sogouexplorer", "2345explorer", "360se6", "360chrome",
-})
-_BROWSER_TITLE_SUFFIX_RE = re.compile(
-    r"(?:浏览器|\bbrowser(?:\s+v?[\d.]+)?$|(?:[-—–|]\s*|^)(?:google\s+chrome|chrome|chromium"
-    r"|microsoft\s*\u200b?\s*edge(?:\s*[-—–|]\s*\S+)*|edge|mozilla\s+firefox|firefox"
-    r"|brave|opera|vivaldi|maxthon|cent(?:\s+browser)?|theworld|傲游|世界之窗|夸克)"
-    r"(?:\s*(?:v?[\d.]+|[（(][^）)]*[）)]))?$)",
-    re.I,
-)
 _UIA_PUNCT_RE = re.compile(r"[\s\u3000·•.,，。!！?？:：;；…()（）\[\]【】「」『』<>《》\"'`]+")
 _UIA_SAFE_PREFIXES = ("立即",)
 _UIA_REJECT_TOKENS = ("取消", "不要", "关闭", "跳过", "拒绝", "说明", "详情", "帮助", "退出", "暂不", "以后", "稍后")
-
-
-def _uia_pid_map() -> dict[int, winproc.ProcInfo]:
-    """通过 winproc.snapshot() 抓取当前活跃进程 PID -> ProcInfo 映射，供结构化浏览器身份核验。"""
-    try:
-        state, infos = winproc.snapshot()
-        if state is winproc.ProcState.ALIVE:
-            return {int(p.pid): p for p in infos if int(p.pid) > 0}
-    except Exception:  # noqa: BLE001 - 进程表暂不可读时仍保留窗口类/进程名/标题判定
-        pass
-    return {}
 
 
 def _uia_attr(win, attr: str, default=""):
@@ -792,27 +736,6 @@ def _uia_attr(win, attr: str, default=""):
         return int(val or 0) if type(default) is int else str(val or "").strip()
     except Exception:  # noqa: BLE001 - 单个即将关闭窗口的 COM 异常不得中断其他窗口遍历
         return default
-
-
-def _is_browser_exe(proc_name: str, exe_path: str = "") -> bool:
-    """按进程可执行名、安装目录结构与同目录浏览器引擎库综合识别浏览器进程。"""
-    if exe_path:
-        try:
-            parent = Path(exe_path).parent
-            if parent.is_dir() and any((parent / dll).is_file() for dll in _BROWSER_ENGINE_DLLS):
-                return True
-        except OSError:
-            pass
-    stem = proc_name.strip().lower().removesuffix(".exe")
-    if not stem and exe_path:
-        stem = exe_path.replace("/", "\\").rsplit("\\", 1)[-1].lower().removesuffix(".exe")
-    is_stem = bool(stem and stem != "explorer") and (
-        stem in _BROWSER_ENGINE_STEMS or "browser" in stem
-        or stem.endswith("explorer") or stem.startswith(("360se", "360chrome"))
-    )
-    return is_stem or any(
-        "browser" in seg or seg in _BROWSER_DIR_NAMES
-        for seg in (s.lower() for s in exe_path.replace("/", "\\").split("\\")[:-1] if s))
 
 
 def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str]", *,
@@ -845,34 +768,15 @@ def uia_click_button(focus: str | None, texts: "str | tuple[str, ...] | list[str
                 else:
                     children = list(root.GetChildren() or [])
                     win = None
-                    if focus.startswith("title:"):
-                        if want := focus[6:]:
-                            pid_map = _uia_pid_map()
-                            for w in children:
-                                cls_name = _uia_attr(w, "ClassName").lower()
-                                if cls_name and (cls_name in _BROWSER_CLASS_EXACT or any(cls_name.startswith(p) for p in _BROWSER_CLASS_PREFIXES)):
-                                    continue
-                                pid = _uia_attr(w, "ProcessId", 0)
-                                info = pid_map.get(pid) if pid > 0 else None
-                                pname = _uia_attr(w, "ProcessName") or (info.name if info is not None else "")
-                                if _is_browser_exe(pname, info.exe if info is not None else ""):
-                                    continue
-                                wname = _uia_attr(w, "Name")
-                                if not cls_name and wname and _BROWSER_TITLE_SUFFIX_RE.search(wname):
-                                    continue
-                                if want in wname:
-                                    win = w
-                                    break
-                    else:
-                        # 按进程名定位：先用 Batch 3A 原生 winproc 拿真实在跑 PID 集合，拿不到一律 fail-closed 拒点
-                        exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
-                        try:
-                            state, infos = winproc.find_by_name((exe_name,))
-                        except Exception:  # noqa: BLE001 - 进程枚举失败按保守策略返回 None
-                            state, infos = None, ()
-                        pids = {int(p.pid) for p in infos if int(p.pid) > 0} if state is winproc.ProcState.ALIVE else set()
-                        if pids:
-                            win = next((w for w in children if _uia_attr(w, "ProcessId", 0) in pids), None)
+                    # 按进程名定位：先用 Batch 3A 原生 winproc 拿真实在跑 PID 集合，拿不到一律 fail-closed 拒点
+                    exe_name = focus if focus.lower().endswith(".exe") else f"{focus}.exe"
+                    try:
+                        state, infos = winproc.find_by_name((exe_name,))
+                    except Exception:  # noqa: BLE001 - 进程枚举失败按保守策略返回 None
+                        state, infos = None, ()
+                    pids = {int(p.pid) for p in infos if int(p.pid) > 0} if state is winproc.ProcState.ALIVE else set()
+                    if pids:
+                        win = next((w for w in children if _uia_attr(w, "ProcessId", 0) in pids), None)
             except Exception as exc:  # noqa: BLE001
                 return False, f"枚举 UIA 窗口失败：{type(exc).__name__}: {exc}"
             if win is None:
