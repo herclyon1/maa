@@ -145,7 +145,7 @@ def _part_pack_and_payload():
     FULL = {"MAA": {"关卡": "1-7", "理智药": 9}, "MaaEnd": {"Stage": "藏剑谷", "MedicineNumb": 2}, "OK-WW": {"WhichToFarm": "残象聚落"},
             "ark-relay": "跑着", "程序": {"MAA.exe": True, "Endfield.exe": False, "MaaEnd.exe": True}, "OK-WW配置": {"大": "不发"}}
     FULL_RT, EMPTY_RT = (snapshot, "read_runtime", lambda: dict(FULL)), (snapshot, "read_runtime", lambda: {})
-    NO_PLAN, NO_MAINT = (plan, "next_plan", lambda d: ""), (plan, "maintenance_lines", lambda day: [])
+    NO_PLAN, NO_MAINT = (plan, "plan_blocks", lambda d: {"read": False, "maintenance": [], "blocks": []}), (plan, "maintenance_lines", lambda day: [])
     STATE, AUTOMAS = tmpdir(), tmpdir(); models = AUTOMAS / "app" / "models" / "config"; models.mkdir(parents=True)
     (models / "user_config.py").write_text(
         'class MaaUserConfig(DomainEntry):\n    class InfoFields(ConfigGroup):\n        RunTimesLimit: int = Field(default=3, description="失败重试上限")\n'
@@ -164,8 +164,15 @@ def _part_pack_and_payload():
                           items=[(f"i{n}", {"ScriptId": sid}) for n, sid in enumerate(sids)])
                 for i, (nm, (at, sids)) in enumerate({"早班": ("09:00", ["s1", "s2", "s3"]), "晚班": ("21:30", ["s1"])}.items())])
     cfg = types.SimpleNamespace(automas_dir=str(AUTOMAS), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir()))
-    with _patched(FULL_RT, (plan, "next_plan", lambda d: "明天：早班 MAA/MaaEnd/OK-WW")): out = phone.state_payload(cfg, STATE)
+    with _patched(FULL_RT, NO_MAINT, (plan, "render_plan", lambda pb: "明天：早班 MAA/MaaEnd/OK-WW")): out = phone.state_payload(cfg, STATE)
     with _patched(EMPTY_RT, NO_MAINT): both = phone.state_payload(cfg, STATE)
+    # plan_blocks：和文字版同一份，App 直接拿队列名、时刻、每个游戏，不再反解析文字
+    pbk = both.get("plan_blocks") or []
+    check("plan_blocks: queue, times, games, same as the text",
+          ([b["queue"] for b in pbk], [[t["time"] for t in b["times"]] for b in pbk], [[g["script"] for g in b["games"]] for b in pbk],
+           all(f"🕘 {t['time']}　东京 {t['tokyo']}" in both["plan"] for b in pbk for t in b["times"]),
+           all(f"▸ {g['name']}" in both["plan"] for b in pbk for g in b["games"])),
+          (["早班", "晚班"], [["09:00"], ["21:30"]], [["MAA", "MaaEnd", "OK-WW"], ["MAA"]], True, True))
     labels = out["options"]["_labels"]
     check("state_payload完整形状",
           (all(k in out for k in ("at", "config", "run", "queues", "relay", "options", "master", "plan")),
@@ -195,7 +202,7 @@ def _part_pack_and_payload():
           ("", "2999-01-01 00:00", SHOWN, {**SHOWN, "目标词条": "治疗效果加成", "目标套装": "茜染怀想之花", "目标数": 30, "已出": 4, "总捡": 61, "未读出": 2, "参考剩余分钟": 412}))
 
     with _patched((snapshot, "read_runtime", lambda: (_ for _ in ()).throw(ConnectionError("没开"))),
-                  (plan, "next_plan", lambda d: (_ for _ in ()).throw(OSError("读不了")))): broken = phone.state_payload(cfg, STATE)
+                  (plan, "plan_blocks", lambda d: (_ for _ in ()).throw(OSError("读不了")))): broken = phone.state_payload(cfg, STATE)
     nofile = types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=cfg.maaend_dir, okww_dir=cfg.okww_dir)
     with _patched(EMPTY_RT): blind = phone.state_payload(nofile, STATE)
     phone._last_error.pop("relay", None)
@@ -220,10 +227,10 @@ def _part_pack_and_payload():
     st_ok = pl_empty(); w_ok = said("中继那一段")
     with mock.patch.object(modes, "debug_active", side_effect=RuntimeError("state broke")): pl_empty(); w3 = said("中继那一段")
     getattr(phone, "_last_error", {}).clear()
-    with mock.patch.object(plan, "next_plan", side_effect=ValueError("bad queue")):
+    with mock.patch.object(plan, "plan_blocks", side_effect=ValueError("bad queue")):
         p1 = pl_empty().get("plan"); pw1 = said("明日安排"); pl_empty(); pw2 = said("明日安排")
-    with mock.patch.object(plan, "next_plan", return_value="📅 明日安排"): p_ok = pl_empty().get("plan"); pw_ok = said("明日安排")
-    with mock.patch.object(plan, "next_plan", side_effect=ValueError("bad queue")): pl_empty(); pw3 = said("明日安排")
+    with mock.patch.object(plan, "plan_blocks", return_value={"read": True, "maintenance": [], "blocks": []}): p_ok = pl_empty().get("plan"); pw_ok = said("明日安排")
+    with mock.patch.object(plan, "plan_blocks", side_effect=ValueError("bad queue")): pl_empty(); pw3 = said("明日安排")
     phone.log.removeHandler(grab)
     check("silent-audit去重复报",
           ((st1.get("relay"), w1, w2, "调试模式" in st_ok["relay"], w_ok, w3), (p1, pw1, pw2, p_ok, pw_ok, pw3)),
@@ -381,7 +388,7 @@ def _part_mailbox_cos_and_quota():  # noqa: C901
     def mb_marked(h): d = tmpdir(); StateStore(d).set("queues", "phone_mark", now - h * 3600); return d, phone.Mailbox(TOPIC, PIN, d)
     b0 = tmpdir(); b1, mb_gap = mb_marked(13); st_g = phone.mailbox_status(b1)
     pcfg = types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir()))
-    with _patched((snapshot, "read_runtime", lambda: {}), (plan, "next_plan", lambda d: "")): in_pl = phone.state_payload(pcfg, b1)["relay"].get("信箱空窗")
+    with _patched((snapshot, "read_runtime", lambda: {}), (plan, "plan_blocks", lambda d: {"read": False, "maintenance": [], "blocks": []})): in_pl = phone.state_payload(pcfg, b1)["relay"].get("信箱空窗")
     mb_gap._note_blind(now + 3600); b3 = tmpdir()
     StateStore(b3).set("queues", "phone_blind", [{"from": i, "to": i + 1, "boot": i + 2} for i in range(phone.BLIND_KEEP)])
     StateStore(b3).set("queues", "phone_mark", now - 20 * 3600); phone.Mailbox(TOPIC, PIN, b3); kept = StateStore(b3).get("queues", "phone_blind")
@@ -729,7 +736,7 @@ def _part_phone_channel_and_queue():  # noqa: C901
         eng14.busy = True; APPLIED.clear(); fn14(_order("set_config", "e2", sent=t0 + 300, value="1-7")); eng14.busy = False; fn14.drain()
         d15, _, fn15 = fresh()
         for mid, on in (("f1", True), ("f2", False), ("f3", True), ("f4", True)): fn15(_order("weekly_boss", mid, name="基建", on=on))
-        with _patched((_snap, "read_runtime", lambda: {}), (_plan, "next_plan", lambda d: "")):
+        with _patched((_snap, "read_runtime", lambda: {}), (_plan, "plan_blocks", lambda d: {"read": False, "maintenance": [], "blocks": []})):
             st14 = phone.state_payload(types.SimpleNamespace(automas_dir=str(tmpdir()), maaend_dir=str(tmpdir()), okww_dir=str(tmpdir())), d14)
         check("D207去重/开关序列/payload透传",
               (d14_mid, APPLIED, [(r["action"], r["ok"], "queued" in r) for r in fin14], fin14[0]["sent"],

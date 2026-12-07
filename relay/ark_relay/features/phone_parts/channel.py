@@ -1664,13 +1664,15 @@ def state_payload(cfg, state_dir: Path) -> dict:
         log.warning("母本配置读不到", exc_info=True)
         out["master"] = {}
     try:
-        out["plan"] = plan.next_plan(cfg.automas_dir)
+        pb = plan.plan_blocks(cfg.automas_dir)
+        # plan_blocks：结构化的明日安排（队列名、时刻、每个游戏的各项），App 直接用；plan 是同一份的文字版。
+        out["plan"], out["plan_blocks"] = plan.render_plan(pb), pb["blocks"]
         _last_error.pop("plan", None)
     except Exception as exc:
         if _last_error.get("plan") != (key := f"{type(exc).__name__}: {exc}"):
             log.warning("明日安排算不出来，App 上那一段这次是空的", exc_info=True)
             _last_error["plan"] = key
-        out["plan"] = ""
+        out["plan"], out["plan_blocks"] = "", []
     try:
         from ark_relay.core.ledger import State  # noqa: PLC0415
         from ark_relay.features import resources  # noqa: PLC0415

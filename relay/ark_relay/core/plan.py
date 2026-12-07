@@ -662,20 +662,49 @@ _AFTER_ZH = {"Shutdown": "关机", "ShutdownForce": "强制关机", "Reboot": "�
 
 def next_plan(automas_dir: Path | None) -> str:
     """Human-readable summary of what will run next. '' if it cannot be read."""
-    if not automas_dir:
+    return render_plan(plan_blocks(automas_dir))
+
+
+def render_plan(pb: dict) -> str:
+    """plan_blocks 渲染成文字：日报和手机页的文字与结构化版本出自同一份。"""
+    if not pb["read"]:
         return ""
+    lines = ["📅 明日安排", *pb["maintenance"]]
+    for b in pb["blocks"]:
+        lines += [f"🕘 {t['time']}　东京 {t['tokyo']}" for t in b["times"]]
+        for g in b["games"]:
+            # One thing per line: a phone wraps one long line into several.
+            lines.append(f"▸ {g['name']}")
+            lines += [f"　{h}" for h in g["hints"]]
+        if b["after"]:
+            lines.append(f"⏻ {b['after']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def plan_blocks(automas_dir: Path | None) -> dict:
+    """明日安排的结构化版本（state.json 的 plan_blocks，手机 App 直接用，不再从文字反解析）：
+
+    {"read": 读到了队列没有, "maintenance": [维护公告行],
+     "blocks": [{"queue": 队列名, "times": [{"time": 机器时刻, "tokyo": 东京时刻}],
+                 "games": [{"script": MAA/MaaEnd/OK-WW, "name": 游戏名, "hints": [每行一项]}],
+                 "after": "跑完自动关机" 之类，没有是空串}]}
+    """
+    out: dict = {"read": False, "maintenance": [], "blocks": []}
+    if not automas_dir:
+        return out
     cfg_dir = Path(automas_dir) / "config"
     if not cfg_dir.is_dir():
         _say_once("cfg_dir", str(cfg_dir), "找不到 AUTO-MAS 配置目录: %s", cfg_dir)
-        return ""
+        return out
     _last_error.pop("cfg_dir", None)
 
     scripts, queues = _scripts(cfg_dir), _queues(cfg_dir)
     if not queues:
-        return ""
+        return out
 
-    lines = ["📅 明日安排"]
-    lines += maintenance_lines((datetime.now(tz=SERVER_TZ) + timedelta(days=1)).date())
+    out["read"] = True
+    out["maintenance"] = maintenance_lines((datetime.now(tz=SERVER_TZ) + timedelta(days=1)).date())
     tomorrow = _tomorrow()
     tz_shift = int((USER_TZ.utcoffset(None) - SERVER_TZ.utcoffset(None)).total_seconds() // 3600)
     for q in queues:
@@ -683,13 +712,15 @@ def next_plan(automas_dir: Path | None) -> str:
         if not times:
             continue
         running = {uid for t in times for uid in runs_at(q, t, tomorrow)}
+        block = {"queue": q["name"], "times": [], "games": [], "after": ""}
+        out["blocks"].append(block)
         for t in times:
             try:
                 hh, mm = (int(x) for x in t.split(":"))
                 tokyo = f"{(hh + tz_shift) % 24:02d}:{mm:02d}"
             except ValueError:
                 tokyo = ""
-            lines.append(f"🕘 {t}　东京 {tokyo}")
+            block["times"].append({"time": t, "tokyo": tokyo})
         for uid in [u for u in q["items"] if u in running]:
             s = scripts.get(uid) or {}
             bits = []
@@ -765,14 +796,11 @@ def next_plan(automas_dir: Path | None) -> str:
                     # 明日方舟关卡设置读不到：直推企微群报警，日报严格省略该项（绝不写「读不到关卡设置」）。
                     _say_once(f"maa_stage:{uid}", "missing",
                               "明日方舟关卡设置读不到（脚本 %s），明日安排已省略该项", s.get("name") or uid)
-            # One thing per line: a phone wraps one long line into several.
             game = _GAME_OF.get(str(s.get("kind") or ""), "")
-            lines.append(f"▸ {game or s.get('name', '?')}")
-            lines += [f"　{b}" for b in bits]
+            block["games"].append({"script": str(s.get("kind") or ""), "name": game or s.get("name", "?"), "hints": bits})
         if (act := _AFTER_ZH.get(q["after"] or "")):
-            lines.append(f"⏻ 跑完自动{act}")
-        lines.append("")
-    return "\n".join(lines)
+            block["after"] = f"跑完自动{act}"
+    return out
 
 
 def recent_due_queues(automas_dir: Path | None, now, window_minutes: int = 120) -> list[dict]:
