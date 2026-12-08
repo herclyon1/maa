@@ -1,8 +1,8 @@
 {
- "version": 20261207180337,
- "ref": "relay-20261207180337",
+ "version": 20261208005617,
+ "ref": "relay-20261208005617",
  "files": {
-  "RELEASE-NOTES.md": "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+  "RELEASE-NOTES.md": "d8c839ad32d2dc6f40bad3bc519c786506467d05",
   "app_main.py": "1bb8db840cb5f0ac2506708f9b221f7cd0d91b9e",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -55,7 +55,7 @@
   "ark_relay/features/maaend_launch.py": "64efa4f11f424d97bff3034408c3db1593182ff3",
   "ark_relay/features/maaend_watchdog.py": "c19cb4f87564bbe27bb5d85f6b05be770173a7c3",
   "ark_relay/features/maintenance.py": "efcbb3bec13058a3d8165f8b5d0178b110b0109a",
-  "ark_relay/features/makeup.py": "9745c449656bec2fcdaf0cf59a0aa506220f73e4",
+  "ark_relay/features/makeup.py": "b44dd1bd98f82c59b6e63f9546bc7b1df1cd708f",
   "ark_relay/features/masterhold.py": "7c4d8e5afd74d96da847aba0e05e75e552423fa7",
   "ark_relay/features/modes.py": "87c7e48ba1de51168bf19031521737870bcc1ab7",
   "ark_relay/features/needtable.py": "3aeca849280a2406255d7a3747dbba5d05a2fc43",
@@ -94,7 +94,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "RELEASE-NOTES.md": "86fbe61c400bd2e0a05807b947a6aa778a20f5d9302599f658ab6301c5fe7cc7",
   "app_main.py": "a90ff8b5a68bd77ea7e79c7a59ed66a31b12a7f81c66f1757fa1334c7cfe57bd",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -147,7 +147,7 @@
   "ark_relay/features/maaend_launch.py": "c3cd10583a882741bfddbde2ae3ad3bcd552abbb154a04315601c2cf81c1cdd1",
   "ark_relay/features/maaend_watchdog.py": "bf9147a15647c677b3febab4fe39e176bb682a1efcc674a4d19b0a84ac0342d2",
   "ark_relay/features/maintenance.py": "e2e22a73c22ceb51e850df993f81f2a8e3173fe69819f0b7c0d4b6d45d538521",
-  "ark_relay/features/makeup.py": "21ed6ed58c58d1e7516b5b9ab6f20094c2c6048cb7d2c06716647623ab360f65",
+  "ark_relay/features/makeup.py": "d3a2589593ed54665ade8e91b498e91d5c548c0aef0900060d076288f1ad0f87",
   "ark_relay/features/masterhold.py": "1aab0d0de44d4e8639fcd7e04942718fdecabc2d0c63c0e35aea90563fa126ea",
   "ark_relay/features/modes.py": "8d8aac95c40117abf49ca10a7b54b875b366bdd4c7803f29fe53ccf39ad770f6",
   "ark_relay/features/needtable.py": "9dbe994b6529c8cf914f4728b9f7af79691dc7121d8dc8d6268fa42d6ba8f236",
