@@ -677,7 +677,7 @@ def maybe_run(eng, now: datetime | None = None) -> bool:
             _give_up(state_dir, day, marker, "MaaEnd", f"不补跑：{why}", r.run_id)
     # Debug mode: no make-up, and the held failures are not kept waiting for one.
     from ark_relay.features import modes  # noqa: PLC0415
-    if modes.debug_active(state_dir):
+    if modes.debug_active(state_dir, now):
         for r in candidates(eng, now):
             log.info("补跑：%s 这次不补（调试模式开着），失败照常进群", r.script)
             _give_up(state_dir, day, marker, r.script, "不补跑：调试模式开着", r.run_id)
