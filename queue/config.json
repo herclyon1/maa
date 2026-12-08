@@ -1,6 +1,15 @@
 {
-  "version": 2026120302,
-  "name": "空（安全状态）",
-  "note": "从电脑发来的指令：空（安全状态）",
-  "commands": []
+  "version": 2026120801,
+  "name": "改设置",
+  "note": "从电脑发来的指令：改设置",
+  "commands": [
+    {
+      "action": "set_config",
+      "script": "MAA",
+      "path": "Task.IfFight",
+      "value": false,
+      "restore_after_day": "2026-12-09",
+      "confirmed": true
+    }
+  ]
 }
