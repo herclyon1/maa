@@ -35,9 +35,10 @@ def _part_mc_system_fixes():
 
     print("[1. Windows 关机：SvcShutdown → SvcStop 说是关机；主线程等停止前那份状态推完再结束进程]")
     svc = app_main.AppHost()
-    events = []
+    events, entered = [], threading.Event()
 
     def slow_push(why):
+        entered.set()
         time.sleep(0.4)
         events.append(("pushed", why))
         return True
@@ -48,7 +49,7 @@ def _part_mc_system_fixes():
     app_main.log.setLevel(logging.INFO)
     t = threading.Thread(target=svc.SvcShutdown)
     t.start()
-    time.sleep(0.1)          # SvcStop is inside its push, as on the machine
+    entered.wait(10)         # SvcStop is inside its push, as on the machine (a fixed 0.1 s lost to a cold import)
     svc._wait_stop_push()
     events.append(("exit", 0))
     t.join(2)
