@@ -349,6 +349,7 @@ FIELDS: dict[str, dict[str, str]] = {
         "stagegate_dues": "关卡门最近几天每一班查过的结论：{日期: {队列/HH:MM: {verdict, stage, why, pulled, others}}}",
         "essence_filler_pending": "基质刷取目标都齐了、等没有任务在跑时切成刷垫子的那趟记录：{run_id, day, at, sanity_left}（essence.on_record 写，essence.step 切完或切不成清掉）",
         "essence_filler_done_for": "上一趟已经处理过切刷垫子的运行标识（同一趟记录重新记账时不再切；essence.step）",
+        "okww_report_told": "已经报过群的那份 OK-WW 覆盖层报告的 written_ts（同一份只报一次；handle._okww_patch_report）",
     },
     "queues": {
         "echo_farm": "正在刷的声骸 boss：{boss, name, weekly, until, started, started_s（到秒）, saved, restarts, restarted；按主词条刷时还有 target_stat, target_set, target_count 和 tick 写的 已出, 总捡, 未读出, 参考剩余分钟}",

@@ -97,7 +97,15 @@ def parse(lines) -> list[Task]:
                 ts = _when(m.group(1))
                 if ts is not None:
                     t.ended = ts
+        elif "创建任务" in line and not _DRIFT_SAID:
+            # AUTO-MAS 改了这一行的写法：从此谁开的都认不出，手动单跑会被当成班次、跑完照常关机（10-13 那种）。
+            # 报一次群（WARNING 挂留机锁，先别关），不默默当「没人手动开过」。
+            _DRIFT_SAID.append(line)
+            log.warning("调度日志里「创建任务」这一行的写法变了，认不出运行是谁开的（手动单跑会被当成班次）：%s", line.strip()[:200])
     return sorted(tasks.values(), key=lambda t: t.created)
+
+
+_DRIFT_SAID: list[str] = []          # 本进程已报过的那一行（只报一次）
 
 
 # 轮转旧文件的两种名字：loguru 式 app.2026-11-28_21-20-01_123456.log，logging 式 app.log.1。

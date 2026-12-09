@@ -682,14 +682,18 @@ class Notifier:
         finally:
             _NOTE_TLS.busy = False
 
-    def _wechat_locked(self, title: str) -> bool:
+    def _wechat_locked(self, title: str, body: str = "", kind: "dict | None" = None) -> bool:
         """WeChat pushing hard-locked (features/hardlock.py, kind "wechat"): nothing goes to 企业微信 or
-        Server酱; the title is logged instead and the caller is told it was handled, so nothing retries."""
+        Server酱; the title is logged instead and the caller is told it was handled, so nothing retries.
+        锁的只是微信：报警（kind 给了）照样抄到 COS、直送 Mac，交到修的人手上；读不出锁状态也按上锁算，
+        所以这条不能连报警一起吞（不然「硬锁状态库读取失败」本身也没人知道）。"""
         from ark_relay.features import hardlock  # noqa: PLC0415 - avoids an import cycle
         if not hardlock.active(self._state_dir, "wechat"):
             return False
         self._last.delivered = ()
         log.info("🔒 硬锁中：微信推送没发（企业微信群/Server酱/企业微信应用）：%s", str(title)[:200])
+        if kind is not None:
+            self._copy_alarm(title, body, (), kind=kind)
         return True
 
     def send(self, title: str, body: str, *, alert: bool = False, daily: bool = False,
@@ -704,14 +708,15 @@ class Notifier:
         Server酱 (see the orders above).
         """
         self._last.delivered = ()
-        if self._wechat_locked(title):
-            return []
         route = route_of(title, alert=alert, daily=daily)
+        if alert is True and route == "group":
+            self.note_alarm(title)
+        cls = alarm_class(title)
+        if self._wechat_locked(title, body, (kind or {"cls": cls, "hold": cls == "fault"}) if route == "group" else None):
+            return []
         if route == "log":
             log.info("不推送（日报或手机页已有）：%s ｜ %s", title, body.replace("\n", " ")[:200])
             return []
-        if alert is True and route == "group":
-            self.note_alarm(title)
         delivered, failed = self._fan_out(title, body, order=_ORDERS[route], stop_on_first=True)
         self._last.delivered = tuple(delivered)
         if not delivered:
@@ -726,7 +731,6 @@ class Notifier:
             return errs
         _say_delivered(route, delivered, title)
         if route == "group":
-            cls = alarm_class(title)
             self._copy_alarm(title, body, delivered, kind=kind or {"cls": cls, "hold": cls == "fault"})
         if failed and not self._announcing:
             self._announce_outage(failed, delivered)
@@ -743,7 +747,7 @@ class Notifier:
         title routes to `_INFO_ORDER`, which is Server酱 only.
         `kind`：抄给 COS/Mac 的报警协议字段；不给就是 info（预告、通报）。errwatch 推故障时给 fault。
         """
-        if self._wechat_locked(title):
+        if self._wechat_locked(title, body, kind or {"cls": "info", "hold": False}):
             return []
         delivered, failed = self._fan_out(title, body,
                                           order=("企业微信机器人",),

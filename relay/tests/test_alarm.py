@@ -1763,6 +1763,26 @@ def _part_every_failure_pushed():
     e._gu_thread.join(10)
     check("sent as an alarm", [(t, a) for t, _, a in e.notifier.sent], [(texts.unconfirmed("游戏更新", 1), True)])
     check("…the title routes to the group", route_of(texts.unconfirmed("游戏更新", 1), alert=True), "group")
+    print("\n[OK-WW 这一趟启动时有挂钩没贴上（如升级后热更新防误退 wait_login）：记录落账就报，不等下次开机；同一份报告只报一次]")
+    now = datetime.now(tz=SERVER_TZ)
+    SKIP = {"skipped": [{"what": "BaseWWTask.wait_login", "why": "x"}], "written_ts": now.timestamp() - 60}
+    lr, rl = okww_overlay.last_report, okww_overlay.report_line
+    try:
+        okww_overlay.report_line = lambda *_a, **_k: "OK-WW 有改动没贴上（上游契约和预期不一致）：热更新重启防误退（x）"
+        sent_by = {}
+        for label, rep, started in (("this run's report", SKIP, now - timedelta(minutes=5)),
+                                    ("a report from before this run", SKIP, now + timedelta(minutes=10)),
+                                    ("everything bound", {"skipped": [], "written_ts": SKIP["written_ts"]}, now - timedelta(minutes=5))):
+            okww_overlay.last_report = lambda rep=rep: dict(rep)
+            e = _engine(AUTOMAS, _Notes())
+            r = _rec("OK-WW", started, ok=True)
+            handle._okww_patch_report(e, r)
+            handle._okww_patch_report(e, r)
+            sent_by[label] = [(t.startswith("⚠️"), a) for t, _, a in e.notifier.sent]
+        check("one ⚠️ alarm for this run's report, none for an older one or a clean one", sent_by,
+              {"this run's report": [(True, True)], "a report from before this run": [], "everything bound": []})
+    finally:
+        okww_overlay.last_report, okww_overlay.report_line = lr, rl
 
 
 def _part_recovered_daily_only():

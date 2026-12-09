@@ -17,7 +17,7 @@ from datetime import datetime
 
 from ark_relay.core import plan
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("ark.daygoals")
 
 NOW, WAIT = "现在能做", "要等"
 # 旧判定里关乎「活干完没有」的结论；其余（调试模式、跳过、留机锁、日报、刚开机…）不拿来比

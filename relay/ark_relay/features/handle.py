@@ -1708,6 +1708,25 @@ def _weekly_gates(eng, rec: RunRecord) -> None:
             eng.notifier.send(texts.WEEKLY, msg)
 
 
+def _okww_patch_report(eng, rec: RunRecord) -> None:
+    """OK-WW 每次启动都重写一份覆盖层报告（okww_overlay.last_report）。这一趟的报告里有没贴上、自己报错的，
+    记录落账时就报群：开机只读上一趟留下的那份，OK-WW 预更新升级后的第一班（热更新防误退挂钩 #228 也在里面）
+    整班没贴上都没人知道。这里同一份报告（written_ts）只报一次；下次开机那份照旧再提一次（还没修好）。"""
+    if rec.script != "OK-WW":
+        return
+    from ark_relay.core.config import okww_root  # noqa: PLC0415
+    from ark_relay.core.statestore import StateStore  # noqa: PLC0415
+    from ark_relay.features import okww_overlay  # noqa: PLC0415
+    got = okww_overlay.last_report()
+    ts = got.get("written_ts")
+    if not (got.get("skipped") or got.get("error")) or not isinstance(ts, (int, float)) or ts < rec.started.timestamp() - 300:
+        return
+    store = StateStore(eng.cfg.state_dir)
+    if store.get("updates", "okww_report_told") != ts and (line := okww_overlay.report_line(eng.cfg.okww_dir or okww_root())):
+        store.set("updates", "okww_report_told", ts)
+        eng.notifier.send(texts.patches(1, [line], [line]), f"{rec.run_id} 这一趟 OK-WW 启动时：{line}", alert=True)
+
+
 def _annihilation_checked_full(eng, rec: RunRecord) -> "dict | None":
     """{'current', 'total', 'store_ts', 'read_at'} when an Annihilation pass that MAA skipped
     because the terminal listed no annihilation (collector_maa annihilation_no_entry) is
@@ -1927,6 +1946,7 @@ def _handle_success(eng, rec: RunRecord, key: tuple) -> None:
     if not after_done and not wait_makeup:
         _heal_held(eng, rec, key, held)
     _weekly_gates(eng, rec)
+    _okww_patch_report(eng, rec)
     _annihilation_verdicts(eng, rec)
     # AUTO-MAS saying 「这个脚本正常退出了」 does not mean it got the work done.
     # So check against the evidence before returning, and anything not done has
@@ -2186,6 +2206,7 @@ def _hand_started_alarm(eng, rec: RunRecord, key: tuple) -> "tuple[str, str, str
             log.info("🖐 %s 之前压着的失败 %s，后来有人手动跑成了，%s", rec.script, held.run_id,
                      "没推出去，下一轮再推" if errs else "照报进群")
         _weekly_gates(eng, rec)
+        _okww_patch_report(eng, rec)
         _annihilation_verdicts(eng, rec)
         _push_unverified(eng, rec)
         if msg := eng._verify_outcome(rec):

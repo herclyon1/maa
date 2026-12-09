@@ -891,7 +891,7 @@ def _part_runwatch_and_limits():
         if st["ref"]: return False, "调度程序没有接受这次修改：" + st["ref"]
         st["limit"] = vl; return True, "失败重试上限 3 → 1（调度程序已确认）"
     rrs = []; hrl = type("H", (logging.Handler,), {"emit": lambda s, r: rrs.append(r)})()
-    logging.getLogger(qmod.__name__).addHandler(hrl); logging.getLogger(qmod.__name__).setLevel(logging.DEBUG)
+    qmod.log.addHandler(hrl); qmod.log.setLevel(logging.DEBUG)
     commands._backend_scripts, commands._script_item_via_api = fbe, fwr
     e_ok = types.SimpleNamespace(notifier=_Notes()); r1 = (qmod.SCRIPT, qmod.PATH, qmod.LIMIT, qmod.step(e_ok), st["w"], e_ok.notifier.sent)
     st["limit"] = 3; rrs.clear(); r2 = (qmod.step(e_ok), st["w"], st["limit"], e_ok.notifier.sent, [(r.levelname, "改回 1" in r.getMessage()) for r in rrs])
@@ -909,7 +909,7 @@ def _part_runwatch_and_limits():
     st.update(limit=1, r=0)
     for _ in range(5): eg1._run_limit_guard()
     rd1 = st["r"]; st.update(limit=3, ref="正在运行，无法更新配置项", r=0); eg2._run_limit_guard(); eg2._run_limit_guard(); st["ref"] = ""; eg2._run_limit_guard(); eg2._run_limit_guard()
-    logging.getLogger(qmod.__name__).removeHandler(hrl); bt = texts.run_limit_stuck_body("终末地", 3, 1, "x")
+    qmod.log.removeHandler(hrl); bt = texts.run_limit_stuck_body("终末地", 3, 1, "x")
     spec = importlib.util.spec_from_file_location("run_probe", ROOT / "scripts" / "windows" / "run-probe.py")
     prb = importlib.util.module_from_spec(spec); spec.loader.exec_module(prb); prb.HISTORY = str(fx_dir(Path(__file__), "fixtures") / "automas-runprobe"); sys.argv = ["run-probe.py", "2026-10-13"]
     rpr = {s: (t, k, o, json.loads(r)) for t, s, k, o, r in (ln.split("|", 4) for ln in _out(prb.main)[1].splitlines())}

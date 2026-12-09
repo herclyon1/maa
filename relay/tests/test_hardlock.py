@@ -332,9 +332,15 @@ def _part_wechat_push_locked():
     (d / "HARDLOCK_WECHAT.json").write_text(json.dumps({"locked_at": "x"}), encoding="utf-8")
     check("wechat lock file: locked", H.active(d, "wechat"), True)
     check("the relay lock is a separate one", H.active(d, "relay"), False)
+    copied, held = [], []
+    n._copy_alarm = lambda t, b, dlv=(), *, kind=None: copied.append((t, dlv, kind["cls"]))
+    n.note_alarm = held.append
     check("locked: send() reaches no WeChat channel, caller told handled",
-          (n.send("❌ 测试报警", "x", alert=True), n.send_group("测试", "x"), n.send_group_image(d / "a.png"), sent),
-          ([], [], [], []))
+          (n.send("❌ 测试报警", "x", alert=True), n.send_group("测试", "x"), n.send_group_image(d / "a.png"),
+           n.send("日报", "x", daily=True), sent),
+          ([], [], [], [], []))
+    check("locked: only WeChat is locked - the alarm still holds shutdown and reaches COS / the Mac",
+          (held, copied), (["❌ 测试报警"], [("❌ 测试报警", (), "fault"), ("测试", (), "info")]))
     (d / "HARDLOCK_WECHAT.json").unlink()
     check("file deleted: still locked (sticky)", H.active(d, "wechat"), True)
     rel = _good_release(H)

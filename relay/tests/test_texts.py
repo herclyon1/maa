@@ -263,8 +263,9 @@ def _part_texts_gate():
     check("每个模块常量都过 plain()", (const_bad, const_n >= 150), ([], True))
 
     loggers: set[str] = set()
-    for f in relay_py:
-        loggers |= set(re.findall(r"""getLogger\(\s*["'](ark(?:\.[\w.]+)?)["']""", f.read_text(encoding="utf-8")))
+    for f in relay_py:      # __name__ 起名的不在 "ark" 下，errwatch 听不到，它的 WARNING 进不了群（queues.py 吃过）
+        loggers |= {a or f"{f.name}: __name__" for a, b in re.findall(
+            r"""getLogger\(\s*(?:["'](ark(?:\.[\w.]+)?)["']|(__name__))""", f.read_text(encoding="utf-8"))}
     check("全部 logger 均登记在 _RELAY_PARTS", (len(loggers) >= 40, sorted(loggers - set(texts._RELAY_PARTS))), (True, []))
 
     tables = (core._KIND_NOTE.values(), collector_okww._OKWW_TASK_ZH.values(), collector_okww._OKWW_EXC_ZH.values(),

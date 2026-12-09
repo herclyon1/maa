@@ -19,7 +19,8 @@ from datetime import datetime
 from ark_relay.core.config import SERVER_TZ, atomic_write_text, backup_file
 from pathlib import Path
 
-_log_run_limit = logging.getLogger(__name__)
+# 只能挂在 "ark" 下：errwatch 只听 "ark"，原来用 __name__（ark_relay.features.queues），带 errwatch.alarm 的兜底告警进不了群
+log = logging.getLogger("ark.queues")
 
 SCRIPT = "MaaEnd"
 GAME = "终末地"
@@ -37,7 +38,7 @@ def _read(script: str) -> "tuple[dict | None, object, str]":
     scripts = reply.get("data") if isinstance(reply, dict) else None
     if not isinstance(scripts, dict):
         if why:
-            _log_run_limit.info("读终末地失败重试上限：%s", why)
+            log.info("读终末地失败重试上限：%s", why)
         return None, None, ""
     hits = [sc for sc in scripts.values()
             if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower()]
@@ -55,7 +56,7 @@ def _alarm(eng, cur, why: str) -> None:
     from ark_relay.features import errwatch  # noqa: PLC0415
     title, body = texts.RUN_LIMIT_STUCK, texts.run_limit_stuck_body(GAME, cur, LIMIT, why)
     errs = eng.notifier.send(title, body, alert=True)
-    _log_run_limit.warning("%s 的失败重试上限是 %s，没能改回 %s：%s", SCRIPT, cur, LIMIT, why,
+    log.warning("%s 的失败重试上限是 %s，没能改回 %s：%s", SCRIPT, cur, LIMIT, why,
                            extra=errwatch.alarm(title, body) if errs else errwatch.group_pushed(title, errs, eng.notifier))
 
 
@@ -74,16 +75,14 @@ def step(eng) -> bool:
         return True
     ok, msg = commands._script_item_via_api(reply, SCRIPT, PATH, LIMIT)
     if ok:
-        _log_run_limit.info("%s 的失败重试上限被改成了 %s，已改回 %s：%s", SCRIPT, cur, LIMIT, msg)
+        log.info("%s 的失败重试上限被改成了 %s，已改回 %s：%s", SCRIPT, cur, LIMIT, msg)
         return True
     if BUSY in msg:
-        _log_run_limit.info("%s 正在跑，失败重试上限 %s 先不改回 %s，下一轮再改", SCRIPT, cur, LIMIT)
+        log.info("%s 正在跑，失败重试上限 %s 先不改回 %s，下一轮再改", SCRIPT, cur, LIMIT)
         return False
     _alarm(eng, cur, msg)
     return True
 
-
-log = logging.getLogger("ark.queues")
 
 # 队列开关走调度程序（AUTO-MAS）接口时每一步各自的等待上限（秒）。
 # 读列表、写开关、写完读回分开计时：一步慢不会把整次操作拖到默认的 20 秒，
