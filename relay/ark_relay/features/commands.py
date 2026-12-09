@@ -495,6 +495,12 @@ def _set_master(cmd: dict) -> tuple[bool, str]:
     }
     if game not in writers:
         return False, f"不认识的游戏 {game!r}"
+    if game == "MaaEnd":
+        # 补跑 / 基质补刷临时改过的母本还没改回时先改回：改回是按改之前的快照整份放回开关和顺序，
+        # 不先改回，这次改的开关会在那一下被悄悄冲掉（masterhold.restore 改不回就不写，说原因）
+        from ark_relay.features import masterhold  # noqa: PLC0415
+        if why := masterhold.restore(_cfg())[1]:
+            return False, f"终末地母本被中继临时改过、没能先改回（{why}），这次没改"
     try:
         return writers[game]()
     except Exception as exc:  # noqa: BLE001

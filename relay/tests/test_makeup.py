@@ -540,6 +540,13 @@ def _part_makeup_core():
         cfgn = types.SimpleNamespace(automas_dir=pm(MASTER), state_dir=tmpdir(), maaend_dir=FX)
         r2 = pm(MSTASH); c2 = types.SimpleNamespace(automas_dir=r2, state_dir=tmpdir(), maaend_dir=FX); sf1 = makeup.stash_first(c2, "r3", NOW); d2 = mof(r2)
         st_t = next(t for t in d2["instances"][0]["tasks"] if t["taskName"] == "StashBackpack"); sf2 = makeup.stash_first(c2, "r3b", NOW); masterhold.restore(c2)
+        # 补跑占着母本时手机改终末地开关：先改回再写，事后补跑那一下改回不会把这次改的冲掉
+        r4 = pm(MSTASH); c4 = types.SimpleNamespace(automas_dir=r4, state_dir=tmpdir(), maaend_dir=FX); makeup.stash_first(c4, "rp", NOW)
+        sm4 = commands.apply_for_cfg(c4, {"action": "set_master", "confirmed": True, "game": "MaaEnd", "path": "DecomposeWeaponEssence/@enabled", "value": False})
+        masterhold.restore(c4)
+        check("phone edit while the make-up holds the master survives the make-up's restore",
+              (sm4[0], masterhold.holder(c4.state_dir), next(t["enabled"] for t in mof(r4)["instances"][0]["tasks"] if t["taskName"] == "DecomposeWeaponEssence"),
+               enab(mof(r4)) == [n for n in enab(MSTASH) if n != "DecomposeWeaponEssence"]), (True, "", False, True))
         eb = bld(pm(MSTASH)); hold(eb, rec("MaaEnd", earlier, fl=["基质刷取"], rw={"maaend_fail_causes": {"基质刷取": BAG_FULL}})); dispatched.clear()
         okb = makeup.maybe_run(eb, NOW); db = mof(eb.cfg.automas_dir); tksb = mkof(eb, "MaaEnd")["tasks"]; eb._verify_outcome = lambda x: None
         handle._handle(eb, rec("MaaEnd", NOW + timedelta(minutes=1), ok=True, rw={"tasks_done": ["基质刷取"], "tasks_evidence": {"基质刷取": "当前理智 234/360"}}))
