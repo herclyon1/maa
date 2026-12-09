@@ -1573,11 +1573,20 @@ def state_payload(cfg, state_dir: Path) -> dict:
             }
             if farm_cur else {}
         )
+        ah_info = modes.alarm_hold_info(state_dir)
         out["relay"] = {
             "调试模式": modes.debug_until(state_dir) if modes.debug_active(state_dir) else "",
             "刷声骸": farm_out,
             "下次别关机": modes.skip_armed(state_dir),
             "补跑完关机": modes.manual_shutdown_active(state_dir) or {},
+            "故障留机": (
+                {
+                    "on": True,
+                    "原因": str(ah_info.get("reason") or ""),
+                    "到": str(ah_info.get("until") or ""),
+                }
+                if ah_info else {}
+            ),
             "今天跳过": modes.skipped_today(state_dir) or "",
             "今天跳过队列": modes.skipped_today_all(state_dir),
             "无音区截图": modes.tacet_shots_on(state_dir),

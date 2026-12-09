@@ -413,6 +413,29 @@ def _part_mac_push_group_wakes_ai():
               (b1.returncode, b2.returncode, b3.returncode, b4.returncode,
                "整盘" in b1.stderr, "整盘" in b3.stderr),
               (3, 3, 3, 2, True, True))
+
+        # 4-18 channel.build_status 同步导出 故障留机 + 全仓 relay 覆盖层出处台账强校验
+        from ark_relay.features import modes as _modes
+        sd = tmpdir()
+        _modes.set_alarm_hold(sd, "模拟真错留机")
+        st_snap = chmod.state_payload(
+            types.SimpleNamespace(automas_dir=None, skland_cred="", kurobbs_did="", kurobbs_token=""),
+            sd,
+        )
+        ah_out = (st_snap.get("relay") or {}).get("故障留机") or {}
+        check("channel.build_status 同步导出 故障留机 供手机端显示并解除",
+              (ah_out.get("on"), "模拟真错留机" in str(ah_out.get("原因") or "")),
+              (True, True))
+        prov_json = Path.home() / "Money" / "tools" / "feature_provenance.json"
+        if prov_json.is_file():
+            prov_ov = set((json.loads(prov_json.read_text(encoding="utf-8")).get("relay_overlays") or {}).keys())
+            live_ov = {
+                f"{sub}/{p.name}"
+                for sub in ("okww_files/parts", "automas_files")
+                for p in sorted((ROOT / "relay" / "ark_relay" / "features" / sub).glob("*.py.txt"))
+            }
+            check("所有中继覆盖层均已在 feature_provenance.json 登记出处（防误判为多余补丁）",
+                  sorted(live_ov - prov_ov), [])
     finally:
         srv.shutdown()
         srv.server_close()
