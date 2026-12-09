@@ -1204,6 +1204,7 @@ def _part_alarm_hold_root_cure():
         audit(snap1, lambda w_, ids: [xml_6005] if 1074 in ids else [ev6008("10:30:00")], sd3); r_e3 = [x[0] for x in notes.sent]
         sd4 = tmpdir(); notes.sent.clear(); StateStore(sd4).set("modes", "alarm_hold", {"until": "坏掉的值"})
         modes._BOOT_HOLD_SNAP = modes.alarm_hold_raw(sd4); n4 = datetime.now(SERVER_TZ)
+        n4 += timedelta(minutes=11) if modes.in_preboot_blackout(n4) else timedelta(0)   # 开机前 10 分钟不许挂锁：别撞在 08:30/21:10 那十分钟里跑红
         s4_ok = modes.set_alarm_hold(sd4, "自更新失败", now=n4, at=n4); boot_stages.audit_boot_alarm_hold(SimpleNamespace(state_dir=sd4), notes, LOG); raw4 = modes.alarm_hold_raw(sd4)
         r_p0 = (s4_ok, isinstance(raw4, dict) and raw4.get("reason") == "自更新失败", bool(modes.alarm_hold_info(sd4)), StateStore(sd4).get("modes", "alarm_hold_cleared_at"),
                 list(notes.sent), modes.set_alarm_hold(sd4, "自更新失败", now=n4, at=n4.isoformat(timespec="seconds"), external=True))
