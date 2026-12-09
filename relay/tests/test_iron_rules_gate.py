@@ -264,8 +264,8 @@ def _g2_bad_words(text: str) -> list[str]:
 
 
 def _g2_ast_scan(root: Path) -> dict[str, list[str]]:
-    """全仓 AST 扫描 relay/（不含 tests/），统一封禁 errwatch.recovered / RECOVERED /
-    _note_recovered / _recovered 与全仓盲盒/只进日报/写进日报文案。
+    """全仓 AST 扫描 relay/（不含 tests/，并同步纳入 okww_files/parts/*.py.txt 覆盖层），
+    统一封禁 errwatch.recovered / RECOVERED / _note_recovered / _recovered 与全仓盲盒/只进日报/写进日报文案。
     """
     hits: dict[str, list[str]] = {k: [] for k in _G2_AST_CHECKS}
     for py_file in _iter_files(root / "relay", {"tests", "fixtures", "__pycache__", "okww_files"}, {".py"}):
@@ -275,6 +275,15 @@ def _g2_ast_scan(root: Path) -> dict[str, list[str]]:
             hits["recovered_call"].append(f"{rel}: {err}")
             continue
         _g2_walk_ast(rel, tree, doc_ids, py_file.name == "errwatch.py", hits)
+    parts_dir = root / "relay" / "ark_relay" / "features" / "okww_files" / "parts"
+    if parts_dir.is_dir():
+        for txt_file in sorted(parts_dir.glob("*.py.txt")):
+            rel = txt_file.relative_to(root).as_posix()
+            tree, doc_ids, err = _parse(txt_file)
+            if tree is None:
+                hits["recovered_call"].append(f"{rel}: {err}")
+                continue
+            _g2_walk_ast(rel, tree, doc_ids, False, hits)
     return hits
 
 

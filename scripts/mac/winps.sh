@@ -71,6 +71,17 @@ if grep -qE '\bssh\b|\bwmic\b' <<<"$SCRIPT"; then
   exit 3
 fi
 
+# 拦住整盘/顶层目录递归扫描（请按已知路径直读；确需扫描加 # winrun: allow-scan 或 ARK_ALLOW_FULL_SCAN=1）。
+if [ "${ARK_ALLOW_FULL_SCAN:-0}" != "1" ] && ! grep -q '# winrun: allow-scan' <<<"$SCRIPT"; then
+  _ROOT_RE='([[:space:]"'"'"'=]|^)[A-Za-z]:[\\/]?([[:space:]"'"'"']|$)|([[:space:]"'"'"'=]|^)[A-Za-z]:[\\/](Windows|Users|Program Files|ProgramData|ark)[\\/]?([[:space:]"'"'"']|$)'
+  if grep -qiE '(^|[^A-Za-z0-9_])(Get-ChildItem|gci|dir|ls)([^A-Za-z0-9_]|$)' <<<"$SCRIPT" \
+     && grep -qiE '(^|[[:space:]])-Recurse([^A-Za-z0-9_]|$)' <<<"$SCRIPT" \
+     && grep -qiE "$_ROOT_RE" <<<"$SCRIPT"; then
+    echo "winps: 拒绝发送——脚本在做远端整盘或顶层目录递归扫描（请按已知路径直读；确需扫描加 # winrun: allow-scan 或 ARK_ALLOW_FULL_SCAN=1）" >&2
+    exit 3
+  fi
+fi
+
 # Shutdown guard (11-16, Gemini's fix after I nearly shut the machine down while the morning shift was still running
 # OK-WW / MaaEnd): a script that powers the machine off or restarts it first checks, on the machine, whether
 # any game or automation process is up; if one is, it refuses before anything runs and winps exits 5.

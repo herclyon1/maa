@@ -40,9 +40,17 @@ RELAY_DIR="$(cd "$(dirname "$0")/../../relay" && pwd)"
 # MUTATING is read straight out of commands.py (a literal set), not imported: importing the relay
 # package drags in its own dependencies (ruamel.yaml since 12-05), which the Mac's plain python3 does
 # not have, and the gate then died on an ImportError before any order could go out. Not found = refuse.
-# One program checks the body first (a JSON object, every number finite), then MUTATING.
-"$MAC_PY" - "$BODY" "$RELAY_DIR/ark_relay/features/commands.py" <<'PY' || exit 1
-import ast, json, math, sys
+# One program checks the body first (a JSON object, every number finite), then MUTATING, then writes the envelope.
+ENV="$HOME/.config/ark/push.env"
+envv() { sed -n "s/^$1=//p" "$ENV" 2>/dev/null | tail -1 | tr -d '\r'; }
+PIN="$(envv ARK_PHONE_PIN || true)"
+# 按 BLOCKER-02 协议生成唯一 cmd_id（<13位毫秒>-<8位小写hex>）与字节一致的信封，并并行双写 ntfy + COS 匿名只写桶（D213 零加密）。
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+# 同一个程序先校验正文、查 MUTATING，过了才写信封；PIN 缺失由下面报（信封只落在临时目录，不发）。
+META_OUT="$("$MAC_PY" - "$BODY" "$RELAY_DIR/ark_relay/features/commands.py" "$PIN" "$TMP_DIR/msg.json" <<'PY'
+import ast, json, math, sys, time, uuid
+from pathlib import Path
 
 def _no_nan(tok):
     raise ValueError(f"非有限数字 {tok}")
@@ -82,63 +90,34 @@ except (OSError, SyntaxError, ValueError, StopIteration) as exc:
 if b.get("action") in MUTATING and not b.get("confirmed"):
     sys.exit(f'✗ {b["action"]} changes something and needs "confirmed": true; without it the relay '
              'refuses it and pushes 「📱 配置没改成」 to the group. Not sent.')
+
+# 按 BLOCKER-02 协议生成唯一 cmd_id 与信封（正文就是上面校验过的那个对象，有限数字已核过）。
+ts_ms = time.time_ns() // 1_000_000
+ts = ts_ms // 1000
+cmd_id = f"{ts_ms}-{uuid.uuid4().hex[:8]}"
+env = {
+    "v": 1,
+    "kind": "cmd",
+    "pin": sys.argv[3],
+    "ts": ts,
+    "cmd_id": cmd_id,
+    "body": b,
+}
+raw = json.dumps(env, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+Path(sys.argv[4]).write_bytes(raw)
+print(f"{ts} {cmd_id} cmd/{ts}-{cmd_id}.json")
 PY
-ENV="$HOME/.config/ark/push.env"
-TOPIC="$(sed -n 's/^ARK_PHONE_TOPIC=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
-PIN="$(sed -n 's/^ARK_PHONE_PIN=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
+)" || exit 1
+TOPIC="$(envv ARK_PHONE_TOPIC)"
 [[ -n "$TOPIC" && -n "$PIN" ]] || { echo "✗ $ENV 里没有 ARK_PHONE_TOPIC / ARK_PHONE_PIN——按 ~/.config/ark/密钥总表.md 补上" >&2; exit 1; }
-DIAG_BUCKET="${ARK_COS_DIAG_BUCKET:-}"
-if [ -z "$DIAG_BUCKET" ]; then
-  DIAG_BUCKET="$(sed -n 's/^ARK_COS_DIAG_BUCKET=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
-fi
-if [ -z "$DIAG_BUCKET" ]; then
-  DIAG_BUCKET="$(sed -n 's/^COS_DIAG_BUCKET=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
-fi
+DIAG_BUCKET="${ARK_COS_DIAG_BUCKET:-$(envv ARK_COS_DIAG_BUCKET)}"
+DIAG_BUCKET="${DIAG_BUCKET:-$(envv COS_DIAG_BUCKET)}"
 DIAG_BUCKET="${DIAG_BUCKET:-ark-diag-1315873325}"
-COS_REGION_VAL="${COS_REGION:-${ARK_COS_REGION:-}}"
-if [ -z "$COS_REGION_VAL" ]; then
-  COS_REGION_VAL="$(sed -n 's/^COS_REGION=//p' "$ENV" 2>/dev/null | tail -1 | tr -d '\r')"
-fi
+COS_REGION_VAL="${COS_REGION:-${ARK_COS_REGION:-$(envv COS_REGION)}}"
 COS_REGION_VAL="${COS_REGION_VAL:-ap-shanghai}"
 NTFY_BASE="${ARK_NTFY_BASE:-https://ntfy.sh}"
 COS_BASE="${ARK_CMD_COS_BASE:-https://${DIAG_BUCKET}.cos.${COS_REGION_VAL}.myqcloud.com}"
 
-# 按 BLOCKER-02 协议生成唯一 cmd_id（<13位毫秒>-<8位小写hex>）与字节一致的信封，并并行双写 ntfy + COS 匿名只写桶（D213 零加密）。
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-META_OUT="$("$MAC_PY" - "$PIN" "$BODY" "$TMP_DIR/msg.json" <<'PY'
-import json, math, sys, time, uuid
-from pathlib import Path
-
-def _no_nan(tok):
-    raise ValueError(f"非有限数字 {tok}")
-
-def _finite_float(tok):
-    val = float(tok)
-    if not math.isfinite(val):
-        raise ValueError(f"超出范围的数字 {tok}")
-    return val
-
-ts_ms = time.time_ns() // 1_000_000
-ts = ts_ms // 1000
-cmd_id = f"{ts_ms}-{uuid.uuid4().hex[:8]}"
-try:
-    body_obj = json.loads(sys.argv[2], parse_constant=_no_nan, parse_float=_finite_float)
-    env = {
-        "v": 1,
-        "kind": "cmd",
-        "pin": sys.argv[1],
-        "ts": ts,
-        "cmd_id": cmd_id,
-        "body": body_obj,
-    }
-    raw = json.dumps(env, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-except ValueError:
-    sys.exit("✗ 指令内容不合法（格式错误或包含无效、超出范围的数字），已拒绝发送")
-Path(sys.argv[3]).write_bytes(raw)
-print(f"{ts} {cmd_id} cmd/{ts}-{cmd_id}.json")
-PY
-)"
 read -r _TS CMD_ID COS_KEY <<< "$META_OUT"
 unset _TS
 

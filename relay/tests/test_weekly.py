@@ -1010,7 +1010,7 @@ def _part_sanity_plan_weekday():
         for ln in plan.next_plan(automas).splitlines():
             if ln.startswith("▸"):
                 inside = ln == f"▸ {GAME_ZH['MaaEnd']}"
-            elif inside and "理智" in ln:
+            elif inside and ("理智" in ln or "刷体力" in ln):
                 out.append(ln.strip())
         return out
 
@@ -1055,7 +1055,7 @@ def _part_sanity_plan_weekday():
     check("all seven days from tasks/AutoEssence", sanity_plan._ticked_days(bare, MAAEND_FX), list(range(7)))
     check("no definition -> unknown (kept by read)", sanity_plan._ticked_days(bare, None), None)
     check("the sit-out line", sanity_lines(setup(days_but("AutoEssence", "Tuesday")), TUESDAY),
-          ["理智任务明天（周二）不跑（基质刷取仅周一、三、四、五、六、日 跑）"])
+          ["刷体力明天（周二）不跑（基质刷取仅周一、三、四、五、六、日 跑）"])
 
 
 def _part_sanity_span():

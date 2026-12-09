@@ -61,7 +61,8 @@ sys.path.insert(0, str(REPO / "relay"))
 
 ENV_FILE = Path.home() / ".config" / "ark" / "push.env"
 DECREES = Path.home() / ".config" / "ark" / "decrees.jsonl"
-ALERT_PUSH_URL = os.environ.get("ARK_ALERT_PUSH_URL", "http://100.110.87.36:8931/alert")
+ALERT_PUSH_URL = os.environ.get("ARK_ALERT_PUSH_URL", "")
+ALERT_PUSH_DEFAULTS = ("http://127.0.0.1:8931/alert", "http://100.110.87.36:8931/alert")
 AGY_SEND = Path.home() / "Money" / "手机迁移" / "dsh_web" / "agy_send.py"
 CLAUDE_SEND = Path.home() / "Money" / "手机迁移" / "dsh_web" / "claude_send.sh"
 _REPORT_PREFIXES = ("每日日报", "早班日报", "晚班日报", "日报")
@@ -96,8 +97,12 @@ def _wake_ai_for_group_alarm(title: str, body: str) -> tuple[bool, str]:
         "hold": False,
         "source": "mac_push",
     }
-    url = os.environ.get("ARK_ALERT_PUSH_URL", ALERT_PUSH_URL).strip()
-    if url:
+    override = os.environ.get("ARK_ALERT_PUSH_URL", ALERT_PUSH_URL).strip()
+    urls = (override,) if override else ALERT_PUSH_DEFAULTS
+    err_8931 = "未配置"
+    for url in urls:
+        if not url:
+            continue
         try:
             req = urllib.request.Request(
                 url,
@@ -108,12 +113,9 @@ def _wake_ai_for_group_alarm(title: str, body: str) -> tuple[bool, str]:
             with urllib.request.urlopen(req, timeout=5) as resp:
                 if 200 <= int(resp.status) < 300:
                     return True, f"alertdaemon({url})"
-        except Exception as exc:  # noqa: BLE001 - fall through to direct AI wakeup
-            err_8931 = f"{type(exc).__name__}: {exc}"
-        else:
-            err_8931 = "non-2xx"
-    else:
-        err_8931 = "未配置"
+            err_8931 = f"{url}: non-2xx"
+        except Exception as exc:  # noqa: BLE001 - fall through to next URL or direct AI wakeup
+            err_8931 = f"{url}: {type(exc).__name__}: {exc}"
 
     # alertdaemon 不可达时的直接 AI 唤醒备援（主路 Gemini A → 备援 Claude B/A）
     letter = f"【Mac本机群报警｜自动唤醒排查】\n标题：{title}\n\n{body or title}"

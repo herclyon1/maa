@@ -205,6 +205,15 @@ def skland_session(cfg, state_dir=None) -> dict:
             return {"错误": msg}
 
 
+def kuro_session(cfg) -> dict:
+    """导出库街区凭证（did/token）供手机端 401 自动换新登录；未配置时返回空字典。"""
+    did = str(getattr(cfg, "kurobbs_did", "") or "").strip()
+    tok = str(getattr(cfg, "kurobbs_token", "") or "").strip()
+    if not (did and tok):
+        return {}
+    return {"did": did, "token": tok}
+
+
 def today(state, day: str) -> dict:
     """Today's run count and failure count, from the day's ledger (core.State.read_ledger)."""
     try:

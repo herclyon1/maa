@@ -1155,7 +1155,7 @@ def _part_monthcard_gates_and_misc():
            (p1, ra, ok_old, l_old, m_old.endswith("（已有更晚的登记，这条没改）"), l_new, last(p, "鸣潮"), "登记于" in mc.status(p, today=D)["鸣潮"], last(p2, "终末地"), rej_ok),
            (d0, d6, nt, nb, route_of(nt), uns, mc.due_notice(n, today=D), "鸣潮月卡还剩 0 天" in mc.due_notice(n, today=date(2026, 9, 27))[1], mc.due_notice(n, today=date(2026, 10, 2)),
             mc.status(bc, today=D), mc.apply(bc, {"game": "鸣潮", "left": 2}, today=D)[0], (bc / (mc.FILE + ".bad")).read_text(encoding="utf-8"), len(smc), "monthcard" in commands.REVERSIBLE)),
-          (((True, "明日方舟月卡：最后一次领取 9 月 29 日（还剩 3 天）"), {"最后领取": "2026-09-29", "还剩": 3, "已过期": False}, "明日方舟月卡：最后一次领取 11 月 28 日（还剩 63 天）", "2026-10-25", {"最后领取": "2026-09-01", "还剩": -25, "已过期": True}, "2026-10-25", "2026-10-26", True),
+          (((True, "明日方舟月卡：最后一次领取 9 月 29 日"), {"最后领取": "2026-09-29", "还剩": 3, "已过期": False}, "明日方舟月卡：最后一次领取 11 月 28 日", "2026-10-25", {"最后领取": "2026-09-01", "还剩": -25, "已过期": True}, "2026-10-25", "2026-10-26", True),
            (True, "2026-09-26T02:30:00.123+08:00", True, "2026-09-28", True, "2026-10-28", "2026-11-27", True, "2026-10-24", True),
            (None, None, "💳 月卡快到期", "鸣潮月卡还剩 1 天，最后一次领取是 9月27日，记得续费。\n明日方舟月卡还剩 5 天，最后一次领取是 10月1日，记得续费。", "info", True, None, True, None, {}, False, "{坏", 3, True)))
 

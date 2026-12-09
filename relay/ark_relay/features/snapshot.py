@@ -565,6 +565,54 @@ def _okww_planned_steps() -> list[tuple[str, str]]:
         return []
 
 
+def _maaend_planned_steps(now: "datetime | None" = None) -> list[tuple[str, str]]:
+    """从 MaaEnd 母本 mxu-MaaEnd.json 按实际启用顺序读取当日（含周一/四采集与周常）统一大白话阶段。"""
+    try:
+        from ark_relay.features import sanity_plan  # noqa: PLC0415
+        am = _env_path("ARK_AUTOMAS_DIR")
+        d = master_config_dir(am, sanity_plan.MARKER)
+        if d is None:
+            return []
+        doc = json.loads((d / sanity_plan.MARKER).read_text(encoding="utf-8"))
+        ins = sanity_plan._automas_instance(doc) if isinstance(doc, dict) else None
+        if not isinstance(ins, dict):
+            return []
+        today_wd = (now or datetime.now(tz=SERVER_TZ)).weekday()
+        from ark_relay.core import plan  # noqa: PLC0415
+        maaend_dir = plan.script_dir(am, "MaaEnd") if am else None
+        out: list[tuple[str, str]] = []
+        seen_titles: set[tuple[str, str]] = set()
+        for t in ins.get("tasks") or []:
+            if not isinstance(t, dict) or not t.get("enabled"):
+                continue
+            days = sanity_plan._ticked_days(t, maaend_dir)
+            if days is not None and today_wd not in days:
+                continue
+            name = str(t.get("taskName") or t.get("name") or "").strip()
+            if not name:
+                continue
+            item = _plain_endfield_task(name)
+            if item not in seen_titles:
+                seen_titles.add(item)
+                out.append(item)
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _maa_planned_weekly_annihilation() -> bool:
+    """检查 MAA 母本 scripts.yaml 是否启用了周常剿灭（在日志未打印计划前预先列出）。"""
+    try:
+        am = _env_path("ARK_AUTOMAS_DIR")
+        if not am:
+            return False
+        mf = maa_from_files(am)
+        ann = mf.get("剿灭")
+        return bool(ann and str(ann).strip().lower() not in ("false", "0", "none", "off", "关闭"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _parse_live_step(script: str, log_text: str) -> dict:
     """从当前运行脚本的实时日志里提取统一大白话的「此刻在干」+ 子步骤清单 steps + 进度 + 最新日志时间戳。"""
     text = str(log_text or "")
@@ -586,6 +634,8 @@ def _parse_live_step(script: str, log_text: str) -> dict:
 
     if script == "MAA":
         planned = [m.group(1).strip() for m in _RE_MAA_PLAN.finditer(text)]
+        if _maa_planned_weekly_annihilation() and not any("剿灭" in x or "Annihilation" in x for x in planned):
+            planned.append("剿灭作战")
         stage_m = list(_RE_MAA_STAGE.finditer(text))
         stage, null_cands = "", ""
         if stage_m:
@@ -662,6 +712,7 @@ def _parse_live_step(script: str, log_text: str) -> dict:
         return {"step": step, "step_idx": step_idx, "step_total": len(ordered_raw) or step_total, "step_at": last_ts, "steps": steps}
 
     if script == "MaaEnd":
+        ef_planned = _maaend_planned_steps()
         starts = list(_RE_EF_START.finditer(text))
         dones = list(_RE_EF_DONE.finditer(text))
         if not starts:
@@ -672,8 +723,11 @@ def _parse_live_step(script: str, log_text: str) -> dict:
                 step = "启动登录 · 加载资源"
             else:
                 step = "启动登录"
-            return {"step": step, "step_idx": 0, "step_total": 0, "step_at": last_ts,
-                    "steps": [{"title": "启动登录", "status": "running", "detail": step.replace("启动登录 · ", "") if " · " in step else "", "at": last_ts}]}
+            steps = [{"title": "启动登录", "status": "running", "detail": step.replace("启动登录 · ", "") if " · " in step else "", "at": last_ts}]
+            for pt, pd in ef_planned:
+                if pt != "启动登录":
+                    steps.append({"title": pt, "status": "pending", "detail": pd, "at": 0})
+            return {"step": step, "step_idx": 0, "step_total": len(ef_planned), "step_at": last_ts, "steps": steps}
         done_by_name: dict[str, int] = {}
         for dm in dones:
             dn = _RE_LEAD_EMOJI.sub("", dm.group(1).strip()).strip() or dm.group(1).strip()
@@ -683,6 +737,7 @@ def _parse_live_step(script: str, log_text: str) -> dict:
         cur_done = bool(dones and dones[-1].start() > cur_m.start())
         steps = []
         seen: set[str] = set()
+        seen_plain: set[tuple[str, str]] = set()
         for sm in starts:
             sn = _RE_LEAD_EMOJI.sub("", sm.group(1).strip()).strip() or sm.group(1).strip()
             if sn in seen:
@@ -692,12 +747,16 @@ def _parse_live_step(script: str, log_text: str) -> dict:
             loc_m = list(_RE_EF_LOC.finditer(text[sm.end():seg_end]))
             loc = loc_m[-1].group(1).strip() if loc_m else ""
             t_zh, d_zh = _plain_endfield_task(sn, loc=loc)
+            seen_plain.add((t_zh, d_zh))
             if sn == cur_raw and not cur_done:
                 steps.append({"title": t_zh, "status": "running", "detail": d_zh, "at": last_ts or _line_ts_before(text, sm.start())})
             elif sn in done_by_name:
                 steps.append({"title": t_zh, "status": "done", "detail": d_zh, "at": done_by_name[sn]})
             else:
                 steps.append({"title": t_zh, "status": "done", "detail": d_zh, "at": _line_ts_before(text, sm.start())})
+        for pt, pd in ef_planned:
+            if (pt, pd) not in seen_plain and not any(s["title"] == pt and (not pd or pd in s["detail"]) for s in steps):
+                steps.append({"title": pt, "status": "pending", "detail": pd, "at": 0})
         if cur_done:
             done_raw = _RE_LEAD_EMOJI.sub("", dones[-1].group(1).strip()).strip() or cur_raw
             dz, dd = _plain_endfield_task(done_raw)
@@ -705,10 +764,11 @@ def _parse_live_step(script: str, log_text: str) -> dict:
             step = f"已完成 {done_lbl}，切换下一步"
             idx = len(dones)
         else:
-            cur_item = steps[-1]
+            cur_item = next((s for s in steps if s["status"] == "running"), steps[-1])
             step = f"{cur_item['title']} · {cur_item['detail']}" if cur_item["detail"] else cur_item["title"]
             idx = len(dones) + 1
-        return {"step": step, "step_idx": idx, "step_total": 0, "step_at": last_ts, "steps": steps}
+        total = len(steps) if ef_planned else 0
+        return {"step": step, "step_idx": idx, "step_total": total, "step_at": last_ts, "steps": steps}
 
     if script == "OK-WW":
         stamina = ""

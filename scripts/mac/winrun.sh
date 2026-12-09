@@ -572,9 +572,31 @@ BOOTEOF
   exit 0
 fi
 
+# 同样拦截 --ps / cmd 里的整盘或顶层目录递归搜（12-07 实案：Get-ChildItem D:\ -Recurse）。
+preflight_inline_scan_check() {
+  local text="$1"
+  [ "${ARK_ALLOW_FULL_SCAN:-0}" = "1" ] && return 0
+  grep -q '# winrun: allow-scan' <<<"$text" && return 0
+  local bad=0
+  local root_re='([[:space:]"'"'"'=]|^)[A-Za-z]:[\\/]?([[:space:]"'"'"']|$)|([[:space:]"'"'"'=]|^)[A-Za-z]:[\\/](Windows|Users|Program Files|ProgramData|ark)[\\/]?([[:space:]"'"'"']|$)'
+  if grep -qiE '(^|[^A-Za-z0-9_])(Get-ChildItem|gci|dir|ls)([^A-Za-z0-9_]|$)' <<<"$text" \
+     && grep -qiE '(^|[[:space:]])-Recurse([^A-Za-z0-9_]|$)' <<<"$text" \
+     && grep -qiE "$root_re" <<<"$text"; then
+    bad=1
+  elif grep -qiE '(^|[^A-Za-z0-9_])dir([[:space:]]|$)' <<<"$text" \
+       && grep -qiE '(^|[[:space:]])/s([[:space:]]|$)' <<<"$text" \
+       && grep -qiE "$root_re" <<<"$text"; then
+    bad=1
+  fi
+  [ "$bad" = 0 ] && return 0
+  echo "winrun: 拒绝发送——命令在做远端整盘或顶层目录递归扫描（请按已知路径直读；确需扫描加 # winrun: allow-scan 或 ARK_ALLOW_FULL_SCAN=1）" >&2
+  return 1
+}
+
 MODE="cmd"
 if [ "${1:-}" = "--ps" ]; then MODE="ps"; shift; fi
 CMD="${1:?用法: winrun.sh [--ps|--get] '<命令或路径>'}"
+preflight_inline_scan_check "$CMD" || exit 3
 
 # 每次调用用唯一的远端文件名（同 --py）：共用 winrun.ps1 / winrun.out 时，两个会话同时调用会
 # 互相覆盖；上一轮的僵尸攥着 winrun.out 时旧文件既删不掉、新结果也写不进，读回来的就是上一轮的输出。

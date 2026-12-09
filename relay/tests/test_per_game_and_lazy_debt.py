@@ -374,6 +374,45 @@ def _part_mac_push_group_wakes_ai():
         check("ark_watchdog.push 同步直送 Mac :8931 唤醒 AI（企微 500 仍返回 True）",
               (wd_ok, len(received) - before_wd, received[-1]["game"], received[-1]["class"], received[-1]["hold"]),
               (True, 1, "游戏机看门狗", "fault", True))
+
+        # 4-17 kuro_session 导出 + 4-06 月卡回执不冻结剩余天数 + 4-24 终末地/方舟提前列周常与步骤
+        from ark_relay.features import resources, snapshot as snapmod
+        from ark_relay.features.phone_parts import channel as chmod
+        from datetime import date as _date
+        cfg_k = types.SimpleNamespace(kurobbs_did="d-123", kurobbs_token="t-456")
+        check("resources.kuro_session 导出 did/token 供手机端 401 换新",
+              (resources.kuro_session(cfg_k), resources.kuro_session(types.SimpleNamespace(kurobbs_did="", kurobbs_token=""))),
+              ({"did": "d-123", "token": "t-456"}, {}))
+        mc_line = chmod._line("鸣潮", _date(2026, 12, 20), _date(2026, 12, 9))
+        check("月卡回执只写最后领取日，不冻结「还剩 N 天」",
+              ("最后一次领取 12 月 20 日" in mc_line, "还剩" in mc_line), (True, False))
+        with mock.patch.object(snapmod, "_maaend_planned_steps", lambda now=None: [("启动登录", ""), ("刷体力", "基质"), ("采集", ""), ("领奖励", "")]):
+            ef_live = snapmod._parse_live_step("MaaEnd", "[2026-12-09 09:30:01] 任务开始：启动游戏\n")
+        check("MaaEnd 实时快照按母本预列当日步骤与总数",
+              (ef_live["step_total"], [s["title"] for s in ef_live["steps"]]),
+              (4, ["启动登录", "刷体力", "采集", "领奖励"]))
+        with mock.patch.object(snapmod, "_maa_planned_weekly_annihilation", lambda: True):
+            ak_live = snapmod._parse_live_step("MAA", "2026-12-09 09:00:01 计划执行：开始唤醒\n2026-12-09 09:00:02 计划执行：刷理智\n")
+        check("MAA 启用剿灭时在计划步骤里提前列出周本·剿灭",
+              any(s["title"] == "周本" and s["detail"] == "剿灭" for s in ak_live["steps"]), True)
+
+        # 1-16 winrun.sh / winps.sh 拦截整盘递归扫描 + 1-11 run-one.sh wait-idle --shutdown 参数校验
+        winrun_sh = ROOT / "scripts" / "mac" / "winrun.sh"
+        winps_sh = ROOT / "scripts" / "mac" / "winps.sh"
+        runone_sh = ROOT / "scripts" / "mac" / "run-one.sh"
+        env_dry = dict(os.environ, WINRUN_DRY_RUN="1")
+        b1 = subprocess.run(["bash", str(winrun_sh), "--ps", r"Get-ChildItem D:\ -Filter gui.log -Recurse"],
+                            capture_output=True, text=True, env=env_dry, timeout=10)
+        b2 = subprocess.run(["bash", str(winrun_sh), "dir /s D:\\"],
+                            capture_output=True, text=True, env=env_dry, timeout=10)
+        b3 = subprocess.run(["bash", str(winps_sh), r"Get-ChildItem D:\ark -Recurse"],
+                            capture_output=True, text=True, env=env_dry, timeout=10)
+        b4 = subprocess.run(["bash", str(runone_sh), "wait-idle", "--badflag"],
+                            capture_output=True, text=True, env=env_dry, timeout=10)
+        check("winrun/winps 拦截整盘与顶层递归扫且 run-one 校验 wait-idle 参数",
+              (b1.returncode, b2.returncode, b3.returncode, b4.returncode,
+               "整盘" in b1.stderr, "整盘" in b3.stderr),
+              (3, 3, 3, 2, True, True))
     finally:
         srv.shutdown()
         srv.server_close()

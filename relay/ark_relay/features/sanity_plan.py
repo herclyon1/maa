@@ -187,7 +187,7 @@ def read(automas_dir: "Path | None", when: "datetime | None" = None,
           if t.get("taskName") in SANITY_TASKS and t.get("enabled")]
     if not on:
         return {"tab": "", "line": "", "rewards_set": "", "item": "",
-                "enabled": False, "label": "理智任务全部关闭"}
+                "enabled": False, "label": "刷体力全部关闭"}
     if when is not None:
         resolved = False
         kept, off = [], []
@@ -206,7 +206,7 @@ def read(automas_dir: "Path | None", when: "datetime | None" = None,
                 for t, days in off)
             return {"tab": "", "line": "", "rewards_set": "", "item": "",
                     "enabled": False,
-                    "label": f"理智任务明天（周{_DAYS_ZH[when.weekday()]}）不跑（{why}）"}
+                    "label": f"刷体力明天（周{_DAYS_ZH[when.weekday()]}）不跑（{why}）"}
     each = [_describe(t) for t in on]
     out = dict(each[0])
     out["tasks"] = each

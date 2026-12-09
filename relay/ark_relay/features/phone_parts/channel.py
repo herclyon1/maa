@@ -1627,7 +1627,10 @@ def state_payload(cfg, state_dir: Path) -> dict:
     try:
         from ark_relay.core.ledger import State  # noqa: PLC0415
         from ark_relay.features import resources  # noqa: PLC0415
-        out["密钥"] = {"sk": resources.skland_session(cfg, state_dir=state_dir)}
+        keys_out = {"sk": resources.skland_session(cfg, state_dir=state_dir)}
+        if kuro := resources.kuro_session(cfg):
+            keys_out["kuro"] = kuro
+        out["密钥"] = keys_out
         out["今天"] = resources.today(State(Path(state_dir)), datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
     except Exception:
         log.warning("森空岛会话和今天的统计读不到", exc_info=True)
@@ -2037,10 +2040,10 @@ def _md(d: date) -> str:
 
 
 def _line(game: str, last: date, today: date) -> str:
-    left = (last - today).days
-    if left < 0:
+    # 4-06：回执永久留存，不冻结下单当天算的「还剩 N 天」，免得隔几天和首页实时月卡数打架。
+    if last < today:
         return f"{game}月卡：已过期（最后一次领取是 {_md(last)}）"
-    return f"{game}月卡：最后一次领取 {_md(last)}（还剩 {left} 天）"
+    return f"{game}月卡：最后一次领取 {_md(last)}"
 
 
 def _int(v, lo: int, hi: int) -> "int | None":
