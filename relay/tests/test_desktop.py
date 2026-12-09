@@ -574,6 +574,16 @@ def _part_display_wake():
     fails = [lvl for lvl, m in lv.recs if "叫醒屏幕没成功" in m]
     check("头一次 WARNING，后面 INFO", (fails[:1], set(fails[1:])), ([logging.WARNING], {logging.INFO}))
 
+    print("\n[wakepy 开着、头两次叫醒没成（桌面锁等超时）：照样每 REWAKE_SECONDS 再叫，叫成一次就停]")
+    tries = []
+    ka = dw.KeepAwake(lambda: tries.append(1) or len(tries) >= 3, presenting=lambda: _Mode([]))
+    ka._kick = lambda t: (setattr(ka, "last_wake", t), ka._wake_once())
+    t = 1000.0                     # 单调时钟读数（生产里不会是 0）
+    while t < 1600:
+        ka.step(True, t)
+        t += ka.cap_wait(3600.0, t)
+    check("wakepy 开着也重叫到成为止：共 3 次，之后主循环不再为亮屏醒", (len(tries), ka.active, ka.cap_wait(3600.0, t)), (3, True, 3600.0))
+
     print("\n[物理叫醒在后台线程里做，上一次没叫完不叠]")
     gate, calls = threading.Event(), []
     ka = dw.KeepAwake(lambda: calls.append(1) or gate.wait(2.0), presenting=_no_wakepy)

@@ -938,7 +938,8 @@ class KeepAwake:
 
     - 刚开始跑：开 wakepy 防息屏，再物理叫醒一次屏幕。屏幕关着时终末地官方启动器不显示窗口，
       AUTO-MAS 等不到就算开游戏失败（10-16 13:21、13:23 两次就是这样）；
-    - 跑着、wakepy 开着：什么都不做；wakepy 开不了：每 REWAKE_SECONDS 叫醒一次，cap_wait 让主循环按时醒；
+    - 跑着、wakepy 开着、这一轮已经叫醒过：什么都不做；wakepy 开不了，或这一轮还没叫醒成（wakepy 只防息屏，
+      点不亮已经熄掉的屏）：每 REWAKE_SECONDS 叫醒一次，cap_wait 让主循环按时醒；
     - 不跑了：释放 wakepy，交回系统电源计划。
     物理叫醒放在一次性的后台线程里：要等桌面排他锁、可能冷启 pwsh，不能卡住主循环。
     """
@@ -949,6 +950,7 @@ class KeepAwake:
         self.running = False          # 上一次 step 时有没有脚本在跑
         self.last_wake = None         # 上一次物理叫醒的时刻（time.monotonic）
         self.warned = False           # 这一轮跑脚本里叫醒失败已经报过群
+        self.woke = False             # 这一轮跑脚本里叫醒成功过（后台线程写）
         self.thread = None            # 正在叫醒屏幕的后台线程
 
     @classmethod
@@ -963,6 +965,11 @@ class KeepAwake:
     def active(self) -> bool:
         return self._mode is not None and bool(getattr(self._mode, "active", False))
 
+    @property
+    def _steady(self) -> bool:
+        """屏幕亮着且有 wakepy 撑着：不用再叫。"""
+        return self.woke and self.active
+
     def step(self, running: bool, now: float) -> None:
         """按这次醒来时有没有脚本在跑，开/放 wakepy、叫醒屏幕。now 是 time.monotonic()。"""
         if not running:
@@ -971,15 +978,15 @@ class KeepAwake:
                 self.release()
             return
         if not self.running:
-            self.running, self.last_wake, self.warned = True, None, False
+            self.running, self.last_wake, self.warned, self.woke = True, None, False, False
             self._hold()
             self._kick(now)
-        elif not self.active and now - (self.last_wake or now) >= REWAKE_SECONDS:
+        elif not self._steady and now - (self.last_wake or now) >= REWAKE_SECONDS:
             self._kick(now)
 
     def cap_wait(self, wait_s: float, now: float) -> float:
-        """wakepy 没开着又在跑：主循环最晚在下一次该叫醒屏幕时醒来。"""
-        if not self.running or self.active or self.last_wake is None:
+        """在跑又还没稳住（wakepy 没开着或还没叫醒成）：主循环最晚在下一次该叫醒屏幕时醒来。"""
+        if not self.running or self._steady or self.last_wake is None:
             return wait_s
         return min(wait_s, max(1.0, self.last_wake + REWAKE_SECONDS - now))
 
@@ -1026,6 +1033,7 @@ class KeepAwake:
         except Exception:  # noqa: BLE001
             ok, broke = False, True
         if ok:
+            self.woke = True
             _dw_log.info("有脚本在跑：已叫醒屏幕")
             return
         self.warned = True
