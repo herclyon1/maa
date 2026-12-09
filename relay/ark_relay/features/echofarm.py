@@ -663,8 +663,12 @@ def start(cfg, boss: int, until_hhmm: str, name: str = "",
     # with less HP to chew through (user, 2026-11-19 17:16: 「能选等级的，就选80级」).
     # So both kinds farm at FARM_LEVEL; only the daily's reward claim
     # (weeklyboss.py) stays at its MAX_LEVEL 90, where the level sets the reward tier.
-    from ark_relay.features.weeklyboss import WEEKLY, WEEKLY_BOSSES  # noqa: PLC0415
-    top = WEEKLY_BOSSES if weekly else BOSSES
+    from ark_relay.core.wuwa_tables import wuwa_boss as _wb  # noqa: PLC0415
+    from ark_relay.features.weeklyboss import WEEKLY  # noqa: PLC0415
+    okww_dir = getattr(cfg, "okww_dir", None) or os.environ.get("ARK_OKWW_DIR")
+    automas_dir = getattr(cfg, "automas_dir", None)
+    top = (_wb.total_weekly_count(okww_dir=okww_dir, automas_dir=automas_dir) if weekly
+           else _wb.total_boss_count(okww_dir=okww_dir, automas_dir=automas_dir))
     if not 1 <= boss <= top:
         return False, f"「第几个」超出范围：{boss}（OK-WW 的列表只有 1 到 {top}）"
     until = resolve_until(until_hhmm, sent or now)

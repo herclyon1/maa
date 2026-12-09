@@ -1,0 +1,354 @@
+"""按单游戏/单队列粒度改配与清扫旧设计一刀切毛病的回归测试（12-09）。"""
+from __future__ import annotations
+
+# ruff: noqa: E402, PLC0415
+import http.server
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+import types
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _parts import check, run_parts, tmpdir
+
+RELAY = Path(__file__).resolve().parents[1]
+ROOT = RELAY.parent
+sys.path.insert(0, str(RELAY))
+
+from ark_relay.core import config, engine as engmod, texts, winproc
+from ark_relay.core.config import Config, RunRecord, SERVER_TZ
+from ark_relay.core.ledger import State
+from ark_relay.features import activity, commands as C, echofarm, essence, gameupdate, handle, modes, phone, selfupdate_idle as si
+
+
+class _Notes:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, title, body, *, alert=False):
+        self.sent.append((title, body, alert))
+        return []
+
+
+class _FakeHb:
+    def cos_beat(self):
+        pass
+
+    def watch(self):
+        pass
+
+
+def _snap_morning(maa_st: str, okww_st: str, maaend_st: str, *, mode: str = "AutoProxy", qname: str = "早班") -> dict:
+    """真实 Win11 早班 runtime-snapshot 结构（2026-12-09 09:12/09:13 CST 实录同构）。"""
+    return {
+        "tasks": [{
+            "mode": mode,
+            "task": {
+                "info": {"name": qname, "mode": mode, "status": "running", "trigger": "timed"},
+                "scripts": {
+                    "order": [{"uid": "u-maa"}, {"uid": "u-okww"}, {"uid": "u-ef"}],
+                    "data": {
+                        "u-maa": {"info": {"script_type": "MAA", "name": "MAA", "status": maa_st}},
+                        "u-okww": {"info": {"script_type": "Okww", "name": "OK-WW", "status": okww_st}},
+                        "u-ef": {"info": {"script_type": "MaaEnd", "name": "MaaEnd", "status": maaend_st}},
+                    },
+                },
+            },
+        }]
+    }
+
+
+def _part_per_game_phone_queue():
+    """真实早班回放：MAA 在跑时改鸣潮/终末地/晚班立即生效，不撞车且零跨游戏队头阻塞；MAA 跑完立即排空 MAA 队列。"""
+    sd = tmpdir()
+    cfg = Config()
+    cfg.state_dir = sd
+    eng = engmod.Engine(cfg, source=types.SimpleNamespace(fetch=lambda s: []), state=State(sd), notifier=_Notes())
+    snap_box = [_snap_morning("运行", "等待", "等待")]
+    proc_alive = [set()]  # set of active exe names
+    okww_alive = [False]
+
+    def fake_any_running(procs):
+        hit = [p for p in procs if p in proc_alive[0]]
+        return (winproc.ProcState.ALIVE, hit) if hit else (winproc.ProcState.GONE, [])
+
+    applied: list[tuple[str, dict]] = []
+    locked_once = [False]
+
+    def fake_apply(body):
+        if locked_once[0]:
+            locked_once[0] = False
+            return False, "调度程序没有接受这次修改：RuntimeError: 脚本 c5e96ddc 正在运行, 无法更新配置项"
+        applied.append((body["action"], dict(body)))
+        return True, f"已改 {body['action']}"
+
+    pushed: list[str] = []
+    notes = _Notes()
+    pusher = phone.StatePusher(lambda w: pushed.append(w) or True)
+
+    with mock.patch.object(config, "IS_WINDOWS", True), \
+         mock.patch.object(engmod, "_automas_snapshot", lambda: snap_box[0]), \
+         mock.patch.object(winproc, "any_running", fake_any_running), \
+         mock.patch.object(engmod, "_okww_up", lambda: okww_alive[0]), \
+         mock.patch.object(C, "apply_command", fake_apply):
+        cmd_fn = phone._make_phone_cmd(eng, notes, logging.getLogger("ark.test_pg"), _FakeHb(), pusher, sd)
+
+        # 1. MAA 正在跑，OK-WW 与 MaaEnd 处于「等待」：
+        #    target_busy 必须只判 MAA 忙、鸣潮/终末地/晚班全闲！
+        check("早班 MAA 运行中时单游戏/单队列判忙精确度",
+              (eng.target_busy(("script", "MAA")),
+               eng.target_busy(("script", "OK-WW")),
+               eng.target_busy(("script", "MaaEnd")),
+               eng.target_busy(("queue", "早班")),
+               eng.target_busy(("queue", "晚班"))),
+              (True, False, False, True, False))
+
+        # 2. 用户 10:07 原场景：MAA 运行中改鸣潮刷「无音区」→ 必须立即执行，绝不排队！
+        now_ts = int(time.time())
+        cmd_fn({"action": "set_master", "game": "OK-WW", "path": "DailyTask.json/Which to Farm",
+                "value": "Tacet Suppression", "confirmed": True,
+                "_meta": {"sent": now_ts, "cmd_id": "c-wuwa-1"}})
+        check("MAA 运行中改鸣潮立刻落盘不排队",
+              ([a for a, _ in applied], len(phone.CmdQueue(sd)), [r.get("queued", False) for r in modes.receipts(sd)]),
+              (["set_master"], 0, [False]))
+
+        # 3. 接着改 MAA 关卡 → MAA 正在跑，应入队且回执明确写「等明日方舟跑完执行」
+        applied.clear()
+        cmd_fn({"action": "set_stage", "value": "1-7", "confirmed": True,
+                "_meta": {"sent": now_ts + 1, "cmd_id": "c-maa-1"}})
+        q_rcpt = modes.receipts(sd)[-1]
+        check("MAA 运行中改方舟关卡入队并标注等明日方舟",
+              (applied, len(phone.CmdQueue(sd)), q_rcpt.get("queued"), q_rcpt.get("text")),
+              ([], 1, True, "排队中，等明日方舟跑完执行"))
+
+        # 4. 关键：MAA 指令已在队头排队，此时再改终末地等待秒数与跳过晚班 → 绝不被 MAA 队头阻塞，立刻生效！
+        cmd_fn({"action": "set_wait_time", "value": 120, "confirmed": True,
+                "_meta": {"sent": now_ts + 2, "cmd_id": "c-ef-1"}})
+        cmd_fn({"action": "skip_today", "queue": "晚班",
+                "_meta": {"sent": now_ts + 3, "cmd_id": "c-skip-1"}})
+        check("MAA 排队中不阻塞终末地与晚班跳过（零跨游戏队头阻塞）",
+              ([a for a, _ in applied], len(phone.CmdQueue(sd))),
+              (["set_wait_time", "skip_today"], 1))
+
+        # 5. MAA 跑完、OK-WW 开始跑（09:13 实况）：drain() 立刻排空 MAA 的排队指令，绝不等整班跑完！
+        snap_box[0] = _snap_morning("完成", "运行", "等待")
+        applied.clear()
+        drained_1 = cmd_fn.drain()
+        check("MAA 刚跑完（OK-WW 在跑）立刻排空 MAA 排队改配",
+              (drained_1, [a for a, _ in applied], len(phone.CmdQueue(sd))),
+              (1, ["set_stage"], 0))
+
+        # 6. OK-WW 正在跑时连发两条鸣潮改配 → 保序入队；再发一条 MAA 改配 → 立刻执行
+        applied.clear()
+        cmd_fn({"action": "set_master", "game": "OK-WW", "path": "DailyTask.json/Which to Farm",
+                "value": "Tacet Suppression", "confirmed": True, "_meta": {"sent": now_ts + 4, "cmd_id": "c-ww-a"}})
+        cmd_fn({"action": "weekly_boss", "index": 3, "_meta": {"sent": now_ts + 5, "cmd_id": "c-ww-b"}})
+        cmd_fn({"action": "set_medicine", "value": 2, "confirmed": True, "_meta": {"sent": now_ts + 6, "cmd_id": "c-maa-2"}})
+        check("OK-WW 在跑时鸣潮两条保序入队、已跑完的 MAA 改配立刻生效",
+              ([a for a, _ in applied], len(phone.CmdQueue(sd)), modes.receipts(sd)[-2].get("text")),
+              (["set_medicine"], 2, "排队中，等鸣潮跑完执行"))
+
+        # 7. OK-WW 跑完、MaaEnd 开始跑：drain() 立刻按 FIFO 顺序执行两条鸣潮指令，不等 MaaEnd 结束！
+        snap_box[0] = _snap_morning("完成", "完成", "运行")
+        applied.clear()
+        drained_2 = cmd_fn.drain()
+        check("OK-WW 跑完（MaaEnd 在跑）立刻按 FIFO 排空两条鸣潮指令",
+              (drained_2, [a for a, _ in applied], len(phone.CmdQueue(sd))),
+              (2, ["set_master", "weekly_boss"], 0))
+
+        # 8. 毫秒级 TOCTOU 边界竞态：刚判空闲但发 API 时 AUTO-MAS 恰好锁定脚本 → 无缝转排队而非报错进群
+        applied.clear()
+        notes.sent.clear()
+        locked_once[0] = True
+        cmd_fn({"action": "set_stage", "value": "DS-2", "confirmed": True,
+                "_meta": {"sent": now_ts + 7, "cmd_id": "c-race-1"}})
+        check("并发边界撞锁自动转排队不误报群错",
+              (notes.sent, len(phone.CmdQueue(sd)), modes.receipts(sd)[-1].get("queued")),
+              ([], 1, True))
+        # 清掉队列后测独立进程：snapshot 空但 OK-WW 刷声骸进程在跑 → 必须拦鸣潮不拦方舟
+        cmd_fn.drain()
+        snap_box[0] = {"tasks": []}
+        okww_alive[0] = True
+        check("独立 OK-WW 刷声骸时仅拦鸣潮、放行方舟与终末地",
+              (eng.target_busy(("script", "OK-WW")),
+               eng.target_busy(("script", "MAA")),
+               eng.target_busy(("script", "MaaEnd"))),
+              (True, False, False))
+
+        # 9. ScriptConfig 打开仅拦对应脚本，不影响 _script_unfinished 判别其他游戏
+        snap_sc = {"tasks": [{"mode": "ScriptConfig", "task": {
+            "info": {"name": "设置脚本", "mode": "ScriptConfig", "status": "running"},
+            "scripts": {"order": [{"uid": "s1"}], "data": {"s1": {"info": {"script_type": "Okww", "name": "OK-WW", "status": "运行"}}}},
+        }}]}
+        check("ScriptConfig 仅拦目标脚本且不误导 _script_unfinished",
+              (engmod._script_actively_running(snap_sc, "OK-WW"),
+               engmod._script_actively_running(snap_sc, "MAA"),
+               engmod._script_unfinished(snap_sc, "MAA")),
+              (True, False, False))
+
+
+def _part_modes_missed_selfupdate_and_pending():
+    """验证跨队列跳过/调试到期、独立 OK-WW 不压晚班漏跑、开机补做不饿死、双模式 _pending 防覆写与队列后更新按游戏记。"""
+    sd = tmpdir()
+    cfg = Config()
+    cfg.state_dir = sd
+    notes = _Notes()
+    eng = engmod.Engine(cfg, source=types.SimpleNamespace(fetch=lambda s: []), state=State(sd), notifier=notes)
+
+    # 1. _observe_modes: 即使脚本在跑，debug_mode 到期清理照常执行
+    past = (datetime.now(tz=SERVER_TZ) - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M")
+    eng.state.store.set("modes", "debug_until", past)
+    eng._scripts_running = lambda: True
+    eng._observe_modes()
+    check("脚本运行中调试模式到期仍正常释放", modes.debug_active(sd), False)
+
+    # 2. selfupdate_idle: 离下一班 <30 分钟 / 留机锁 / 别的游戏在跑时，OK-WW 补丁不被饿死
+    si._deferred.clear()
+    ran: list[str] = []
+    eng_s = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(state_dir=sd, automas_dir=None),
+        _scripts_running=lambda: True,
+        _shutdown_issued=False,
+        target_busy=lambda sc: sc == ("script", "MaaEnd"),
+    )
+    si.defer("OK-WW 补丁", lambda: ran.append("okww"), scope=("script", "OK-WW"))
+    si.defer("终末地开游戏方式", lambda: ran.append("ef"), scope=("script", "MaaEnd"))
+    si._drain_deferred(eng_s, datetime(2026, 12, 9, 8, 50, tzinfo=SERVER_TZ))
+    check("MaaEnd 在跑且距早班<30分时 OK-WW 补丁立刻执行、终末地继续等",
+          (ran, [n for n, _ in si._deferred]), (["okww"], ["终末地开游戏方式"]))
+    si._deferred.clear()
+
+    # 3. _pending 双模式不覆写：MAA 剿灭失败 + MAA 日常失败同时保留且重启恢复不丢
+    t0 = datetime(2026, 12, 9, 9, 1, tzinfo=SERVER_TZ)
+    r_ann = RunRecord(run_id="r-ann", script="MAA", user="arknights", ok=False, started=t0,
+                      finished=t0 + timedelta(minutes=2), failed_tasks=["剿灭作战"],
+                      raw={"task_info": "剿灭作战", "annihilation": True})
+    r_day = RunRecord(run_id="r-day", script="MAA", user="arknights", ok=False, started=t0 + timedelta(minutes=3),
+                      finished=t0 + timedelta(minutes=5), failed_tasks=["理智作战"],
+                      raw={"task_info": "理智作战"})
+    with mock.patch.object(handle, "_archive_evidence", lambda *a: None), \
+         mock.patch.object(handle, "_ship_evidence", lambda *a: ""):
+        handle._hold_for_retry(eng, r_ann, ("MAA", "arknights"))
+        handle._hold_for_retry(eng, r_day, ("MAA", "arknights"))
+    ids_held = sorted(r.run_id for r in eng._pending.values())
+    eng2 = engmod.Engine(cfg, source=types.SimpleNamespace(fetch=lambda s: []), state=State(sd), notifier=_Notes())
+    eng2._restore_pending()
+    ids_restored = sorted(r.run_id for r in eng2._pending.values())
+    check("MAA 剿灭失败不被后续日常失败覆写且持久化恢复完整",
+          (ids_held, ids_restored), (["r-ann", "r-day"], ["r-ann", "r-day"]))
+
+    # 4. _maybe_deferred_update: 一款游戏更新后不封杀当天第二款，且断电前/调试模式拦截
+    eng_u = engmod.Engine(cfg, source=types.SimpleNamespace(fetch=lambda s: []), state=State(sd), notifier=_Notes())
+    eng_u._scripts_running = lambda: False
+    eng_u._unfinished_queues = lambda n, e: []
+    eng_u.state.read_ledger = lambda d: [{"script": "MAA"}]
+    ran_gu: list[list[str]] = []
+    pend_box = [["终末地"]]
+
+    def fake_run_deferred(c, now=None, dispatch=None):
+        ran_gu.append(list(pend_box[0]))
+        return [], [], []
+
+    with mock.patch.object(gameupdate, "pending", lambda sd_: list(pend_box[0])), \
+         mock.patch.object(gameupdate, "skips", lambda sd_: []), \
+         mock.patch.object(gameupdate, "run_deferred", fake_run_deferred), \
+         mock.patch.object(modes, "debug_active", lambda sd_, now=None: False):
+        eng_u._maybe_deferred_update()
+        if eng_u._gu_thread:
+            eng_u._gu_thread.join(timeout=3)
+        pend_box[0] = ["明日方舟"]
+        eng_u._maybe_deferred_update()
+        if eng_u._gu_thread:
+            eng_u._gu_thread.join(timeout=3)
+    check("队列后更新按游戏粒度计数不跨游戏封杀", ran_gu, [["终末地"], ["明日方舟"]])
+
+    # 5. echofarm 动态读取周本数量上限（OK-WW 升级到 10 个周本不硬拒绝）
+    ok_root = tmpdir()
+    src_dir = ok_root / "data" / "apps" / "ok-ww" / "working" / "src" / "task"
+    cfg_dir = ok_root / "data" / "apps" / "ok-ww" / "working" / "configs"
+    src_dir.mkdir(parents=True)
+    cfg_dir.mkdir(parents=True)
+    (src_dir / "FarmEchoTask.py").write_text("total_weekly_number = 10\ntotal_boss_number = 22\n", encoding="utf-8")
+    (cfg_dir / "FarmEchoTask.json").write_text("{}", encoding="utf-8")
+    cfg_ef = Config()
+    cfg_ef.state_dir = tmpdir()
+    cfg_ef.okww_dir = ok_root
+    # 用已过时刻测，确认通过了 1..10 范围校验（报错是结束时刻或过期，而非「超出范围」）
+    ok_b, msg_b = echofarm.start(cfg_ef, 10, "bad-time", "周本10", weekly=True)
+    check("echofarm 动态识别 OK-WW 第 10 个周本不按旧常量 9 拒绝",
+          (ok_b, "超出范围" in msg_b, "结束时刻" in msg_b), (False, False, True))
+
+    # 6. activity.maybe_run 在调试模式下等待不抢桌面
+    sd_a = tmpdir()
+    cfg_a = Config()
+    cfg_a.state_dir = sd_a
+    eng_a = engmod.Engine(cfg_a, source=types.SimpleNamespace(fetch=lambda s: []), state=State(sd_a), notifier=_Notes())
+    eng_a._scripts_running = lambda: False
+    eng_a._unfinished_queues = lambda n, e: []
+    now_a = datetime(2026, 12, 9, 21, 35, tzinfo=SERVER_TZ)
+    activity._write(sd_a, "2026-12-09", {"due": (now_a - timedelta(minutes=1)).isoformat(), "result": "booked"})
+    modes.set_debug(sd_a, 1, False, now=now_a)
+    check("鸣潮活跃晚班补在调试模式开着时不强行开跑", activity.maybe_run(eng_a, now_a), False)
+
+
+def _part_mac_push_group_wakes_ai():
+    """scripts/mac/push.py --group 实测强制 POST 本机 alertdaemon（hold=False），企微失败不倒垃圾给 Server酱，日报不唤 AI。"""
+    received: list[dict] = []
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body_raw = self.rfile.read(n).decode("utf-8")
+            if self.path == "/wecom-fail":
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b'{"errcode":500,"errmsg":"fail"}')
+                return
+            received.append(json.loads(body_raw))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        push_py = ROOT / "scripts" / "mac" / "push.py"
+        # 用立即返回 500 的本地桩测 WECOM_BOT_URL：AI 唤醒成功即返 0 且不回退 Server酱
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(tmpdir()),
+            "ARK_ALERT_PUSH_URL": f"http://127.0.0.1:{port}/alert",
+        }
+        fake_env_dir = Path(env["HOME"]) / ".config" / "ark"
+        fake_env_dir.mkdir(parents=True)
+        (fake_env_dir / "push.env").write_text(f"WECOM_BOT_URL=http://127.0.0.1:{port}/wecom-fail\n", encoding="utf-8")
+        r1 = subprocess.run([sys.executable, str(push_py), "--group", "⚠️ Mac磁盘空间吃紧", "-"],
+                            input="剩余 8GiB", text=True, capture_output=True, env=env, timeout=15)
+        r2 = subprocess.run([sys.executable, str(push_py), "--group", "每日日报 12-09", "-"],
+                            input="今日全绿", text=True, capture_output=True, env=env, timeout=15)
+        check("push.py --group 群报警必先唤醒 AI（hold=False）且日报不误唤",
+              (r1.returncode, len(received), received[0]["title"], received[0]["hold"], received[0]["game"], r2.returncode),
+              (0, 1, "⚠️ Mac磁盘空间吃紧", False, "Mac本机", 1))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    run_parts([
+        _part_per_game_phone_queue,
+        _part_modes_missed_selfupdate_and_pending,
+        _part_mac_push_group_wakes_ai,
+    ])

@@ -69,13 +69,68 @@ def started_before(eng, now: datetime | None = None) -> bool:
     return seen is not None and abs((seen - booted).total_seconds()) <= shutdown.BOOT_SLACK_S
 
 
-def defer(name: str, fn) -> None:
-    """开机步骤赶上在忙：闲下来那一下再做。"""
+def why_not_step(eng, scope: "tuple[str, str] | None" = None, now: datetime | None = None) -> str:
+    """开机补做步骤能不能跑（与整机换版重启解耦）：仅看该步骤自己的目标作用域是否在跑，
+    绝不因离下一班不足 30 分钟、调试模式、留机锁或别的游戏在跑而饿死 OK-WW 补丁/关卡门。"""
+    if scope is None:
+        return why_not_now(eng, now)
+    tb = getattr(eng, "target_busy", None)
+    sr = getattr(eng, "_scripts_running", None)
+    if not callable(tb) and not callable(sr):
+        return why_not_now(eng, now)
+    from ark_relay.features import errwatch, hardlock  # noqa: PLC0415
+    cfg = getattr(eng, "cfg", None)
+    sd = getattr(cfg, "state_dir", None)
+    if getattr(eng, "_shutdown_issued", False):
+        return "关机倒计时在走"
+    if errwatch.going_down():
+        return "中继正在停"
+    if sd is not None and hardlock.active(sd):
+        return "硬锁开着"
+    busy_now = bool(tb(scope)) if (scope[0] != "all" and callable(tb)) else bool(sr()) if callable(sr) else False
+    if busy_now:
+        return f"{scope[1]} 正在跑" if scope[1] else "有脚本在跑"
+    return ""
+
+
+def defer(name: str, fn, *, scope: "tuple[str, str] | None" = None) -> None:
+    """开机步骤赶上在忙：对应目标空闲时立即补做。"""
+    if scope is not None:
+        try:
+            fn._step_scope = scope
+        except (AttributeError, TypeError):
+            pass
     _deferred.append((name, fn))
 
 
+def _drain_deferred(eng, now: datetime | None = None) -> None:
+    """逐项按各自作用域放行已就绪的挪后开机步骤，不因整机自更新条件未满或别的游戏在跑而饿死。"""
+    if not _deferred:
+        return
+    kept = []
+    while _deferred:
+        name, fn = _deferred.pop(0)
+        scope = getattr(fn, "_step_scope", None)
+        try:
+            step_why = why_not_step(eng, scope, now)
+        except Exception:  # noqa: BLE001 - 判不出按忙留着下次
+            kept.append((name, fn))
+            continue
+        if step_why:
+            kept.append((name, fn))
+            continue
+        log.info("目标已空闲，补做开机时挪后的「%s」", name)
+        try:
+            fn()
+        except Exception:  # noqa: BLE001 - 一步出错不挡后面
+            log.exception("补做开机步骤「%s」出错", name)
+    if kept:
+        _deferred[:0] = kept
+
+
 def maybe(eng, now: datetime | None = None) -> bool:
-    """闲下来那一下：先补做挪后的开机步骤，再问 COS 有没有新版、有就换上。True = 已排好重启，主循环该退出了。"""
+    """闲下来那一下：先按各自作用域补做挪后的开机步骤，再在整机全闲时问 COS 有没有新版、有就换上。True = 已排好重启，主循环该退出了。"""
+    _drain_deferred(eng, now)
     try:
         why = why_not_now(eng, now)
     except Exception:  # noqa: BLE001 - 判不出闲不闲就按忙算
@@ -85,13 +140,6 @@ def maybe(eng, now: datetime | None = None) -> bool:
     edge, _was_busy[0] = _was_busy[0] and not why, bool(why)
     if why:
         return False
-    while _deferred:
-        name, fn = _deferred.pop(0)
-        log.info("机器闲下来了，补做开机时挪后的「%s」", name)
-        try:
-            fn()
-        except Exception:  # noqa: BLE001 - 一步出错不挡后面
-            log.exception("补做开机步骤「%s」出错", name)
     apply = getattr(eng, "_apply_update", None)
     return bool(edge and apply is not None and apply())
 

@@ -64,6 +64,8 @@ def forget_scripts_cache() -> None:
 
 _RUNTIME_PATH = "/api/dispatch/runtime-snapshot"   # the only confirmed GET endpoint
 _SNAPSHOT_DONE = {"完成", "异常", "失败", "跳过", "中止", "取消"}
+# 队列里尚未轮到的脚本处于等待态：与 _SNAPSHOT_DONE 不同（仍属未完成），但此刻并未在跑、未锁配置
+_SNAPSHOT_WAITING = {"等待", "未开始"}
 _TASK_DONE = {"success", "error", "cancelled"}
 # Consecutive runtime-snapshot timeouts count as "busy" only up to this cap (covers
 # transient event-loop blocks like MaaEnd's 10 s startup setup on 2026-11-23 without
@@ -125,6 +127,8 @@ def _script_unfinished(snap, name: str) -> bool:
     has to wait for that script's own retries, not for the rest of the queue.
     """
     for task in (snap or {}).get("tasks") or []:
+        if str((task or {}).get("mode") or "") == "ScriptConfig":
+            continue    # 打开「设置脚本」窗不是脚本在跑，不阻其他游戏失败结算
         info = _task_items(task)
         if not info:
             if _task_unfinished(task):
@@ -134,6 +138,71 @@ def _script_unfinished(snap, name: str) -> bool:
                and str(item.get("status") or "") not in _SNAPSHOT_DONE for item in info):
             return True
     return False
+
+
+def _item_matches_script(item: dict, target: str) -> bool:
+    """判断 runtime-snapshot 的单个脚本项是否对应规范脚本名 `target`（MAA / OK-WW / MaaEnd）。"""
+    for field in ("name", "script_type"):
+        raw = str(item.get(field) or "").strip()
+        if not raw:
+            continue
+        if (config.canon_script(raw) or raw).lower() == target.lower():
+            return True
+    return False
+
+
+def _script_actively_running(snap, name: str) -> bool:
+    """判断单款脚本 `name` 此刻是否正在执行（或正开着对应脚本的「设置脚本」）。
+
+    与 `_script_unfinished` 的核心区别：队列里还没轮到的「等待」脚本不算正在执行，
+    AUTO-MAS 尚未锁定它的配置也尚未拷贝它的母本，允许立即落盘改配并在本趟轮到时直接生效。
+    """
+    target = config.canon_script(name) or (name or "").strip()
+    if not target:
+        return _judge_snapshot(snap)
+    for task in (snap or {}).get("tasks") or []:
+        if not _task_unfinished(task):
+            continue
+        info = _task_items(task)
+        if not info:
+            # 刚派发还没填出脚本列表，或未附脚本列表的设置会话：保守按在跑算
+            return True
+        if str((task or {}).get("mode") or "") == "ScriptConfig":
+            if any(_item_matches_script(item, target) for item in info):
+                return True
+            continue
+        for item in info:
+            if not _item_matches_script(item, target):
+                continue
+            status = str(item.get("status") or "").strip()
+            if status not in _SNAPSHOT_DONE and status not in _SNAPSHOT_WAITING:
+                return True
+    return False
+
+
+def _queue_actively_running(snap, queue_name: str) -> bool:
+    """判断指定调度队列（如「早班」「晚班」）此刻是否在 AUTO-MAS 里未结束。"""
+    want = config.canonical(queue_name)
+    for task in (snap or {}).get("tasks") or []:
+        if not _task_unfinished(task):
+            continue
+        top = ((task or {}).get("task") or {}).get("info") if isinstance(task, dict) else None
+        tname = config.canonical(str((top or {}).get("name") or ""))
+        if not tname or tname == want:
+            return True
+    return False
+
+
+def _script_proc_running(name: str) -> bool:
+    """按单款脚本检查其本机进程是否在跑（进程表读不到保守返 True；OK-WW 另核 python 命令行）。"""
+    target = config.canon_script(name)
+    procs = config.SCRIPT_PROC_EVIDENCE.get(target)
+    if procs is None:
+        return Engine._scripts_running()
+    state, _matched = winproc.any_running(procs)
+    if state is winproc.ProcState.UNKNOWN or state is winproc.ProcState.ALIVE:
+        return True
+    return _okww_up() if target == "OK-WW" else False
 
 
 def _automas_snapshot():
@@ -362,38 +431,37 @@ class Engine:
         queue it targets comes due, and a mode change should announce itself
         once in the log rather than being discovered from what did not happen.
         """
-        # Skip mode edits AUTO-MAS's queue config. While a script runs AUTO-MAS's
-        # in-memory copy overwrites such an edit, so it waits for the next tick
-        # with nothing running. (Even then AUTO-MAS can ignore a file edit, which
-        # is why queues.apply goes through the backend API whenever it answers.)
-        if self._scripts_running():
-            return
+        # 仅拦住当前正在跑的那个队列（例如早班在跑时不改早班，但允许立刻跳过/恢复晚班）；
+        # 调试模式到期只改中继 state.json，从不受任何脚本运行阻塞。
+        skip_allowed = config.IS_WINDOWS or not self._scripts_running()
         fresh = False
-        try:
-            for msg in modes.process_skip(self.state.dir, self.cfg.automas_dir):
-                log.info("⏭️ %s", msg)
-                # A persistent failure (queue renamed while a restore marker is
-                # pending) returns the identical message on every tick: one push
-                # per message per process.
-                if msg not in self._mode_notified:
-                    self._mode_notified.add(msg)
-                    fresh = True
-                    if not skip_failed(self.state.dir, msg):
-                        self.notifier.send(texts.SKIP_MODE, msg)     # an acknowledgement: log route
-                    elif errs := self.notifier.send(SKIP_FAILED, msg, alert=True):
-                        # Not out: errwatch pushes this line (kept on disk until the
-                        # group takes it), and a failure said again next tick is pushed again.
-                        self._mode_notified.discard(msg)
-                        log.warning("%s：%s（报警没推出去：%s）", SKIP_FAILED, msg, "；".join(errs))
-        except StateCorruptError as exc:
-            log.error("跳过模式读取状态库失败（%s），本轮暂不改动队列", exc)
-        except Exception:
-            log.exception("跳过模式处理出错")
-        if fresh and self._push_state is not None:
+        if skip_allowed:
             try:
-                self._push_state("跳过队列")
+                q_busy = (lambda q: self.target_busy(("queue", q))) if config.IS_WINDOWS else None
+                for msg in modes.process_skip(self.state.dir, self.cfg.automas_dir, queue_busy=q_busy):
+                    log.info("⏭️ %s", msg)
+                    # A persistent failure (queue renamed while a restore marker is
+                    # pending) returns the identical message on every tick: one push
+                    # per message per process.
+                    if msg not in self._mode_notified:
+                        self._mode_notified.add(msg)
+                        fresh = True
+                        if not skip_failed(self.state.dir, msg):
+                            self.notifier.send(texts.SKIP_MODE, msg)     # an acknowledgement: log route
+                        elif errs := self.notifier.send(SKIP_FAILED, msg, alert=True):
+                            # Not out: errwatch pushes this line (kept on disk until the
+                            # group takes it), and a failure said again next tick is pushed again.
+                            self._mode_notified.discard(msg)
+                            log.warning("%s：%s（报警没推出去：%s）", SKIP_FAILED, msg, "；".join(errs))
+            except StateCorruptError as exc:
+                log.error("跳过模式读取状态库失败（%s），本轮暂不改动队列", exc)
             except Exception:
-                log.exception("跳过队列后状态没能上报到手机")
+                log.exception("跳过模式处理出错")
+            if fresh and self._push_state is not None:
+                try:
+                    self._push_state("跳过队列")
+                except Exception:
+                    log.exception("跳过队列后状态没能上报到手机")
         try:
             if expired_until := modes.expire_debug_if_due(self.state.dir):
                 log.info("🔧 调试模式（至 %s）已到期，释放被吞的关机机会，本轮重新判关机", expired_until)
@@ -452,7 +520,8 @@ class Engine:
                 got = item if isinstance(item, dict) else {}
                 dropped.append(" ".join(str(got.get(k) or "") for k in ("script", "run_id")).strip() or "（认不出是哪条）")
                 continue
-            self._pending[(rec.script, rec.user)] = rec
+            slot = handle._pending_key(self, rec, (rec.script, rec.user))
+            self._pending[slot] = rec
             if tail := item.get("log_tail"):
                 self.log_tails[rec.run_id] = str(tail)
         for item in data.get("unsent", []):
@@ -714,7 +783,8 @@ class Engine:
         """Before each MAA due: pull MAA from that queue run when its stage cannot be
         navigated to; put it back afterwards (stagegate.py). Local files only.
         lead_min: the boot pass looks further ahead (stagegate.BOOT_LEAD_MIN)."""
-        if getattr(self.cfg, "automas_dir", None) and not self._scripts_running() and not script_config_open():
+        maa_busy = lambda: self.target_busy(("script", "MAA"))  # noqa: E731
+        if getattr(self.cfg, "automas_dir", None) and not maa_busy() and not script_config_open():
             try:
                 from ark_relay.features import modes  # noqa: PLC0415
                 modes.maybe_restore_maa_fight(self.cfg, now=now)
@@ -726,7 +796,7 @@ class Engine:
             except Exception:
                 log.exception("检查并自动切回过期明日方舟活动关卡时出错")
         from ark_relay.features import stagegate  # noqa: PLC0415
-        stagegate.step(self.cfg, self.notifier, now, busy=self._scripts_running,
+        stagegate.step(self.cfg, self.notifier, now, busy=maa_busy,
                        lead_min=lead_min or stagegate.LEAD_MIN)
 
     def _weekly_gates(self) -> None:
@@ -751,22 +821,32 @@ class Engine:
         re-run is a script dispatched by AUTO-MAS, so once it starts
         _scripts_running blocks shutdown as usual. At most once a day.
         """
-        from ark_relay.features import gameupdate, makeup as makeup_marker  # noqa: PLC0415
-        if self._deferred_update_busy() or not gameupdate.pending(self.state.dir):
+        from ark_relay.features import gameupdate, hardlock, makeup as makeup_marker, modes  # noqa: PLC0415
+        if self._deferred_update_busy():
+            return
+        pending_games = gameupdate.pending(self.state.dir)
+        if not pending_games:
             return
         now = datetime.now(tz=SERVER_TZ)
         day = now.strftime("%Y-%m-%d")
+        done_today = getattr(self, "_gu_done_games", {}).get(day, set())
+        # 按游戏粒度记当天是否已尝试过队列后更新，不再因某一款游戏更新过就整天封杀另外两款
+        todo_games = [g for g in pending_games if g not in done_today]
+        if not todo_games:
+            return
         # The make-up step runs just before this one in the same tick, and
         # _scripts_running's answer is cached for _SCRIPTS_TTL, so a make-up
         # dispatched a moment ago does not show as running yet. Started now,
         # the re-run (needs_rerun) would read the failure the make-up is for
         # (e.g. a never-started MAA, maa_unreachable) and dispatch the same
         # script a second time; the make-up's record decides instead.
+        has_shift_activity = bool(self.state.read_ledger(day)) or bool(gameupdate.skips(self.state.dir))
         why = (
-            "今天已经起过一次" if getattr(self, "_gu_day", "") == day
+            "调试模式开着" if modes.debug_active(self.cfg.state_dir, now=now)
+            else "快到断电时刻" if hardlock.before_power_cut(now)
             else "有脚本在跑" if self._scripts_running()
             else f"补跑还没跑完：{'、'.join(inflight)}" if (inflight := makeup_marker.in_flight(self.cfg.state_dir, now))
-            else "今天还没有任何运行记录" if not self.state.read_ledger(day)
+            else "今天还没有任何运行记录" if not has_shift_activity
             else f"队列没跑完：{'；'.join(unfinished)}" if (unfinished := self._unfinished_queues(now, self._recent_entries(now)))
             else ""
         )
@@ -776,7 +856,9 @@ class Engine:
                 self._gu_wait_note = why
                 log.info("游戏更新：有登记但先不动（%s）", why)
             return
-        self._gu_wait_note, self._gu_day = "", day
+        self._gu_wait_note = ""
+        done_map = self.__dict__.setdefault("_gu_done_games", {})
+        done_map.setdefault(day, set()).update(todo_games)
 
         def work() -> None:
             from ark_relay.features import commands, errwatch  # noqa: PLC0415
@@ -814,14 +896,44 @@ class Engine:
     # ---------- decide held-back failures ----------
 
     def scripts_running(self) -> bool:
-        """Public view of the same check the shutdown path uses.
-
-        The service needs it to decide when a config edit is safe: AUTO-MAS
-        reads its config as it launches each script, so writing during a run
-        would land somewhere between two scripts and take effect for only half
-        the queue.
-        """
+        """Public view of the same check the shutdown path uses."""
         return self._scripts_running()
+
+    def target_busy(self, scope: "tuple[str, str] | None" = None) -> bool:
+        """按单游戏/单队列粒度判断目标此刻是否正在执行（替代整班一刀切拦配置）。
+
+        - `("script", "MAA"|"OK-WW"|"MaaEnd")`: 仅在目标脚本正在运行、开着设置脚本、或其进程在跑时返 True；
+          队列里尚未轮到的「等待」状态返 False，让手机改配立刻落盘并在本趟轮到时生效。
+        - `("queue", "早班"|"晚班")`: 仅在该队列此刻未结束时返 True。
+        - `("all", "")` / `None` / 未知目标: 保守退回 `scripts_running()`。
+        """
+        if not scope or scope[0] == "all" or not scope[1]:
+            return self.scripts_running()
+        if not config.IS_WINDOWS:
+            return self.scripts_running()
+        kind, name = scope[0], scope[1]
+        if kind == "script":
+            target = config.canon_script(name)
+            if not target or target not in config.SCRIPT_PROC_EVIDENCE:
+                return self.scripts_running()
+            _SNAP_STATE.timed_out = False
+            snap = _automas_snapshot()
+            if snap is None:
+                if getattr(_SNAP_STATE, "timed_out", False):
+                    log.info("AUTO-MAS 运行快照超时，暂按 %s 还在跑处理", target)
+                    return True
+                return _script_proc_running(target)
+            return _script_actively_running(snap, target) or _script_proc_running(target)
+        if kind == "queue":
+            _SNAP_STATE.timed_out = False
+            snap = _automas_snapshot()
+            if snap is None:
+                if getattr(_SNAP_STATE, "timed_out", False):
+                    log.info("AUTO-MAS 运行快照超时，暂按队列「%s」还在跑处理", name)
+                    return True
+                return self.scripts_running()
+            return _queue_actively_running(snap, name)
+        return self.scripts_running()
 
     def _script_running(self, name: str) -> bool:
         """Is this one script still running or waiting its turn in AUTO-MAS?

@@ -349,10 +349,11 @@ def _part_stagegate():
     tsrc, seen_sg, rstep = inspect.getsource(Engine.tick), [], sg.step
     sg.step = lambda c, n_, now_=None, **kw: seen_sg.append((kw["busy"], kw.get("lead_min")))
     eh._stage_gate(); eh._stage_gate(lead_min=sg.BOOT_LEAD_MIN); sg.step = rstep
+    seen_sg_busy = seen_sg[0][0]()
     check("missed/shutdown/tick hooks", (
         h_m, h_e, bool(nh.titles("晚班")), bool(shutdown._missing_scripts(e2, shutdown._shift_queues(e2, at(10, 21, 45), at(10, 21, 10)), e2._recent_entries(at(10, 21, 45)))),
         0 < tsrc.find("self._stage_gate") < tsrc.find("self._check_missed_runs") < tsrc.find("self._maybe_shutdown"),
-        seen_sg[0][0] is eh._scripts_running, seen_sg[1][1]),
+        callable(seen_sg[0][0]) and seen_sg_busy is False, seen_sg[1][1]),
         (([], []), ([], ["晚班"], []), True, True, True, True, sg.BOOT_LEAD_MIN))
 
 

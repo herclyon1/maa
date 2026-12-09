@@ -552,6 +552,32 @@ WUWA_PROCS: tuple[str, ...] = ("ok-ww.exe", "Wuthering Waves.exe", "Client-Win64
 # process of its own). OK-WW's automated run is its python (OKWW_CMDLINE below).
 SCRIPT_EVIDENCE: tuple[str, ...] = SCRIPT_PROCS + ("Endfield.exe",)
 
+# 单脚本粒度的进程证据（按规范脚本名拆分，与 SCRIPT_EVIDENCE 同源）：
+# OK-WW 自动化运行不走 ok-ww.exe，须配合 engine._okww_up() 核对 python 命令行。
+SCRIPT_PROC_EVIDENCE: dict[str, tuple[str, ...]] = {
+    "MAA": ("MAA.exe",),
+    "MaaEnd": ("MaaEnd.exe", "Endfield.exe"),
+    "OK-WW": ("ok-ww.exe",),
+}
+
+_SCRIPT_CANON: dict[str, str] = {
+    "maa": "MAA",
+    "maaconfig": "MAA",
+    "arknights": "MAA",
+    "ok-ww": "OK-WW",
+    "okww": "OK-WW",
+    "okwwconfig": "OK-WW",
+    "wuwa": "OK-WW",
+    "maaend": "MaaEnd",
+    "maaendconfig": "MaaEnd",
+    "endfield": "MaaEnd",
+}
+
+
+def canon_script(name: str) -> str:
+    """将脚本名或 AUTO-MAS script_type 规范化为 MAA / OK-WW / MaaEnd；不认识返回空串（由调用方保守兜底）。"""
+    return _SCRIPT_CANON.get((name or "").strip().lower(), "")
+
 # What a "is anything running" check must be able to see.
 BUSY_PROCS: tuple[str, ...] = SCRIPT_PROCS + GAME_PROCS
 

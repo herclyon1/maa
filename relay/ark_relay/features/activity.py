@@ -366,8 +366,12 @@ def maybe_run(eng, now: "datetime | None" = None) -> bool:
         return False
     if (last := _at(rec.get("dispatched_at"))) is not None and (now - last).total_seconds() < RETRY_GAP_S:
         return False
-    from ark_relay.features import makeup  # noqa: PLC0415
-    if why := makeup._blocked(eng, now):
+    from ark_relay.features import makeup, modes  # noqa: PLC0415
+    if modes.debug_active(state_dir, now):
+        why = "调试模式开着"
+    else:
+        why = makeup._blocked(eng, now)
+    if why:
         if why != getattr(eng, "_activity_wait_note", ""):
             eng._activity_wait_note = why
             log.info("鸣潮活跃晚班补：等着（%s）", why)

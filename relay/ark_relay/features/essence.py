@@ -424,6 +424,12 @@ def _alarm_followup(state_dir, d: str, fup: dict, why: str, at: datetime) -> Non
     log.warning("%s", body, extra=errwatch.alarm(texts.ESSENCE_FOLLOWUP_FAILED, body))
 
 
+def _maaend_busy(eng) -> bool:
+    """判断终末地自身此刻是否在跑（仅改 mxu-MaaEnd.json 母本时按单游戏粒度，不被鸣潮/方舟卡住）。"""
+    tb = getattr(eng, "target_busy", None)
+    return bool(tb(("script", "MaaEnd"))) if callable(tb) else bool(eng._scripts_running())
+
+
 def _settle_followup(eng, at: datetime) -> None:
     """检查基质刷垫子补刷是否超时、跨天未跑，或残留窄化母本需改回。"""
     cfg = eng.cfg
@@ -437,19 +443,19 @@ def _settle_followup(eng, at: datetime) -> None:
         res = fup.get("result")
         fresh = res == "dispatched" and (sent := _at(fup.get("dispatched_at"))) is not None and at - sent <= FOLLOWUP_STALE
         if res == "dispatched" and not fresh:
-            if filler_still_running(sd, at) or eng._scripts_running():
+            if filler_still_running(sd, at) or _maaend_busy(eng):
                 continue
             _restore_logged(cfg, notifier, "基质刷垫子补刷超时后母本没能改回（%s）")
             _alarm_followup(sd, d, fup, "派下去超过 45 分钟还没出结果", at)
         elif d == yday and res in ("booked", "couldnt_run"):
-            if not eng._scripts_running():
+            if not _maaend_busy(eng):
                 _restore_logged(cfg, notifier, "跨天清理基质刷垫子补刷时母本没能改回（%s）")
             _alarm_followup(sd, d, fup, "跨天了还没安排上", at)
-        elif res in ("landed", "gave_up") and masterhold.held_by(sd, masterhold.ESSENCE) and not eng._scripts_running():
+        elif res in ("landed", "gave_up") and masterhold.held_by(sd, masterhold.ESSENCE) and not _maaend_busy(eng):
             _restore_logged(cfg, notifier, "基质刷垫子补刷收尾时母本没能改回（%s）")
         if (d == today and fup.get("result") in ("booked", "couldnt_run")) or fresh:
             any_active = True
-    if not masterhold.held_by(sd, masterhold.ESSENCE) or masterhold.broken(sd) or any_active or eng._scripts_running() or filler_still_running(sd, at):
+    if not masterhold.held_by(sd, masterhold.ESSENCE) or masterhold.broken(sd) or any_active or _maaend_busy(eng) or filler_still_running(sd, at):
         return
     back, err = masterhold.restore(cfg, masterhold.ESSENCE, notifier)
     if back:
@@ -469,7 +475,7 @@ def step(eng, now: datetime | None = None, *, friend_post=None, friend_sync: boo
     st = _store(eng)
     pending = st.get(SECTION, PENDING)
     if isinstance(pending, dict) and pending.get("run_id"):
-        if why := busy(cfg, eng._scripts_running):
+        if why := busy(cfg, lambda: _maaend_busy(eng)):
             if why != getattr(eng, "_essence_wait_note", ""):
                 eng._essence_wait_note = why
                 log.info("基质刷取：切刷垫子等着（%s）", why)

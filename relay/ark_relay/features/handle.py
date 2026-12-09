@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from datetime import datetime, timedelta
 from ark_relay.core.config import SERVER_TZ, RunRecord, atomic_write_text, EVENING, MORNING
-from ark_relay.core import texts, ledger as core, plan
+from ark_relay.core import config, texts, ledger as core, plan
 from ark_relay.core.ledger import maaend_unbacked_why, maaend_unverified
 from ark_relay.features import maintenance as efstatus, outcome, collector_maaend, stagegate
 from types import SimpleNamespace
@@ -1166,11 +1166,15 @@ def _check_missed_runs(eng, now: datetime | None = None,
             if watching_since > due:
                 _settle(eng, day, key)
                 continue
-            if eng._scripts_running():
-                # No record yet while a script process is alive (AUTO-MAS
-                # retrying, say) is not "did not run". Running far too long is a
-                # fault of its own, reported by runwatch.check_overrun.
-                _log_missed.info("🔌 %s 还没有记录，但脚本进程在跑，先不喊（跑太久由在跑巡查报）", q["name"])
+            q_busy = (
+                eng.target_busy(("queue", q["name"]))
+                or any(eng.target_busy(("script", k)) for k in (q.get("kinds") or ()))
+            ) if (config.IS_WINDOWS and callable(getattr(eng, "target_busy", None))) else eng._scripts_running()
+            if q_busy:
+                # No record yet while THIS queue or one of its own scripts is alive (AUTO-MAS
+                # retrying, say) is not "did not run". Unrelated scripts (e.g. standalone OK-WW
+                # echo farm) must NOT silence a missed shift alarm for another queue.
+                _log_missed.info("🔌 %s 还没有记录，但该队列或所属脚本在跑，先不喊（跑太久由在跑巡查报）", q["name"])
                 continue
             late = int((now - due).total_seconds() // 60)
             title, body = core.format_missing(texts.not_run(q['name']), due,
@@ -1933,6 +1937,7 @@ def _handle_success(eng, rec: RunRecord, key: tuple) -> None:
     # shift (records can land in either order). If this round turns out to have got the
     # work done (the outcome check below), the restart is let go; until then it
     # stays held, and an undone round sends it down the usual path.
+    key = _pending_key(eng, rec, key)
     held = eng._pending.get(key)
     after_done = (held is not None and bool((held.raw or {}).get("maaend_update_restart"))
                   and rec.started < held.started and _same_shift(eng, held, rec))
@@ -2050,9 +2055,27 @@ def _drop_update_after_done(eng, rec: RunRecord, done: str) -> None:
                 extra=errwatch.no_hold())
 
 
+def _pending_key(eng, rec: RunRecord, base_key: tuple) -> tuple:
+    """为同一 (script, user) 定位不互相覆写的 _pending 键：
+    默认保留 2 元组 `(script, user)`；仅当该位置已被同脚本不同子任务（如方舟剿灭 vs 日常）占着时，
+    按 `(script, user, mode)` 独立存放，防止日常失败静默覆盖剿灭失败与证据包。"""
+    for k, existing in list(eng._pending.items()):
+        if len(k) >= 2 and k[:2] == base_key and _same_job(existing, rec):
+            return k
+    if base_key in eng._pending and not _same_job(eng._pending[base_key], rec):
+        return (rec.script, rec.user, core.maa_mode(_job(rec)))
+    return base_key
+
+
 def _forget_held(eng, rec: RunRecord) -> None:
     """`rec`'s alarm is settled: off the held queue (persisted) and its log tail dropped."""
-    eng._pending.pop((rec.script, rec.user), None)
+    removed = False
+    for k, v in list(eng._pending.items()):
+        if v is rec or getattr(v, "run_id", None) == rec.run_id:
+            eng._pending.pop(k, None)
+            removed = True
+    if not removed:
+        eng._pending.pop((rec.script, rec.user), None)
     eng._persist_pending()
     eng.log_tails.pop(rec.run_id, None)
 
@@ -2104,8 +2127,9 @@ def _hold_for_retry(eng, rec: RunRecord, key: tuple) -> None:
     """
     _mark_downtime(eng, rec)   # before the hold is persisted: the mark survives a restart
     # Hold it. Only alert once the script has stopped retrying entirely.
-    if not _keeps_rejected(eng._pending.get(key), rec):
-        eng._pending[key] = rec   # else the held refusal stays: the alarm is about it
+    slot = _pending_key(eng, rec, key)
+    if not _keeps_rejected(eng._pending.get(slot), rec):
+        eng._pending[slot] = rec   # else the held refusal stays: the alarm is about it
     eng._persist_pending()   # queued to disk before anything else can go wrong
     # Move the evidence away the moment a failure is recorded: the instant
     # MaaEnd next starts it clears the previous round's screenshots and logs
@@ -2114,7 +2138,7 @@ def _hold_for_retry(eng, rec: RunRecord, key: tuple) -> None:
     _archive_evidence(eng, rec)
     if _ship_evidence(eng, rec):
         eng._persist_pending()   # again, now with the link the final alarm carries
-    if rejected := (eng._pending[key].raw or {}).get("maa_config_rejected"):
+    if rejected := (eng._pending[slot].raw or {}).get("maa_config_rejected"):
         # Collapsed with the round's other attempts under one key and pushed by this
         # tick's _flush_pending (makeup.refuse_rejected): nothing to wait for.
         log.info("🚫 MAA 不接受这份配置（%s），不等重试、不补跑，这一轮就进群", rejected)
@@ -2193,6 +2217,7 @@ def _hand_started_alarm(eng, rec: RunRecord, key: tuple) -> "tuple[str, str, str
     day = run_day(rec)
     kind = "手动"          # unresolved.send keys it with rec.run_id
     if rec.ok:
+        key = _pending_key(eng, rec, key)
         held = eng._pending.get(key)
         if held is not None and (held.raw or {}).get("hand_started") == rec.raw.get("hand_started"):
             # An earlier attempt of this same task: AUTO-MAS's own retry got past it.
@@ -2230,6 +2255,7 @@ def _hold_hand_started(eng, rec: RunRecord, key: tuple) -> bool:
     A later failure of the same task replaces the held one; a transitional restart or
     an earlier attempt landing late does not. Evidence is archived and shipped as in
     _hold_for_retry; no _mark_downtime (that is for a scheduled run)."""
+    key = _pending_key(eng, rec, key)
     held = eng._pending.get(key)
     task = rec.raw.get("hand_started")
     if held is not None and (held.raw or {}).get("hand_started") != task:
@@ -2261,6 +2287,7 @@ def _release_hand_started(eng, rec: RunRecord, key: tuple) -> None:
     That task is over (AUTO-MAS lands a task's records together); otherwise the paths
     below would replace it or heal it on a run that is not its task, and its alarm
     would never go out."""
+    key = _pending_key(eng, rec, key)
     held = eng._pending.get(key)
     if held is not None and held is not rec and (held.raw or {}).get("hand_started"):
         title, body = _failure_alarm(eng, held, texts.HAND_STARTED_NOTE, held=True)
@@ -2566,8 +2593,7 @@ def _flush_pending(eng) -> None:
         if errors := eng.notifier.send(title, body, alert=True):
             log.error("告警推送出错，保留待重发: %s", "；".join(errors))
             continue  # still on disk, retry next tick
-        eng._pending.pop((rec.script, rec.user), None)
-        eng._persist_pending()   # only now is it safe to forget
+        _forget_held(eng, rec)
         log.info("❌ %s 最终失败，告警已推送（尝试 %d 次）", rec.script, attempts)
 
 

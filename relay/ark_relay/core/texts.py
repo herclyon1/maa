@@ -758,6 +758,17 @@ def action_not_allowed(action: str) -> str:
 PHONE_QUEUED = "排队中，这一趟跑完执行"
 
 
+def phone_queued(scope: "tuple[str, str] | None" = None, *, scoped: bool = False) -> str:
+    """指令排队回执文案：按单游戏/单队列粒度判忙时指明等哪一项跑完，未知或整班兜底时用 PHONE_QUEUED。"""
+    if scoped and scope and len(scope) == 2:
+        kind, name = scope
+        if kind == "script" and name in GAME_ZH:
+            return f"排队中，等{GAME_ZH[name]}跑完执行"
+        if kind == "queue" and name:
+            return f"排队中，等{name}跑完执行"
+    return PHONE_QUEUED
+
+
 # Logger name -> what that part of the relay is called in a notification.
 _RELAY_PARTS = {
     "ark.service": "主程序", "ark.engine": "核心", "ark.handle": "记账与告警", "ark.report": "日报",

@@ -390,7 +390,9 @@ def _dispatch(script: str) -> tuple[bool, str]:
 
 def _blocked(eng, now: datetime) -> str:
     """Why the queue is not idle enough for a make-up; '' when it is."""
-    from ark_relay.features import echofarm  # noqa: PLC0415
+    from ark_relay.features import echofarm, hardlock  # noqa: PLC0415
+    if hardlock.before_power_cut(now):
+        return "快到断电时刻"
     if eng._scripts_running():
         return "脚本或游戏还在跑"
     if echofarm.current(eng.cfg.state_dir):

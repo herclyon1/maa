@@ -756,18 +756,20 @@ def add_day_queue(state_dir: Path, day: str, queue: str) -> None:
 
 
 def process_skip(state_dir: Path, automas_dir: Path | None,
-                 now: datetime | None = None) -> list[str]:
+                 now: datetime | None = None, *, queue_busy=None) -> list[str]:
     """Advance the skip state machine by one step. Returns operator messages.
 
     Cheap when idle - two existence checks - so the engine can call it every
     tick and the flag takes effect at the first tick after it is written,
     which on a boot means before the queue's scheduled time.
+    `queue_busy(queue_name)`: 可选按队列粒度的判忙回调，只跳过正在跑的那一个队列，
+    不因早班在跑而拦住晚班的跳过/恢复。
     """
     now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
     state_dir = Path(state_dir)
     out: list[str] = []
-    out.extend(_maybe_restore(state_dir, automas_dir, now))
-    out.extend(_maybe_engage(state_dir, automas_dir, now))
+    out.extend(_maybe_restore(state_dir, automas_dir, now, queue_busy=queue_busy))
+    out.extend(_maybe_engage(state_dir, automas_dir, now, queue_busy=queue_busy))
     return out
 
 
@@ -787,7 +789,7 @@ def _is_day(text: str) -> bool:
 
 
 def _maybe_engage(state_dir: Path, automas_dir: Path | None,
-                  now: datetime) -> list[str]:
+                  now: datetime, *, queue_busy=None) -> list[str]:
     day = now.strftime("%Y-%m-%d")
     store = _store(state_dir)
     # Yesterday's flag with no marker means the skip never engaged (machine
@@ -813,6 +815,8 @@ def _maybe_engage(state_dir: Path, automas_dir: Path | None,
     from ark_relay.features import queues  # noqa: PLC0415 - avoids an import cycle
     schedule = plan.schedule(automas_dir)
     for queue in wanted:
+        if queue_busy is not None and queue_busy(queue):
+            continue
         markers = _restore_markers(state_dir)
         if any(_marker_queue(m) == queue for m in markers):
             continue        # this queue's earlier skip must resolve first
@@ -989,7 +993,7 @@ def unskip(state_dir: Path, automas_dir: Path | None, queue: str,
 
 
 def _maybe_restore(state_dir: Path, automas_dir: Path | None,
-                   now: datetime) -> list[str]:
+                   now: datetime, *, queue_busy=None) -> list[str]:
     markers = _restore_markers(state_dir)
     if not markers:
         return []
@@ -1011,6 +1015,8 @@ def _maybe_restore(state_dir: Path, automas_dir: Path | None,
             out.append(msg)
             continue
         if now < occasion_end or not automas_dir:
+            continue
+        if queue_busy is not None and queue_busy(queue):
             continue
         from ark_relay.features import queues  # noqa: PLC0415
         ok, detail = queues.apply(Path(automas_dir), queue, enabled=True)

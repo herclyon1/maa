@@ -1234,7 +1234,7 @@ def _push_farm_trouble(notifier, log) -> None:
 
 def _phone_execute(apply_command, notifier, log, push_state, receipt,
                    body: dict, action: str, sent, notify: bool, meta: dict | None = None,
-                   *, wake=None) -> None:
+                   *, wake=None, defer_on_busy=None) -> None:
     """真正落地执行一条手机指令、写回执、清运行缓存、按需推告警并刷新手机状态。"""
     from ark_relay.core import engine as _engine_mod  # noqa: PLC0415
     if action == "echo_farm":
@@ -1244,6 +1244,8 @@ def _phone_execute(apply_command, notifier, log, push_state, receipt,
         if when is not None:
             body["sent"] = when
     ok, msg = apply_command(body)
+    if not ok and defer_on_busy is not None and defer_on_busy(msg):
+        return
     if ok and wake is not None and (
         action in ("skip_today", "unskip_today", "debug_mode", "skip_shutdown", "run_now",
                    "echo_farm", "echo_farm_until", "echo_farm_stop")
@@ -1289,18 +1291,44 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
         _phone_answer(_receipt, log, push_state, action, sent, False, msg, target=receipt_target(body),
                       cmd_id=_cmd_id(meta))
 
+    def _has_scoped_busy() -> bool:
+        return callable(getattr(engine, "target_busy", None))
+
+    def _scope_busy(scope: "tuple[str, str]") -> bool:
+        if not scope or scope[0] == "all" or not scope[1]:
+            return bool(engine.scripts_running())
+        tb = getattr(engine, "target_busy", None)
+        return bool(tb(scope)) if callable(tb) else bool(engine.scripts_running())
+
+    def _queue_item(raw_body: dict, action: str, sent, meta: dict, scope: "tuple[str, str]", *, running: bool) -> str:
+        mid = meta.get("cmd_id") or meta.get("ntfy_id") or "?"
+        got = queue.add(raw_body)
+        if got == QUEUED:
+            log.info("📱 手机指令 %s 排队，等对应任务跑完再执行（id %s，范围 %s）", action, mid, scope[1] or "整班")
+        elif got == RESENT:
+            log.info("📱 手机指令 %s 又按了一次，和排着的那条一样，不重复排（id %s）", action, mid)
+        else:
+            log.info("📱 手机指令 %s 已经排过队或执行过，不再重复（id %s）", action, mid)
+        if running and got in (QUEUED, RESENT):
+            try:
+                _receipt(action, sent, True, texts.phone_queued(scope, scoped=_has_scoped_busy()),
+                         queued=True, target=receipt_target(raw_body), cmd_id=_cmd_id(meta))
+            except Exception:
+                log.exception("手机指令排队回执没记下")
+            push_state("指令排队")
+        return got
+
     def drain() -> int:
-        """脚本停下后按先进先出排空排队指令（位于每轮 tick 关机决策之前）。"""
+        """按单游戏/单队列粒度先进先出排空排队指令（位于每轮 tick 关机决策之前）：
+        某款游戏跑完即立刻落盘它的排队改配，不等整班所有游戏全部停下。"""
         if not len(queue):
             return 0
         n = 0
         held = getattr(push_state, "held", None)
         with drain_lock, (held() if held is not None else contextlib.nullcontext()):
             while True:
-                if engine.scripts_running():
-                    break
                 try:
-                    item = queue.pop()
+                    item = queue.pop_ready(_scope_busy)
                 except (OSError, ValueError):
                     log.error("读取手机指令排队文件失败，停止排空以免丢失排队指令", exc_info=True)
                     break
@@ -1329,7 +1357,7 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
                     qts = datetime.fromtimestamp(int(item.get("queued") or 0), tz=SERVER_TZ).strftime("%H:%M:%S")
                 except (TypeError, ValueError, OverflowError, OSError):
                     qts = "?"
-                log.info("📱 脚本已停，执行排队的手机指令 %s（id %s，%s 排进来）",
+                log.info("📱 目标脚本空闲，执行排队的手机指令 %s（id %s，%s 排进来）",
                          action, meta.get("cmd_id") or meta.get("ntfy_id") or "?", qts)
                 _execute(body, action, sent, notify=False, meta=meta)
                 n += 1
@@ -1381,33 +1409,33 @@ def _make_phone_cmd(engine, notifier, log, hb, push_state, cfg_state_dir=None, w
             return
         if action not in ("skip_shutdown", "debug_mode", "alarm_hold", "echo_farm_stop", "echo_farm_until",
                           "monthcard", "tacet_shots"):
-            running = engine.scripts_running()
             if action in DISPATCHING_ACTIONS:
+                running = engine.scripts_running()
                 if not running and len(queue):
                     drain()
                     running = engine.scripts_running()
                 if running:
                     _refuse_dispatch(action, sent, body, meta)
                     return
-            elif running or len(queue):
-                # 脚本运行期间收到的配置指令入队落盘；脚本在跑时立刻回一条「排队中」回执（D207）
-                mid = meta.get("cmd_id") or meta.get("ntfy_id") or "?"
-                got = queue.add(raw)
-                if got == QUEUED:
-                    log.info("📱 手机指令 %s 排队，等脚本跑完再执行（id %s）", action, mid)
-                elif got == RESENT:
-                    log.info("📱 手机指令 %s 又按了一次，和排着的那条一样，不重复排（id %s）", action, mid)
-                else:
-                    log.info("📱 手机指令 %s 已经排过队或执行过，不再重复（id %s）", action, mid)
-                if running and got in (QUEUED, RESENT):
-                    try:
-                        _receipt(action, sent, True, texts.PHONE_QUEUED, queued=True, target=receipt_target(raw),
-                                 cmd_id=_cmd_id(meta))
-                    except Exception:
-                        log.exception("手机指令排队回执没记下")
-                    push_state("指令排队")
-                if not running:
-                    drain()
+            else:
+                scope = cmd_scope(body)
+                running = _scope_busy(scope)
+                if running or queue.has_pending_for(scope):
+                    # 仅在目标游戏/队列正在跑（或同作用域前面已有排队项）时入队落盘（D207）；
+                    # 尚未轮到或已跑完的别的游戏立即落盘生效，绝不整班一刀切拦人。
+                    _queue_item(raw, action, sent, meta, scope, running=running)
+                    if not running:
+                        drain()
+                    return
+                # 极窄并发窗兜底：刚查空闲但在发 API 的毫秒内目标脚本恰好启动锁定，无缝转入排队而非报错
+                def _defer_if_locked(err_msg: str) -> bool:
+                    if not any(tok in str(err_msg or "") for tok in ("正在运行", "正在「设置脚本」")):
+                        return False
+                    log.info("📱 手机指令 %s 撞上目标脚本刚启动锁定，自动转入排队：%s", action, err_msg)
+                    _queue_item(raw, action, sent, meta, scope, running=True)
+                    return True
+
+                _execute(body, action, sent, notify=True, meta=meta, defer_on_busy=_defer_if_locked)
                 return
         _execute(body, action, sent, notify=True, meta=meta)
         if action == "run_now":
@@ -2195,6 +2223,37 @@ CMD_QUEUE_DONE_KEEP = 200
 _CMD_QUEUE_LOCK = threading.Lock()
 
 
+def cmd_scope(body: "dict | None") -> "tuple[str, str]":
+    """识别一条手机指令影响的单游戏或单队列作用域（("script", "OK-WW") / ("queue", "晚班") / ("all", "")）。
+
+    凡能唯一归属单款游戏或单个队列的改配，只在对应游戏/队列正运行或前面有同作用域排队项时排队；
+    未知目标或全局派发一律保守落回 ("all", "")。
+    """
+    if not isinstance(body, dict):
+        return ("all", "")
+    action = str(body.get("action") or "").strip()
+    if action in ("set_stage", "set_medicine"):
+        return ("script", "MAA")
+    if action == "set_wait_time":
+        return ("script", "MaaEnd")
+    if action == "weekly_boss":
+        return ("script", "OK-WW")
+    if action == "set_master":
+        g = config.canon_script(str(body.get("game") or ""))
+        return ("script", g) if g else ("all", "")
+    if action == "set_config":
+        s = config.canon_script(str(body.get("script") or ""))
+        return ("script", s) if s else ("all", "")
+    if action in ("skip_today", "unskip_today"):
+        q = config.canonical(str(body.get("queue") or config.MORNING))
+        return ("queue", q) if q else ("all", "")
+    return ("all", "")
+
+
+def _scopes_conflict(a: "tuple[str, str]", b: "tuple[str, str]") -> bool:
+    return a[0] == "all" or b[0] == "all" or a == b
+
+
 def cmd_key(body: dict) -> str:
     """单条排队指令的唯一去重键：优先用跨通道 `cmd_id`，其次 `ntfy_id`，都没有时按发送时间+正文算哈希。"""
     meta = (body or {}).get("_meta") or {}
@@ -2314,6 +2373,14 @@ class CmdQueue:
             data = self._read()
         return key in data["done"] or any(key in _item_keys(i) for i in data["items"])
 
+    def has_pending_for(self, scope: "tuple[str, str]") -> bool:
+        """队列里是否有与 `scope` 冲突（同游戏/同队列或全局）的待执行项。"""
+        if not self.path.is_file():
+            return False
+        with _CMD_QUEUE_LOCK:
+            data = self._read()
+            return any(_scopes_conflict(cmd_scope(i.get("body")), scope) for i in data["items"])
+
     def pop(self) -> "dict | None":
         """取出队头最老指令并同步记入 done（先记再跑，宁可崩掉少跑也不重复跑两次）。"""
         with _CMD_QUEUE_LOCK:
@@ -2324,6 +2391,38 @@ class CmdQueue:
             data["done"].extend(_item_keys(item))
             self._write(data)
             return item
+
+    def pop_ready(self, is_busy) -> "dict | None":
+        """按作用域保序 FIFO 取出第一条此刻可执行（目标未在跑且同作用域前无阻挡）的排队指令。"""
+        with _CMD_QUEUE_LOCK:
+            data = self._read(strict=True)
+            items = data["items"]
+            if not items:
+                return None
+            blocked: set[tuple[str, str]] = set()
+            global_blocked = False
+            busy_cache: dict[tuple[str, str], bool] = {}
+            for idx, item in enumerate(items):
+                sc = cmd_scope(item.get("body"))
+                if global_blocked or sc in blocked or (sc[0] == "all" and blocked):
+                    if sc[0] == "all":
+                        global_blocked = True
+                    else:
+                        blocked.add(sc)
+                    continue
+                if sc not in busy_cache:
+                    busy_cache[sc] = bool(is_busy(sc))
+                if busy_cache[sc]:
+                    if sc[0] == "all":
+                        global_blocked = True
+                    else:
+                        blocked.add(sc)
+                    continue
+                chosen = items.pop(idx)
+                data["done"].extend(_item_keys(chosen))
+                self._write(data)
+                return chosen
+            return None
 
 
 def _max_age(body: dict) -> int:

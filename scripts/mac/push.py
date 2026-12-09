@@ -48,8 +48,11 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 import sys
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 
@@ -58,6 +61,80 @@ sys.path.insert(0, str(REPO / "relay"))
 
 ENV_FILE = Path.home() / ".config" / "ark" / "push.env"
 DECREES = Path.home() / ".config" / "ark" / "decrees.jsonl"
+ALERT_PUSH_URL = os.environ.get("ARK_ALERT_PUSH_URL", "http://100.110.87.36:8931/alert")
+AGY_SEND = Path.home() / "Money" / "手机迁移" / "dsh_web" / "agy_send.py"
+CLAUDE_SEND = Path.home() / "Money" / "手机迁移" / "dsh_web" / "claude_send.sh"
+_REPORT_PREFIXES = ("每日日报", "早班日报", "晚班日报", "日报")
+_TEST_ENV_FLAGS = ("ARK_NO_REAL_PUSH", "WX_NO_REAL_PUSH", "PYTEST_CURRENT_TEST")
+
+
+def _in_test_context() -> bool:
+    if any(os.environ.get(k) for k in _TEST_ENV_FLAGS):
+        return True
+    return any(m in sys.modules for m in ("unittest", "pytest", "_pytest"))
+
+
+def _is_daily_report(title: str) -> bool:
+    t = (title or "").strip()
+    return any(t.startswith(p) for p in _REPORT_PREFIXES)
+
+
+def _wake_ai_for_group_alarm(title: str, body: str) -> tuple[bool, str]:
+    """群报警首先投给本机 alertdaemon（:8931）由 AI 接单排查，不可达时直连 agy_send / claude_send 兜底。
+
+    Mac 本机告警一律置 hold=False，防止误锁 Win11 游戏机关机。
+    """
+    if _in_test_context():
+        return False, "测试环境已拦截 AI 唤醒"
+    from ark_relay.core.config import SERVER_TZ  # noqa: PLC0415
+    row = {
+        "ts": datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "title": title,
+        "text": body or title,
+        "game": "Mac本机",
+        "class": "fault",
+        "hold": False,
+        "source": "mac_push",
+    }
+    url = os.environ.get("ARK_ALERT_PUSH_URL", ALERT_PUSH_URL).strip()
+    if url:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(row, ensure_ascii=False).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if 200 <= int(resp.status) < 300:
+                    return True, f"alertdaemon({url})"
+        except Exception as exc:  # noqa: BLE001 - fall through to direct AI wakeup
+            err_8931 = f"{type(exc).__name__}: {exc}"
+        else:
+            err_8931 = "non-2xx"
+    else:
+        err_8931 = "未配置"
+
+    # alertdaemon 不可达时的直接 AI 唤醒备援（主路 Gemini A → 备援 Claude B/A）
+    letter = f"【Mac本机群报警｜自动唤醒排查】\n标题：{title}\n\n{body or title}"
+    py = "/opt/homebrew/bin/python3" if Path("/opt/homebrew/bin/python3").is_file() else sys.executable
+    if AGY_SEND.is_file():
+        try:
+            r = subprocess.run([py, str(AGY_SEND), letter, "f998512b"], capture_output=True, text=True, timeout=25)
+            if r.returncode == 0:
+                return True, "agy_send(f998512b)"
+        except Exception:  # noqa: BLE001
+            pass
+    if CLAUDE_SEND.is_file():
+        env = dict(os.environ, CS_SYSTEM_ALERT="1")
+        for target in ("B", "A"):
+            try:
+                r = subprocess.run([str(CLAUDE_SEND), target, letter], capture_output=True, text=True, timeout=25, env=env)
+                if r.returncode == 0:
+                    return True, f"claude_send({target})"
+            except Exception:  # noqa: BLE001
+                continue
+    return False, f"alertdaemon 不可达({err_8931})且直连 AI 唤醒失败"
 
 
 def load_env(path: Path) -> None:
@@ -164,12 +241,25 @@ def main(argv: list[str]) -> int:
         print("✅ 已发到企业微信私聊（用户口述的内容）")
         return 0
     if mode == "group":
+        # 群报警第一职责是唤醒 AI 接手排查（通过本机 :8931 alertdaemon 或直连 agy_send/claude_send），
+        # 企微群仅作留档抄送，绝不把单向企微群当成甩给用户的垃圾桶。
+        ai_ok, ai_via = (False, "日报不唤醒 AI")
+        if not _is_daily_report(title):
+            ai_ok, ai_via = _wake_ai_for_group_alarm(title, body)
+            if ai_ok:
+                print(f"✅ 已唤醒 AI 接单排查（渠道：{ai_via}）")
+            else:
+                print(f"  ✗ 唤醒 AI 失败：{ai_via}", file=sys.stderr)
         order = (("企业微信机器人", notifier.wecom_bot, lambda: notifier.wecom_bot.send_text(joined)),
                  ("Server酱", notifier.serverchan, lambda: notifier.serverchan.send_text(title, body)))
     else:
+        ai_ok, ai_via = False, ""
         order = (("Server酱", notifier.serverchan, lambda: notifier.serverchan.send_text(title, body)),)
     tried: list[str] = []
     for name, channel, call in order:
+        if mode == "group" and name == "Server酱" and ai_ok:
+            # AI 已经成功唤醒接手，企微群抄送失败不再往用户手机 Server酱 倒垃圾
+            break
         if not channel.enabled:
             print(f"  ✗ {name}: {ENV_FILE} 里没配，跳过", file=sys.stderr)
             tried.append(name)
@@ -182,6 +272,9 @@ def main(argv: list[str]) -> int:
             continue
         note = f"（{'、'.join(tried)} 失败后回退）" if tried else ""
         print(f"✅ 已发出（渠道：{name}）{note}")
+        return 0
+    if ai_ok:
+        print(f"✅ AI 已唤醒（{ai_via}），企微群抄送未成但排查链路已接通")
         return 0
     print("✗ 所有渠道都失败了", file=sys.stderr)
     return 1

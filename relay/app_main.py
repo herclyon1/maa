@@ -312,18 +312,21 @@ class AppHost:
         locked = getattr(self, "_locked", False)
         again = selfupdate_idle.started_before(engine)
 
-        def touches_automas(name, fn):
-            """动 AUTO-MAS 的开机步骤：同一次开机再起来、赶上机器在忙，挪到闲下来那一下做。"""
+        def touches_automas(name, fn, *, scope=None):
+            """动 AUTO-MAS/单游戏配置的开机步骤：同一次开机再起来、仅在目标作用域正忙时挪后，
+            不被 30 分钟队列静音窗/留机锁/调试模式或其他游戏饿死。"""
             if locked:
                 return
-            if again and (why := selfupdate_idle.why_not_now(engine)):
-                log.info("这次开机里中继是再起来的，%s：「%s」挪到闲下来再做", why, name)
-                selfupdate_idle.defer(name, fn)
+            eff_scope = scope or ("all", "")
+            if again and (why := selfupdate_idle.why_not_step(engine, eff_scope)):
+                log.info("这次开机里中继是再起来的，%s：「%s」挪到目标空闲时再做", why, name)
+                selfupdate_idle.defer(name, fn, scope=eff_scope)
                 return
             fn()
 
         boot_stages._stage_flush_copies(notifier, log)
-        touches_automas("OK-WW 补丁", lambda: boot_stages._stage_patch_okww(cfg, notifier, log))
+        touches_automas("OK-WW 补丁", lambda: boot_stages._stage_patch_okww(cfg, notifier, log),
+                        scope=("script", "OK-WW"))
         if self._stop_in_boot(log):
             return
         if not locked:
@@ -344,16 +347,19 @@ class AppHost:
             return
         # AUTO-MAS answers from here on; before the pre-update, which can take the
         # boot window up to the queue time (stagegate.py, "Where it runs").
-        touches_automas("开机关卡门", lambda: boot_stages._stage_stagegate(engine, log))
+        touches_automas("开机关卡门", lambda: boot_stages._stage_stagegate(engine, log),
+                        scope=("script", "MAA"))
         if self._stop_in_boot(log):
             return
-        touches_automas("终末地开游戏方式", lambda: boot_stages._stage_endfield_start(cfg, notifier, log))
+        touches_automas("终末地开游戏方式", lambda: boot_stages._stage_endfield_start(cfg, notifier, log),
+                        scope=("script", "MaaEnd"))
         if self._stop_in_boot(log):
             return
         boot_stages._stage_selfcheck(cfg, notifier, log)
         if self._stop_in_boot(log):
             return
-        touches_automas("预更新", lambda: boot_stages._stage_preupdate(cfg, notifier, log))
+        touches_automas("预更新", lambda: boot_stages._stage_preupdate(cfg, notifier, log),
+                        scope=("all", ""))
         if self._stop_in_boot(log):
             return
         if not locked:
