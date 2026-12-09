@@ -242,18 +242,14 @@ def _install_claim():
         btn = self.click_dialog_right_button()
         if self.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                              time_out=3, settle_time=0.5):
-            if not _topup_takes_backup(self, "周本领奖："):
+            if not _topup_with_backup(self, "周本领奖："):
                 # 备用体力为 0 或读不出：这个框点下去花的是结晶溶剂、星声（10-12 15:29、15:31），不点。
                 _shot(self, "weekly_topup_no_backup")
                 self.log_info("结晶波片不足，取消并跳过本次周本（补充框上备用体力是 0 或读不出，"
                               "点下去会花结晶溶剂、星声，不点补充）")
-                self.back(after_sleep=1)
                 self.click_dialog_left_button()
                 _skip_short(self)
-            self.log_info("周本领奖：波片不够，动用备用体力")
-            self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
-            self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
-            self.back(after_sleep=1)
+            self.log_info("周本领奖：波片不够，动用备用体力")      # 补上了才记：中继按这句算花了备用（outcome._WEEKLY_TOPUP）
             self.click(btn, after_sleep=1)
             if self.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                                  time_out=3, settle_time=0.5):

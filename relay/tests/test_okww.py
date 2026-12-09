@@ -841,7 +841,7 @@ def _part_collector_verdicts_and_tables():
     O = "2026-09-07 11:29:12,120 INFO TaskExecutor FarmEchoTask:周本本周剩余次数原文: [本周剩余可收取次数：{k}/3_0.99]\n"
     CL = "2026-09-07 10:00:32,309 INFO TaskExecutor FarmEchoTask:周本领奖：已点确认\n"
     BK = "2026-09-07 10:00:35,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读确认领到，本周剩余 {k}/3→{n}/3\n"
-    SM = "2026-09-07 10:00:35,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读次数没变（{k}/3），这次没领到\n"
+    SM = "2026-09-07 10:00:35,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读次数没变（{k}/3），这次多半没领到，照常接着打\n"
     UR = "2026-09-07 10:00:35,000 INFO TaskExecutor FarmEchoTask:周本领奖：回读没读到本周剩余次数\n"
     NW = "2026-09-01 11:01:39,518 INFO TaskExecutor FarmEchoTask:波片不足挡住开启挑战，点取消跳过本次周本\n"
     STP = "2026-09-07 10:02:00,000 ERROR TaskExecutor FarmEchoTask:这一趟按失败结束：周本领奖：停下\n"
@@ -856,7 +856,7 @@ def _part_collector_verdicts_and_tables():
         _se(H + O.format(k=3) + "2026-09-07 10:06:50 INFO FarmEchoTask:teleport_to_boss prepared as realm\n"),
         _se(H + O.format(k=1) + NW),
         _se("2026-09-14 10:02:12 INFO GardenTask:乐园任务完成, 已达到上限\n"),
-    ), ((["周本（已完成，本周已领满）"], []), (["周本（已完成，领了 1 次，本周还剩 2 次）"], []),
+    ), ((["周本（已完成，本周已领满）"], []), ([], ["周本（未领满：只领了 1 次，本周还剩 2 次）"]),
         ([], ["周本（点了确认 1 次、领完没再读次数，没核实领到）"]),
         ([], ["周本（领完再读次数没变 1 次，没领到）"]),
         ([], ["周本（领完再读没读到剩余次数 1 次，没核实领到）"]),
@@ -2003,6 +2003,11 @@ def _part_weekly_claim_entry_revive_scroll():
     check("claim with backup topup", (_lap(t), t.events[:t.events.index("click:退出副本") + 1], "key:esc" in t.events,
           "周本领奖：回读确认领到，本周剩余 3/3→2/3" in t.logs, t._ark_weekly_left),
           ("on", ["incr", "walk", "key:f", "confirm", "rel:0.7,0.71", "rel:0.7,0.71", "back", "click:confirm-btn", "click:退出副本"], False, True, 2))
+    # 第一下点完补充框还在、备用已经是 0（框换成了结晶溶剂、星声那一页）：第二下不点，关框取消跳过
+    t_2nd = _task(left=3, pages=[PAGE[2]], screens=[TOPUP, TOPUP_D, tscr(41, 0)], gems=2)
+    check("backup top-up: dialog still up after the 1st click with backup 0 -> no 2nd click (solute / 星声 guard)",
+          (_lap(t_2nd), [e for e in t_2nd.events if e.startswith("rel:") or e in ("back", "cancel")], "weekly_topup_no_backup" in t_2nd.shots),
+          ("stop", ["rel:0.7,0.71", "back", "cancel"], True))
     t3 = _task(left=3, pages=[PAGE[2], PAGE[1], PAGE[0]], screens=[FULL, SETTLE] * 3)
     check("3/3->0/3 full run stops cleanly", ([_lap(t3), _lap(t3), _lap(t3)], t3.events.count("start"), t3.events[-1], t3.errors),
           (["on", "on", "stop"], 2, "main", []))
@@ -2340,6 +2345,8 @@ def _part_farm_hook_and_boss_material():
             elif weekly_mode == "already_done":
                 fe._ark_weekly_done = True
                 raise ns["TaskDisabledException"]()
+            elif weekly_mode == "left":
+                fe._ark_weekly_left = 1         # 正常返回，但最后一次回读还剩 1 次
             return None
         fe._body = _fe_body
         d = _wire(object.__new__(DailyTask))
@@ -2377,6 +2384,10 @@ def _part_farm_hook_and_boss_material():
         any("禁止刷日常体力" in m for m in dw_short.farms[ForgeryTask].logs),
         any("跳过日常刷体力" in m for m in dw_err.logs),
     ), (False, True, True))
+    dw_left = _daily_weekly(used=180, weekly_mode="left")
+    dw_left.run()
+    check("weekly boss returned normally but its last read-back says 1 left: stamina blocked too", (
+        any(isinstance(e, tuple) for e in EV), any("本周还剩 1 次没领" in m for m in dw_left.logs)), (False, True))
     tu = _wire(object.__new__(TacetTask)); tu.wait_ocr = lambda *a, **k: [_Box("26", 1), _Box("75/240", 2)]; tu.result = (False, 60)
     check("use_stamina tacet_drops & read", (tu.use_stamina(60), tu.shots, tu.read), ((False, 60), ["tacet_drops"], (75, 26, 101)))
     tu2 = _wire(object.__new__(TacetTask)); tu2.wait_ocr = lambda *a, **k: [_Box("挑战成功", 1)]; tu2.result = (True, 60); tu2.use_stamina(60)

@@ -221,17 +221,13 @@ def _boss_claim(task, owned, need):
     btn = task.click_dialog_right_button()
     if task.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                          time_out=3, settle_time=0.5):
-        if not _topup_takes_backup(task, BOSS_LINE):
+        if not _topup_with_backup(task, BOSS_LINE):
             # 备用体力为 0 或读不出：这个框点下去花的是结晶溶剂、星声（10-12 15:29、15:31），不点。
             _shot(task, "boss_material_topup_no_backup")
             task.log_info(f"{BOSS_LINE}补充框上备用体力是 0 或读不出，点下去会花结晶溶剂、星声，取消，不点补充")
-            task.back(after_sleep=1)
             task.click_dialog_left_button()
             return 0
-        task.log_info(f"{BOSS_LINE}游戏弹了备用体力框，动用备用体力")
-        task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
-        task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
-        task.back(after_sleep=1)
+        task.log_info(f"{BOSS_LINE}游戏弹了备用体力框，动用了备用体力")
         task.click(btn, after_sleep=1)
         if task.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
                              time_out=3, settle_time=0.5):

@@ -702,11 +702,15 @@ def _part_activity_and_okww_weekly():
           ((1, True, 1, 2, 1), (2, 3, None), ((3, 3), [f"周本领奖：回读确认领到，本周剩余 {k}/3→{k - 1}/3" for k in (3, 2, 1)], [], None, (2, 2), (1, 1, "周本领奖：本周三次已领满，回选等级页读一眼次数核对（读到 0/3 就不进本）")),
            ((False, ["weekly_claim_unchanged"], True), (False, [], True), (False, ["weekly_readback_mismatch"]), (False, 1, True), (True, None), (True, 2, True, True, [], None))))
 
+    # 中继认回读行用的正则，拿覆盖层自己当场写出来的句子核（82745ae9 改了后半句措辞，旧正则从此一条也认不到）
+    wc_of = lambda t: {k: v for k, v in outcome.weekly_claims("\n".join(t.logs)).items() if v}
+    check("relay reads the overlay's own read-back lines", (wc_of(t3), wc_of(tu2)),
+          ({"verified": 3, "attempted": 3}, {"unchanged": 1, "attempted": 1}))
     wd = tmpdir(); wp = lambda t: collector.parse_okww_log(_write(wd / "x.log", t))
     ws = lambda t: (wp(t).get("okww_steps") or [], wp(t).get("okww_step_errors") or [])
     wc = lambda t, l="周本领到了奖励": [c for c in outcome.okww_checks(t, expect_nest=False, expect_daily=False, expect_stamina=False) if (c.label == l if l else "周本" in c.label)]
     HD, OCR, CLM = _fe("info_set Teleport to Boss Weekly Challenge 0"), _fe("周本本周剩余次数原文: [本周剩余可收取次数：{k}/3_0.99, x60_0.79]"), _fe("周本领奖：已点确认")
-    BK, SM, SH = _fe("周本领奖：回读确认领到，本周剩余 {k}/3→{n}/3"), _fe("周本领奖：回读次数没变（{k}/3），这次没领到"), _fe("结晶波片不足，取消并跳过本次周本")
+    BK, SM, SH = _fe("周本领奖：回读确认领到，本周剩余 {k}/3→{n}/3"), _fe("周本领奖：回读次数没变（{k}/3），这次多半没领到，照常接着打"), _fe("结晶波片不足，取消并跳过本次周本")
     NW = _fe("波片不足挡住开启挑战，点取消跳过本次周本") + _fe("这一趟按失败结束：周本：结晶波片不够领奖（游戏提示「结晶波片不足，无法获取奖励」），点了取消，这一趟没打", lv="ERROR")
     cl = lambda k: CLM + BK.format(k=k, n=k - 1); three = HD + OCR.format(k=3) + cl(3) + OCR.format(k=2) + cl(2) + OCR.format(k=1) + cl(1)
     GO, TC, UF = _fe(outcome.WEEKLY_GO_CLAIM), _fe("enter combat None", cls="TacetTask"), ([], ["无音区（未进本）", "周本（未领满：只领了 2 次，本周还剩 1 次）"])
@@ -733,7 +737,7 @@ def _part_activity_and_okww_weekly():
             [(c.ok, outcome.WEEKLY_SHORT_SAY in c.detail, "没核实领到" in c.detail, texts.plain(c.label), texts.plain(c.detail)) for c in wc(mix, None)],
             bool(outcome.weekly_incomplete_reason(ONE + CLM + NW)), ds(ONE + CLM + NW), "次数没变" in outcome.weekly_incomplete_reason(ONE + CLM + SM.format(k=2) + SH), ds(ONE + CLM + SM.format(k=2) + SH),
             outcome._okww_steps_split(HD + OCR.format(k=1) + cl(1) + CLM + SH, 0), (outcome.weekly_incomplete_reason(ONE + NW), *outcome._okww_steps_split(ONE + NW, 0)))),
-          ([([f"周本（已完成，{s}）"], wl) for s, wl in (("领了 3 次，本周已领满", 0), ("领了 3 次，本周已领满", 0), ("领了 2 次，本周还剩 1 次", None), ("领了 1 次，本周还剩 2 次", None), ("领了 1 次，本周已领满", None))],
+          ([([f"周本（已完成，{s}）"] if s else [], wl) for s, wl in (("领了 3 次，本周已领满", 0), ("领了 3 次，本周已领满", 0), ("", None), ("", None), ("领了 1 次，本周已领满", None))],
            (True, [(False, True, [])], UF, [(False, True, [])], UF, [(False, [])], ([], ["周本（领了 1 次，之后出错，原因见失败于）"]), [(False, [])],
             ([], ["周本（领奖有异常：领了 3 次，本周已领满；另有点了确认 1 次、领完没再读次数，没核实领到）"]), [outcome.WEEKLY_SHORT_SAY],
             ([], ["周本（点了确认 3 次、领完没再读次数，没核实领到）"]), 1, 2, 2, None),
@@ -801,7 +805,7 @@ def _part_okww_outcome_nest_and_m6():
     wf = okww_checks(_fx("okww-1006-weekly-full.log").read_text(encoding="utf-8"), expect_nest=False, expect_daily=False, expect_stamina=False)
     check("weekly claims / shortages / 10-05",
           ((WB in okb(wb), okb(nwb).count("周本"), CR in pe(wb)), (WB not in okb(wbok), pe(wbok)), (WB in okb(wb + clk), wbd(wb + clk), CR in pe(wb + clk)),
-           wbd(wb + clk + _fe("周本领奖：回读次数没变（3/3），这次没领到")), WB in okb(wb + clk + _fe("周本领奖：回读没读到本周剩余次数")),
+           wbd(wb + clk + _fe("周本领奖：回读次数没变（3/3），这次多半没领到，照常接着打")), WB in okb(wb + clk + _fe("周本领奖：回读没读到本周剩余次数")),
            [CR in pe(wb + _fe(fl)) for fl in ("周本领奖：这一步没做成 WaitFailedException()", "周本领奖：没认出领奖弹窗，整屏读到 [x60_0.79]")],
            WB not in okb(wb.replace("3/3_1.00", "0/3_0.99") + "FarmEchoTask:本周周本次数已领满（0/3），不进本，跳过\n"),
            (bad(okww_checks(sh_o, expect_nest=False)), bad(okww_checks(sh_n, expect_nest=False)), [(c.label, c.ok) for c in okww_checks(wbok + sh_n.replace(wb, ""), expect_nest=False) if c.label.startswith("周本")]),

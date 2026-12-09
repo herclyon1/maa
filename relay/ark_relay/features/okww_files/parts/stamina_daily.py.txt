@@ -760,11 +760,14 @@ def _install_hooks():
                 raise
             except Exception as em:  # noqa: BLE001
                 self.log_info(f"周本异常后回主界面失败（{em!r}）")
-        if weekly_ok:
+        if weekly_ok and not getattr(farm_task, "_ark_weekly_done", False):
+            # 除了出事的标记，选等级页最后一次读到的剩余次数也算数：周本正常返回却明确还剩 > 0 次
+            # （上游复活上限、次数循环用满都会正常返回），一样是没结清（09-29 Claude 定的：一次打完，不许拆成三天）。
             inc = getattr(farm_task, "_ark_weekly_incomplete", None)
-            if inc and not getattr(farm_task, "_ark_weekly_done", False):
+            left = getattr(farm_task, "_ark_weekly_left", None)
+            if inc or (left or 0) > 0:
                 weekly_ok = False
-                weekly_err = str(inc)
+                weekly_err = str(inc or f"选等级页读到本周还剩 {left} 次没领")
         if not weekly_ok:
             weekly_stamina_block["blocked"] = True
             weekly_stamina_block["reason"] = weekly_err or "周本未完成"

@@ -459,6 +459,21 @@ def _topup_takes_backup(task, where) -> bool:
     return spare is not None and spare > 0
 
 
+def _topup_with_backup(task, where) -> bool:
+    """补充框（gem_add_stamina）弹出后用备用体力补一次，周本和强敌领奖共用。上游 use_stamina 在 (0.70, 0.71)
+    连点两下（第一下确认、第二下关掉获得提示）；每一下点之前框若还在，都先在框上核备用体力明确 > 0
+    （_topup_takes_backup）——第一下若把备用用光，框会换成结晶溶剂、星声那一页，第二下不能盲点。
+    返回 False＝没补，框已按返回键关掉，调用方取消、跳过这次领奖。"""
+    for n in range(2):
+        if (n == 0 or task.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05,
+                                        time_out=1, settle_time=0.5)) and not _topup_takes_backup(task, where):
+            task.back(after_sleep=1)
+            return False
+        task.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
+    task.back(after_sleep=1)
+    return True
+
+
 def _shot(task, name):
     try:
         task.screenshot(name)

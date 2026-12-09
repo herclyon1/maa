@@ -659,7 +659,8 @@ _BATTLE_PASS_CLOSED = "暂未开播"
 # logs one of the three read-back lines (written verbatim by the overlay).
 WEEKLY_CLICKED = "周本领奖：已点确认"
 WEEKLY_CLAIM_OK = re.compile(r"周本领奖：回读确认领到，本周剩余 (\d+)/3→(\d+)/3")
-WEEKLY_CLAIM_SAME = re.compile(r"周本领奖：回读次数没变（(\d+)/3），这次没领到")
+# 只认到括号为止：覆盖层后半句改过措辞（82745ae9 起是「这次多半没领到，照常接着打」），旧正则从此一条也认不到
+WEEKLY_CLAIM_SAME = re.compile(r"周本领奖：回读次数没变（(\d+)/3）")
 WEEKLY_CLAIM_UNREAD = "周本领奖：回读没读到本周剩余次数"
 # The pre-entry reading, e.g. 「本周剩余可收取次数：2/3」 inside 周本本周剩余次数原文.
 WEEKLY_READ = re.compile(r"本周剩余可收取次数[：:]\s*(\d+)\s*[/／]\s*(\d+)")
@@ -2086,7 +2087,8 @@ def _okww_steps_split(text: str, entries: int, done: "set | None" = None) -> "tu
             remain = weeklyboss.left_after_claims(t)
             where = "本周剩余次数没读到" if remain is None else "本周已领满" if remain == 0 else f"本周还剩 {remain} 次"
             extra = (f"；另有{unverified}" if unverified else "") + ("；剩下的奖励没领：结晶波片不足" if short else "")
-            if (stopped and not short) or incomplete or unverified or remain is None or short:
+            # 还剩次数一律不算完成（09-29 Claude 定的：周一一次打完，不许一天一次拆成三天）
+            if stopped or incomplete or unverified or short or remain != 0:
                 step_errors.append(f"周本（{'未领满：只领了' if remain is not None and remain > 0 else '领奖有异常：领了'} {claims} 次，{where}{extra}）")
             else:
                 steps.append(f"周本（已完成，领了 {claims} 次，{where}）"); done.add(WEEKLY_BOSS_KEY)
