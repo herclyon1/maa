@@ -1,42 +1,32 @@
 """Who started a run: AUTO-MAS's timer, the relay, or a person at AUTO-MAS itself.
 
-AUTO-MAS writes one line per task it creates, in its own debug/app.log:
+AUTO-MAS's runtime-snapshot lists every running task with its `trigger`
+(app/models TaskTriggerReason: manual / timed / startup / cycle). It used to log one
+「业务调度 | 创建任务: <id>, 模式: …, 触发来源: …」 line per task in debug/app.log; since its
+2026-11-16 update (the repo backend) it writes none (the machine's app.log, read 12-09: 0 such
+lines since 11-20), and this module read nothing for three weeks without a word. Now every
+snapshot the relay reads (Engine._run_watch, each tick) is remembered here (`remember`,
+TASKS_FILE): taskId -> trigger, mode, first and last seen; a task the newest snapshot no
+longer lists has ended. A listed task without a known `trigger` is said at once (WARNING,
+the group): never again silently "nobody started anything by hand".
 
-and later 「任务结束: <id>」, 「任务 <id> 已结束」 or 「中止任务: <id>」. The id is the
-taskId that runtime-snapshot reports.
-
-「manual_task」 is every start that is not AUTO-MAS's own timer, including the relay's
-/api/dispatch/start (a rerun after a game update, the phone's 「run now」). The relay
-records each start it makes (`note_dispatch`); a task is **hand-started** when it is
-manual_task and no relay start matches it.
+「manual」 is every start that is not AUTO-MAS's own timer, including the relay's own
+/api/dispatch/start (a make-up, a rerun after a game update, the phone's 「run now」). The
+relay records each start it makes with the taskId AUTO-MAS answers (`note_dispatch`); a
+task is **hand-started** when it is manual and no relay start matches it.
 
 scripts/mac/run-one.sh (dispatch_guard.py) does not note its starts (state file:
 only phone/commands.py writes it). A session's own run is not the shift either, so it
 counting as hand-started is right: no make-up, no shift checks, and shutdown.py
 (_off_shift) keeps the machine on after it.
 
-When app.log cannot be read or has no line for the run, nothing is hand-started.
-
-D-50 加固（白话）：
-* 读日志跨轮转：AUTO-MAS 每次启动都会把 app.log 轮转成旧文件；一个任务在轮转前创建、
-  轮转后结束，只读 app.log 就看不到它的「创建任务」那一行。现在把最近一天内改过的
-  轮转旧文件（app.<时间>.log、app.log.<数字>）按时间顺序接在 app.log 前面一起读。
-* 和 taskId 强绑定：中继记下自己发起的运行时可以带上 AUTO-MAS 给的 taskId；带了 taskId
-  的记录只认那一个任务，不再按时间窗口去套旁边别的任务。没带 taskId 的老记录照旧按时间
-  窗口认，但手里有整份任务列表时，一条记录只认窗口里紧跟它建的那一个手动任务——中继发起
-  一次只会建一个任务，同一分钟里有人在 AUTO-MAS 上又点了一个，那一个就是人开的。
-* 多任务并发：调用方知道这次尝试属于哪个 taskId 时（hand_started_at 的 task_id），
-  直接按那个任务判，不因旁边同时开着别的任务就一律判成「不知道」。不给 task_id 时
-  仍是原来的保守判法（同时开着的必须全是人开的）。
+A run no snapshot was read for (the relay down, AUTO-MAS not answering) is not hand-started.
 """
 from __future__ import annotations
 
 import json
 import logging
-import re
-import stat
 import threading
-import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -45,20 +35,30 @@ from ark_relay.core.config import SERVER_TZ, atomic_write_text
 
 log = logging.getLogger("ark.trigger")
 _DISPATCH_LOCK = threading.Lock()
-_APP_LOG_ERR_SAID: set[str] = set()
 
-MANUAL = "manual_task"
+MANUAL = "manual"
+KNOWN_TRIGGERS = frozenset({MANUAL, "timed", "startup", "cycle"})
 
-_STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? \|[^|]*\| 业务调度 \| "
-_CREATE = re.compile(_STAMP + r"创建任务: ([0-9a-fA-F-]+), 模式: (\S+), 触发来源: (\S+)")
-_END = re.compile(_STAMP + r"(?:任务结束: ([0-9a-fA-F-]+)|任务 ([0-9a-fA-F-]+) 已结束|中止任务: ([0-9a-fA-F-]+))")
-
-# The relay's own starts, so that 「manual_task」 can be told apart from a person.
+# The relay's own starts, so that 「manual」 can be told apart from a person.
 DISPATCH_FILE = "relay-dispatches.json"
 KEEP_DAYS = 3
 # A dispatch call returns once AUTO-MAS has created the task; allow for a slow API.
 MATCH_BEFORE_S = 5
 MATCH_AFTER_S = 60
+# The taskId AUTO-MAS answers a dispatch with goes onto that dispatch's own note, made just before the call.
+TAG_WITHIN = timedelta(minutes=5)
+
+# The tasks the relay saw in AUTO-MAS's runtime-snapshot: {"open": [ids listed last], "tasks":
+# {id: {trigger, mode, first, last}}}. Written when the listed set changes, and every SAVE_EVERY
+# while a task is listed (its end is its last sighting; memory keeps it exact meanwhile).
+TASKS_FILE = "automas-tasks.json"
+SAVE_EVERY = timedelta(seconds=60)
+# A task is first seen at the relay's next tick after AUTO-MAS created it: a script attempt
+# that started up to this long before that sighting still belongs to it.
+SEEN_LATE = timedelta(minutes=2)
+_TASKS_LOCK = threading.Lock()
+_SEEN: dict = {}            # state_dir -> {"open", "tasks", "saved"}: the file, kept in memory
+_UNKNOWN_SAID: set[str] = set()
 
 
 @dataclass
@@ -70,124 +70,75 @@ class Task:
     ended: datetime | None = None
 
 
-def _when(s: str) -> datetime | None:
+def _at(v) -> datetime | None:
     try:
-        return datetime.fromisoformat(s).replace(tzinfo=SERVER_TZ)
+        t = datetime.fromisoformat(str(v))
     except ValueError:
-        log.info("解析 AUTO-MAS 调度日志时间戳失败：%r", s)
         return None
+    return t if t.tzinfo else t.replace(tzinfo=SERVER_TZ)
 
 
-def parse(lines) -> list[Task]:
-    """Every task AUTO-MAS created in these app.log lines, with its end when logged."""
-    tasks: dict[str, Task] = {}
-    for line in lines:
-        if "业务调度" not in line:
-            continue
-        if m := _CREATE.match(line):
-            # 同一个任务的「创建任务」行出现两次（轮转旧文件和新文件里各有一份）时只认第一次，
-            # 不能让后面那份把已经读到的结束时间冲掉。
-            if m.group(2) not in tasks:
-                ts = _when(m.group(1))
-                if ts is not None:
-                    tasks[m.group(2)] = Task(m.group(2), m.group(3), m.group(4), ts)
-        elif m := _END.match(line):
-            t = tasks.get(m.group(2) or m.group(3) or m.group(4))
-            if t is not None and t.ended is None:
-                ts = _when(m.group(1))
-                if ts is not None:
-                    t.ended = ts
-    return sorted(tasks.values(), key=lambda t: t.created)
-
-
-# 轮转旧文件的两种名字：loguru 式 app.2026-11-28_21-20-01_123456.log，logging 式 app.log.1。
-_ROTATED = re.compile(r"^app\.(?:log\.\d+|[0-9][^/\\]*\.log)$")
-# 最多接几个轮转旧文件、每个最多读多少字节（只读末尾）：AUTO-MAS 一次启动一个文件，
-# 一天顶多几个；读太多只会拖慢每一跳。
-ROTATED_MAX_FILES = 3
-ROTATED_MAX_BYTES = 8 * 1024 * 1024
-
-
-def _log_files(automas_dir, now_wall: float | None = None) -> list[Path]:
-    """要读的日志文件，旧的在前：最近 OPEN_CAP（再加一小时余量）里改过的轮转旧文件，
-    最后是 app.log 本身。目录列不出来时只读 app.log。"""
-    debug = Path(automas_dir) / "debug"
-    current = debug / "app.log"
-    cutoff = (time.time() if now_wall is None else now_wall) - OPEN_CAP.total_seconds() - 3600
-    rotated: list[tuple[float, str, Path]] = []
-    try:
-        entries = list(debug.iterdir())
-    except FileNotFoundError:
-        entries = []
-    except OSError as exc:
-        log.debug("列 AUTO-MAS 调度日志目录 %s 失败：%s", debug, exc)
-        log.warning("查看调度日志目录失败，本轮判不出任务来源", exc_info=True)
-        entries = []
-    for p in entries:
-        if not _ROTATED.match(p.name):
-            continue
+def _load(state_dir) -> dict:
+    """The remembered tasks of `state_dir` (memory first, then TASKS_FILE); {} when none."""
+    key = str(state_dir)
+    if key not in _SEEN:
         try:
-            st = p.stat()
+            got = json.loads((Path(state_dir) / TASKS_FILE).read_text(encoding="utf-8"))
         except FileNotFoundError:
-            continue
-        except OSError as exc:
-            log.debug("读取轮转调度日志文件属性失败（%s）：%s", p.name, exc)
-            log.info("读取历史调度日志属性失败，已跳过该文件", exc_info=True)
-            continue
-        # 只认普通文件：忽略恰好叫 app.log.99 这类名字的子目录，免得挤占 ROTATED_MAX_FILES 名额。
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        if st.st_mtime >= cutoff:
-            rotated.append((st.st_mtime, p.name, p))
-    rotated.sort()
-    return [p for _m, _n, p in rotated[-ROTATED_MAX_FILES:]] + [current]
+            got = {}
+        except (OSError, ValueError) as exc:
+            log.debug("读不出记下的调度程序任务 %s：%s", TASKS_FILE, exc)
+            log.warning("读不出记下的调度程序任务（谁开的），这之前的运行按不是手动开的算", exc_info=True)
+            got = {}
+        got = got if isinstance(got, dict) else {}
+        _SEEN[key] = {"open": list(got.get("open") or []), "tasks": dict(got.get("tasks") or {}), "saved": None}
+    return _SEEN[key]
 
 
-def _read_tail(path: Path, limit: int) -> str | None:
-    """文件末尾最多 limit 字节的文字；读不了是 None。从中间截断时丢掉第一行半截。"""
+def remember(state_dir, snap, now: datetime | None = None) -> None:
+    """Remember the tasks of one AUTO-MAS runtime-snapshot (None: AUTO-MAS not asked). Never raises."""
+    if not state_dir or not isinstance(snap, dict):
+        return
+    now = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
+    listed = [t for t in snap.get("tasks") or [] if isinstance(t, dict) and str(t.get("taskId") or "")]
     try:
-        with path.open("rb") as fh:
-            size = fh.seek(0, 2)
-            fh.seek(max(0, size - limit))
-            text = fh.read().decode("utf-8", errors="replace")
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        log.debug("读取轮转调度日志 %s 失败：%s", path.name, exc)
-        log.info("读取历史调度日志失败，已跳过该文件", exc_info=True)
-        return None
-    return text.split("\n", 1)[-1] if size > limit else text
+        with _TASKS_LOCK:
+            mem = _load(state_dir)
+            ids = []
+            for t in listed:
+                tid, trig = str(t["taskId"]), str(t.get("trigger") or "")
+                ids.append(tid)
+                if trig not in KNOWN_TRIGGERS and trig not in _UNKNOWN_SAID:
+                    _UNKNOWN_SAID.add(trig)
+                    log.warning("调度程序运行快照里任务的「触发原因」认不出（trigger=%r），认不出哪趟是人手动开的，"
+                                "手动单跑会被当成班次（补跑、跑完关机都照班次办）", trig or None)
+                mem["tasks"].setdefault(tid, {"trigger": trig, "mode": str(t.get("mode") or ""),
+                                              "first": now.isoformat()})["last"] = now.isoformat()
+            if ids == mem["open"] and (not ids or (mem["saved"] is not None and now - mem["saved"] < SAVE_EVERY)):
+                return
+            cutoff = now - timedelta(days=KEEP_DAYS)
+            mem["tasks"] = {k: v for k, v in mem["tasks"].items() if (_at(v.get("last")) or cutoff) > cutoff or k in ids}
+            mem["open"], mem["saved"] = ids, now
+            p = Path(state_dir) / TASKS_FILE
+            p.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(p, json.dumps({"open": ids, "tasks": mem["tasks"]}, ensure_ascii=False))
+    except Exception:  # noqa: BLE001 - never breaks the tick
+        log.warning("没能记下调度程序运行快照里的任务（谁开的），这一跳的不算手动开的", exc_info=True)
 
 
-def read(automas_dir) -> list[Task]:
-    """The tasks in AUTO-MAS's app.log and its recent rotations (oldest first); [] when
-    app.log cannot be read (non-FileNotFoundError logs WARNING)."""
-    if not automas_dir:
+def read(state_dir) -> list[Task]:
+    """The tasks the relay saw in AUTO-MAS's runtime-snapshot (oldest first); open ones have no end."""
+    if not state_dir:
         return []
-    files = _log_files(automas_dir)
-    path = files[-1]
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return []
-    except OSError as exc:
-        key = f"{path}:{type(exc).__name__}"
-        if key not in _APP_LOG_ERR_SAID:
-            log.debug("读取 AUTO-MAS 调度日志 %s 失败：%s", path.name, exc)
-            log.warning("读取调度日志失败，本次判不出任务来源", exc_info=True)
-            _APP_LOG_ERR_SAID.clear()
-            _APP_LOG_ERR_SAID.add(key)
-        return []
-    _APP_LOG_ERR_SAID.clear()
-    lines: list[str] = []
-    for old in files[:-1]:
-        if got := _read_tail(old, ROTATED_MAX_BYTES):          # 某个旧文件读不了就跳过它，不连累 app.log
-            lines.extend(got.splitlines())
-    lines.extend(text.splitlines())
-    return parse(lines)
+    with _TASKS_LOCK:
+        mem = _load(state_dir)
+        out = [Task(tid, str(e.get("mode") or ""), str(e.get("trigger") or ""), first,
+                    None if tid in mem["open"] else _at(e.get("last")))
+               for tid, e in mem["tasks"].items() if isinstance(e, dict) and (first := _at(e.get("first")))]
+    return sorted(out, key=lambda t: t.created)
 
 
-# A task with no end line (AUTO-MAS restarted mid-run) stops counting as open after this.
+# A task still listed when the relay last looked (it went down mid-run) stops counting as open after this.
 OPEN_CAP = timedelta(hours=24)
 
 
@@ -204,12 +155,12 @@ def _same_task(a: str, b: str) -> bool:
 
 
 def tasks_at(tasks: list[Task], when: datetime) -> list[Task]:
-    """Every task open when a script attempt started at `when` (two seconds of slack for
-    the clocks' rounding). Naive `when` is normalized to SERVER_TZ."""
+    """Every task open when a script attempt started at `when` (a task first seen up to
+    SEEN_LATE after it counts). Naive `when` is normalized to SERVER_TZ."""
     if when.tzinfo is None:
         when = when.replace(tzinfo=SERVER_TZ)
     return [t for t in tasks
-            if t.created <= when + timedelta(seconds=2)
+            if t.created - SEEN_LATE <= when
             and (t.ended >= when if t.ended else when - t.created <= OPEN_CAP)]
 
 
@@ -277,10 +228,14 @@ def note_dispatch(state_dir, what: str, now: datetime | None = None, task_id: st
             at = _dispatch_at(d)
             if at is not None and at >= cutoff:
                 keep.append(d)
-        entry = {"at": now.isoformat(), "what": what}
-        if str(task_id or "").strip():
-            entry["task_id"] = str(task_id).strip()
-        keep.append(entry)
+        tid = str(task_id or "").strip()
+        # 派发前先记下（没有 taskId）、调度程序回了 taskId 再补到同一条上：一次派发一条记录
+        mine = next((d for d in reversed(keep) if tid and d.get("what") == what and not d.get("task_id")
+                     and now - (_dispatch_at(d) or cutoff) <= TAG_WITHIN), None)
+        if mine is not None:
+            mine["task_id"] = tid
+        else:
+            keep.append({"at": now.isoformat(), "what": what, **({"task_id": tid} if tid else {})})
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(p, json.dumps(keep, ensure_ascii=False))
@@ -351,7 +306,7 @@ def _relay_started(task: Task, dispatches: list[dict], tasks: list[Task] | None 
 def hand_started_task(task: Task | None, state_dir, tasks: list[Task] | None = None) -> bool:
     """A task a person started at AUTO-MAS: manual_task and not one of the relay's own.
 
-    tasks：同一份 app.log 里读到的全部任务（有就给），用来一条中继记录只认一个任务。"""
+    tasks：read() 读到的全部任务（有就给），用来一条中继记录只认一个任务。"""
     if task is None or task.source != MANUAL:
         return False
     return not _relay_started(task, _read_dispatches(state_dir), tasks)
@@ -376,7 +331,7 @@ def hand_started_at(tasks: list[Task], when: datetime, state_dir, task_id: str =
     return open_[-1]
 
 
-def hand_started(automas_dir, state_dir, when: datetime, task_id: str = "") -> Task | None:
+def hand_started(state_dir, when: datetime, task_id: str = "") -> Task | None:
     """The hand-started task a run starting at `when` belongs to, or None (scheduled,
     the relay's own, or not known - all of which keep today's behaviour)."""
-    return hand_started_at(read(automas_dir), when, state_dir, task_id=task_id)
+    return hand_started_at(read(state_dir), when, state_dir, task_id=task_id)

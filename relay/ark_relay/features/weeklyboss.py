@@ -268,7 +268,7 @@ class WeeklyBossGate(WeekGate):
             return False
 
         from ark_relay.core import engine as _engine  # noqa: PLC0415
-        if _engine.script_config_open(self.automas_dir, now=now):
+        if _engine.script_config_open():
             if self._last_error != "config-open":
                 log.info("AUTO-MAS 正在编辑脚本设置，本轮暂缓修改鸣潮周本母本配置")
                 self._last_error = "config-open"

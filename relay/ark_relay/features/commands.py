@@ -486,7 +486,7 @@ def _set_master(cmd: dict) -> tuple[bool, str]:
         return False, "set_master 需要 game、path 和 value"
     if not (automas := _automas_dir()):
         return False, "ARK_AUTOMAS_DIR 未设置"
-    if engine_mod.script_config_open(automas):
+    if engine_mod.script_config_open():
         return False, "AUTO-MAS 正在「设置脚本」，现在改设置会在关窗时被覆盖，请先关掉设置脚本再改"
     writers = {
         "MaaEnd": lambda: mastercfg.write_maaend(automas, _cfg().maaend_dir, path, cmd["value"]),
@@ -666,11 +666,12 @@ def restore_script_in_queue(rec: dict) -> bool:
     return ok
 
 
-def _note_dispatch(what: str) -> None:
-    """AUTO-MAS labels this start 「manual_task」 like a click on its own screen; note it as
-    the relay's, so its failures keep their alarms (trigger.py)."""
+def _note_dispatch(what: str, task_id: str = "") -> None:
+    """AUTO-MAS labels this start 「manual」 like a click on its own screen; note it as
+    the relay's, so its failures keep their alarms (trigger.py). Noted before the call and
+    tagged with the taskId AUTO-MAS answers (TaskCreateOut) once it has."""
     from ark_relay.features import trigger  # noqa: PLC0415
-    trigger.note_dispatch(_state_dir(), what)
+    trigger.note_dispatch(_state_dir(), what, task_id=task_id)
 
 
 # AUTO-MAS's /api/dispatch/start body: TaskCreateIn {mode, tasks} (app/api/dispatch.py, extra
@@ -734,7 +735,11 @@ def _start_dispatch(label: str, where: str, what: str, started: str, **ids: str)
         r = _mas("/api/dispatch/start", dispatch_body(**ids))
     except Exception as exc:  # noqa: BLE001
         return False, f"{label}没能启动: {START_SHAPE_REFUSED if getattr(exc, 'code', None) == 422 else exc}"
-    return (True, started) if str(r.get("status")) == "success" else (False, f"{label}没能启动: {r.get('message')}")
+    if str(r.get("status")) != "success":
+        return False, f"{label}没能启动: {r.get('message')}"
+    if tid := str(r.get("taskId") or ""):
+        _note_dispatch(what, tid)
+    return True, started
 
 
 def _run_now(queue: str, *, shutdown_after: bool = False) -> tuple[bool, str]:

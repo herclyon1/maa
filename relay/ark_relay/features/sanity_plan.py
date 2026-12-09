@@ -271,7 +271,7 @@ def set_plan(automas_dir: "Path | None", tab: str, line: str = "",
         maaend_dir = plan.script_dir(automas_dir, "MaaEnd")
     if err := _validate_plan(tab, line, rewards_set, maaend_dir):
         return False, err
-    if engine_mod.script_config_open(automas_dir):
+    if engine_mod.script_config_open():
         return False, "AUTO-MAS 正在「设置脚本」，现在改理智方案会在关窗时被覆盖，请先关掉设置脚本再改"
     d = master_config_dir(automas_dir, MARKER)
     if d is None:

@@ -321,7 +321,7 @@ class GardenGate(WeekGate):
         tasks.append(TASK_NAME) if want_on else tasks.remove(TASK_NAME)
         cfg[KEY] = tasks
         from ark_relay.core import engine  # noqa: PLC0415 - engine imports the features
-        if engine.script_config_open(self.automas_dir, now):
+        if engine.script_config_open():
             # AUTO-MAS copies its open 「设置脚本」 session back over the master when it
             # closes: a write now would be undone. The next enforce() tries again.
             return self._say_once("script-config-open", _log_garden.info, "调度程序正开着「设置脚本」，周常乐园开关等它关了再改")

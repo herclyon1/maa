@@ -1057,24 +1057,25 @@ def _part_scriptconfig_race_v510_and_yaml_roundtrip():
 
     # 1. ScriptConfig race guard & controller cache sync
     rsc = tmpdir("r09-"); ams, sts = rsc / "automas", rsc / "state"
-    (ams / "debug").mkdir(parents=True); (ams / "config").mkdir(parents=True); alog = ams / "debug" / "app.log"
+    (ams / "debug").mkdir(parents=True); (ams / "config").mkdir(parents=True)
     wsc = lambda ctl=True: _put_master({"instances": [{"id": "automas", "name": "AUTO-MAS", "controllerName": "Win32", "tasks": [
         {"taskName": "ProtocolSpace", "enabled": True, "enabledByController": {"Win32": ctl}, "optionValues": {"ProtocolSpaceTab": _sel("OperatorProgression"), "OperatorProgression": _sel("T-Creds")}},
         {"taskName": "AutoEssence", "enabled": False, "enabledByController": {"Win32": False}, "optionValues": {"AutoEssenceMenu": _sel("Random"), "AutoEssenceChooseLocation": _cb("Hub")}}]}]}, ams, indent=2)
     now = datetime.now(tz=SERVER_TZ).replace(microsecond=0)
-    ol = f"{now - timedelta(minutes=2):%Y-%m-%d %H:%M:%S}.100 | INFO | 业务调度 | 创建任务: ac990001-0000-1111-2222-333344445555, 模式: ScriptConfig, 触发来源: manual_task\n"
-    cl = f"{now - timedelta(seconds=10):%Y-%m-%d %H:%M:%S}.200 | INFO | 业务调度 | 任务结束: ac990001-0000-1111-2222-333344445555\n"
-    ss, sn = dict(eng_mod._BUSY_SEEN), eng_mod._automas_snapshot
-    os.environ.update(ARK_AUTOMAS_DIR=str(ams), ARK_STATE_DIR=str(sts)); eng_mod._BUSY_SEEN.update(state_dir=sts, automas_dir=ams)
+    # 「设置脚本」开着：AUTO-MAS 运行快照里列着一个 ScriptConfig 任务（它 11-16 更新后的写法）
+    sc_open = {"tasks": [{"taskId": "ac990001-0000-1111-2222-333344445555", "mode": "ScriptConfig", "trigger": "manual",
+                          "task": {"info": {"status": "running"}}}]}
+    sn = eng_mod._automas_snapshot
+    os.environ.update(ARK_AUTOMAS_DIR=str(ams), ARK_STATE_DIR=str(sts))
     try:
-        alog.write_text(ol, encoding="utf-8"); eng_mod._automas_snapshot = lambda: {"tasks": []}; wsc(); bsc = _master_file(ams).read_text(encoding="utf-8")
+        eng_mod._automas_snapshot = lambda: sc_open; wsc(); bsc = _master_file(ams).read_text(encoding="utf-8")
         okm, mm = commands._set_master({"game": "MaaEnd", "path": "ProtocolSpace/@enabled", "value": False}); okp, mp = sanity_plan.set_plan(ams, "Essence")
-        b1 = (eng_mod._automas_busy(now=now), eng_mod.script_config_open(ams, now=now), okm, "设置脚本" in mm, okp, "设置脚本" in mp, _master_file(ams).read_text(encoding="utf-8") == bsc)
-        alog.write_text(ol + cl, encoding="utf-8"); b2 = (eng_mod._automas_busy(now=now), eng_mod.script_config_open(ams, now=now))
+        b1 = (eng_mod._automas_busy(), eng_mod.script_config_open(), okm, "设置脚本" in mm, okp, "设置脚本" in mp, _master_file(ams).read_text(encoding="utf-8") == bsc)
+        eng_mod._automas_snapshot = lambda: {"tasks": []}; b2 = (eng_mod._automas_busy(), eng_mod.script_config_open())
         syncs = [(wsc(False), ok := fn()[0], ps := mastercfg._maaend_task(_read_master(ams), "ProtocolSpace"), (ok, ps["enabled"], ps["enabledByController"]["Win32"]))[-1]
                  for fn in (lambda: sanity_plan.set_plan(ams, "OperatorProgression", "T-Creds"), lambda: mastercfg.write_maaend(ams, None, "ProtocolSpace/@enabled", True))]
         check("ScriptConfig race & sync", (b1, b2, syncs), ((True, True, False, True, False, True, True), (False, False), [(True, True, True)] * 2))
-    finally: eng_mod._automas_snapshot = sn; eng_mod._BUSY_SEEN.clear(); eng_mod._BUSY_SEEN.update(ss)
+    finally: eng_mod._automas_snapshot = sn
 
     # 2. AUTO-MAS v5.10 users: schema, readers, CRLF, type key guard, lowercase info_view
     mu, uu, eu, ou = "754d129e-d587-435b-b75f-a0b91aac7020", "12eaa794-6946-4b07-8d6c-22b01d8160bc", "59da8762-8fa7-4260-8aee-10f9ca00097a", "c5e96ddc-aae9-4a73-b6fe-1312a417382d"

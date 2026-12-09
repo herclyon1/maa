@@ -441,89 +441,59 @@ def _part_d49_fetch_retry_and_edges():
 
 # ── D-50 ───────────────────────────────────────────────────────────
 
-_APP = "{ts}.123 | INFO     | 业务调度 | {what}\n"
+# 12-09 早班（北京 09:00）真机 runtime-snapshot 09:01:12 那一个任务（GET 只读取回，只留 trigger.py 读的字段）
+REAL_0909 = {"tasks": [{"taskId": "86b62024-f353-4ab7-b9c3-bbdf47dd00fa", "mode": "AutoProxy", "trigger": "timed", "targetId": "cc32e55a-55d0-408d-980d-642e66d111ae",
+                        "task": {"info": {"status": "running"}}}]}
 
 
-def _create(ts, tid, source="manual_task", mode="AutoProxy"):
-    return _APP.format(ts=ts, what=f"创建任务: {tid}, 模式: {mode}, 触发来源: {source}")
-
-
-def _end(ts, tid):
-    return _APP.format(ts=ts, what=f"任务结束: {tid}")
-
-
-def _part_d50_rotation():
-    """trigger.read joins the recent rotated app.log files (oldest first) in front of app.log."""
+def _part_d50_snapshot():
+    """Who started a task comes from AUTO-MAS's runtime-snapshot `trigger` (its app.log stopped
+    logging 「创建任务…触发来源」 with the 2026-11-16 update): remembered every tick, read back."""
+    from ark_relay.core.config import SERVER_TZ
     from ark_relay.features import trigger
+    from _fakes import _LogGrab
 
-    A = "aaaaaaaa-0000-0000-0000-000000000001"
-    B = "bbbbbbbb-0000-0000-0000-000000000002"
-    C = "cccccccc-0000-0000-0000-000000000003"
-    d = tmpdir("b6-trig-")
-    dbg = d / "debug"
-    dbg.mkdir()
-    (dbg / "app.2026-11-28_21-20-01_123456.log").write_text(_create("2026-11-28 21:30:00", A), encoding="utf-8")
-    (dbg / "app.log").write_text(_end("2026-11-28 22:10:00", A) + _create("2026-11-28 22:20:00", B),
-                                 encoding="utf-8")
-    tasks = trigger.read(d)
-    check("轮转前建、轮转后结束的任务：读得到，结束时刻也对上",
-          [(t.id[:8], t.ended.strftime("%H:%M") if t.ended else None) for t in tasks],
-          [("aaaaaaaa", "22:10"), ("bbbbbbbb", None)])
+    def at(hh, mm, ss=0):
+        return datetime(2026, 12, 9, hh, mm, ss, tzinfo=SERVER_TZ)
 
-    print("\n[logging 式 app.log.1 也认；太旧的轮转文件不读]")
-    (dbg / "app.log.1").write_text(_create("2026-11-28 20:00:00", C), encoding="utf-8")
-    old = dbg / "app.2026-11-20_08-45-00_000000.log"
-    old.write_text(_create("2026-11-20 09:00:00", "dddddddd-0000-0000-0000-000000000004"), encoding="utf-8")
-    t_old = time.time() - 3 * 86400
-    os.utime(old, (t_old, t_old))
-    ids = [t.id[:8] for t in trigger.read(d)]
-    check("app.log.1 读到了", "cccccccc" in ids, True)
-    check("三天前的轮转文件没读", "dddddddd" in ids, False)
-    (dbg / "app.log.lock").write_text(_create("2026-11-28 20:01:00", "eeeeeeee-0000-0000-0000-000000000005"),
-                                      encoding="utf-8")
-    check("不像轮转文件的名字不读", "eeeeeeee" in [t.id[:8] for t in trigger.read(d)], False)
+    print("[12-09 早班真机快照回放：定时开的，不算手动]")
+    s = tmpdir("b6-snap-")
+    trigger.remember(s, REAL_0909, at(9, 0, 5))
+    got = trigger.read(s)
+    check("读回 trigger=timed、还开着", [(t.id, t.source, t.ended) for t in got], [(REAL_0909["tasks"][0]["taskId"], "timed", None)])
+    check("早班那趟不是人手动开的", (trigger.hand_started(s, at(9, 0, 3)), trigger.hand_started_task(got[0], s)), (None, False))
+    trigger.remember(s, {"tasks": []}, at(9, 40))
+    check("快照里没了＝结束了，结束时刻是最后一次看见", [t.ended for t in trigger.read(s)], [at(9, 0, 5)])
+    trigger._SEEN.clear()
+    check("写进了文件：重启后读得回", [(t.source, t.ended) for t in trigger.read(s)], [("timed", at(9, 0, 5))])
 
-    print("\n[轮转文件最多接 ROTATED_MAX_FILES 个，接最新的]")
-    d2 = tmpdir("b6-trig-many-")
-    (d2 / "debug").mkdir()
-    base = time.time() - 3600
-    for i in range(5):
-        p = d2 / "debug" / f"app.log.{i + 1}"
-        p.write_text(_create(f"2026-11-28 1{i}:00:00", f"{i}{i}{i}{i}{i}{i}{i}{i}-0000-0000-0000-00000000000{i}"),
-                     encoding="utf-8")
-        os.utime(p, (base + i * 60, base + i * 60))
-    (d2 / "debug" / "app.log").write_text("", encoding="utf-8")
-    # 撞名的子目录不能占掉 ROTATED_MAX_FILES 名额（Warn 2）
-    fake_dir = d2 / "debug" / "app.log.99"
-    fake_dir.mkdir()
-    os.utime(fake_dir, (base + 999, base + 999))
-    fake_dir2 = d2 / "debug" / "app.2026-11-29_23-59-59.log"
-    fake_dir2.mkdir()
-    os.utime(fake_dir2, (base + 1000, base + 1000))
-    got_files = [p.name for p in trigger._log_files(d2)]
-    check("同名目录不进 _log_files 列表", ("app.log.99" in got_files, "app.2026-11-29_23-59-59.log" in got_files),
-          (False, False))
-    got = sorted(t.id[:1] for t in trigger.read(d2))
-    check(f"只读最新的 {trigger.ROTATED_MAX_FILES} 个（不被同名目录挤占）", got, ["2", "3", "4"])
+    print("\n[按 AUTO-MAS 源码 manual 的写法造的快照：人开的，留机、不补跑]")
+    MAN = {"tasks": [{"taskId": "66666666-0000-0000-0000-000000000006", "mode": "AutoProxy", "trigger": "manual",
+                      "task": {"info": {"status": "running"}}}]}
+    s2 = tmpdir("b6-snap-man-")
+    trigger.remember(s2, MAN, at(14, 0, 3))
+    hand = trigger.hand_started(s2, at(14, 0, 1))
+    check("没有中继派发记录：判成人手动开的", hand and hand.id, MAN["tasks"][0]["taskId"])
+    s3 = tmpdir("b6-snap-relay-")
+    trigger.note_dispatch(s3, "脚本 MAA", now=at(14, 0, 0))
+    trigger.note_dispatch(s3, "脚本 MAA", now=at(14, 0, 1), task_id=MAN["tasks"][0]["taskId"])
+    rec = json.loads((s3 / trigger.DISPATCH_FILE).read_text(encoding="utf-8"))
+    check("中继派发：先记、调度程序回的 taskId 补到同一条上", [(r["what"], r.get("task_id")) for r in rec],
+          [("脚本 MAA", MAN["tasks"][0]["taskId"])])
+    trigger.remember(s3, MAN, at(14, 3, 0))      # 晚了 3 分钟才看见也只按 taskId 认
+    check("中继自己派的 manual：不算人开的", trigger.hand_started(s3, at(14, 0, 1)), None)
 
-    print("\n[app.log 本身读不了：和以前一样什么都不算]")
-    d3 = tmpdir("b6-trig-noapp-")
-    (d3 / "debug").mkdir()
-    (d3 / "debug" / "app.log.1").write_text(_create("2026-11-28 20:00:00", C), encoding="utf-8")
-    check("只有轮转文件、没有 app.log：[]", trigger.read(d3), [])
-    check("automas_dir 为空：[]", trigger.read(None), [])
-
-    print("\n[同一任务的创建行出现两次：不冲掉结束时刻]")
-    dup = trigger.parse((_create("2026-11-28 21:30:00", A) + _end("2026-11-28 22:10:00", A)
-                         + _create("2026-11-28 21:30:00", A)).splitlines())
-    check("结束时刻还在", dup[0].ended is not None, True)
-
-    print("\n[很大的轮转文件只读末尾，截断处的半行丢掉]")
-    big = tmpdir("b6-trig-big-") / "app.log.1"
-    big.write_text("x" * 50 + "\n" + _create("2026-11-28 21:00:00", B), encoding="utf-8")
-    tail = trigger._read_tail(big, len(_create("2026-11-28 21:00:00", B).encode("utf-8")) + 10)
-    check("截断后第一行是完整的创建行", tail.splitlines()[0].startswith("2026-11-28 21:00:00"), True)
-    check("读不了的文件是 None", trigger._read_tail(big.parent / "missing", 10), None)
+    print("\n[快照里读不到 trigger：当场报群（WARNING），同一种只报一次]")
+    g = _LogGrab()
+    trigger.log.addHandler(g)
+    trigger._UNKNOWN_SAID.clear()
+    try:
+        for n in range(2):
+            trigger.remember(tmpdir("b6-snap-bad-"), {"tasks": [{"taskId": f"7777777{n}-x", "mode": "AutoProxy"}]}, at(15, 0))
+    finally:
+        trigger.log.removeHandler(g)
+    check("报了一次 WARNING", [r.levelname for r in g.records if "触发原因" in r.getMessage()], ["WARNING"])
+    check("快照问不到（None）：什么都不记", (trigger.remember(s, None), [t.id for t in trigger.read(tmpdir())]), (None, []))
 
 
 def _part_d50_binding():
@@ -535,7 +505,7 @@ def _part_d50_binding():
     def at(hh, mm, ss=0):
         return datetime(2026, 11, 29, hh, mm, ss, tzinfo=SERVER_TZ)
 
-    def task(tid, created, source="manual_task"):
+    def task(tid, created, source=trigger.MANUAL):
         return trigger.Task(tid, "AutoProxy", source, created)
 
     relay_t = task("11111111-0000-0000-0000-000000000001", at(10, 0, 2))
@@ -573,7 +543,7 @@ def _part_d50_binding():
                                 trigger.hand_started_task(person, s2, tasks)), (False, True))
 
     print("\n[多任务并发：知道 taskId 就只按它判]")
-    sched = task("44444444-0000-0000-0000-000000000004", at(9, 0), source="scheduled_task")
+    sched = task("44444444-0000-0000-0000-000000000004", at(9, 0), source="timed")
     hand = task("55555555-0000-0000-0000-000000000005", at(9, 10))
     both = [sched, hand]
     s3 = tmpdir("b6-bind3-")
@@ -586,13 +556,11 @@ def _part_d50_binding():
           trigger.hand_started_at(both, at(9, 20), s3, task_id="99999999-zzzz"), None)
     check("只有人开那个开着：照旧判成人开的", trigger.hand_started_at(both[1:], at(9, 20), s3).id, hand.id)
 
-    print("\n[hand_started 从 app.log 读，task_id 一路传下去]")
-    d = tmpdir("b6-bind-app-")
-    (d / "debug").mkdir()
-    (d / "debug" / "app.log").write_text(_create("2026-11-29 09:00:00", sched.id, source="scheduled_task")
-                                         + _create("2026-11-29 09:10:00", hand.id), encoding="utf-8")
-    check("hand_started 不给 task_id：None", trigger.hand_started(d, s3, at(9, 20)), None)
-    check("hand_started 给 task_id：人开的那个", (trigger.hand_started(d, s3, at(9, 20), task_id=hand.id[:8])
+    print("\n[hand_started 从记下的快照读，task_id 一路传下去]")
+    trigger.remember(s3, {"tasks": [{"taskId": sched.id, "mode": "AutoProxy", "trigger": "timed"},
+                                    {"taskId": hand.id, "mode": "AutoProxy", "trigger": "manual"}]}, at(9, 15))
+    check("hand_started 不给 task_id：None", trigger.hand_started(s3, at(9, 20)), None)
+    check("hand_started 给 task_id：人开的那个", (trigger.hand_started(s3, at(9, 20), task_id=hand.id[:8])
                                                or task("-", at(0, 0))).id, hand.id)
 
     print("\n[记录文件里混进坏条目：不崩、照样记新的]")
@@ -787,5 +755,5 @@ def _part_host_env_wiring():
 if __name__ == "__main__":
     sys.exit(run_parts([_part_d47_watchdog, _part_d48_queue_timeouts, _part_d48_backup_cap,
                         _part_d49_poll_throttle, _part_d49_fetch_retry_and_edges,
-                        _part_d50_rotation, _part_d50_binding,
+                        _part_d50_snapshot, _part_d50_binding,
                         _part_host_env_values, _part_host_env_wiring]))

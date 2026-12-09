@@ -270,7 +270,7 @@ def check_timeouts(eng, events: list[Timeout], now: datetime) -> list[Timeout]:
         if handle._already_alerted(eng, day, key):
             continue
         if tasks is None:
-            tasks = trigger.read(eng.cfg.automas_dir)
+            tasks = trigger.read(eng.cfg.state_dir)
         title = texts.attempt_timeout(plan._GAME_OF.get(ev.script, ev.script), ev.script)
         body = texts.attempt_timeout_body(ev.attempt, ev.of, ev.began, ev.at)
         if trigger.hand_started_at(tasks, ev.began or ev.at, eng.cfg.state_dir):
@@ -334,7 +334,7 @@ def check_config_skips(eng, refusals: list[ConfigSkip], now: datetime) -> list[C
             kind, user = "", ""
         kind = kind or ref.script
         if tasks is None:
-            tasks = trigger.read(eng.cfg.automas_dir)
+            tasks = trigger.read(eng.cfg.state_dir)
         hand = trigger.hand_started_at(tasks, ref.at, eng.cfg.state_dir)
         shift = None
         if not hand:
@@ -507,9 +507,9 @@ def _not_the_shift(eng, task, app=False) -> bool:
 
     Such a task is not the shift, so the overrun alarm (which says the shift
     started at its due time is still running) does not apply; its failures and
-    timeouts still alarm (handle, check_timeouts). A task app.log does not mention
-    is treated as the shift. `app`: the task's app.log entry when the caller has
-    read it already (_app_task), so app.log is read once.
+    timeouts still alarm (handle, check_timeouts). A task the relay has not seen
+    is treated as the shift. `app`: the task's entry when the caller has read it
+    already (_app_task).
     """
     from ark_relay.features import trigger  # noqa: PLC0415
     t = _app_task(eng, task) if app is False else app
@@ -517,12 +517,11 @@ def _not_the_shift(eng, task, app=False) -> bool:
 
 
 def _app_task(eng, task):
-    """The task app.log created for this runtime-snapshot task (trigger.Task), None when
-    app.log does not mention it."""
+    """This runtime-snapshot task as the relay remembered it (trigger.Task), None when unseen."""
     from ark_relay.features import trigger  # noqa: PLC0415
     if not (tid := str(task.get("taskId") or "")):
         return None
-    return next((t for t in trigger.read(eng.cfg.automas_dir) if t.id == tid or (len(tid) >= 8 and t.id.startswith(tid))), None)
+    return next((t for t in trigger.read(eng.cfg.state_dir) if t.id == tid or (len(tid) >= 8 and t.id.startswith(tid))), None)
 
 
 def _running_overrun(eng, now: datetime, tracker: LivenessTracker, task, name: str, hhmm: str,
@@ -530,12 +529,15 @@ def _running_overrun(eng, now: datetime, tracker: LivenessTracker, task, name: s
     """这一班的任务 AUTO-MAS 还显示在跑：在跑的脚本卡住、它这一次尝试过了硬上限、或整班过了硬上限时，
     返回（标题, 正文, 判定原因）；都没有返回 None。人手动开的那一趟不算这一班（_not_the_shift）。"""
     from ark_relay.core import engine as _engine  # noqa: PLC0415
+    from ark_relay.features import trigger  # noqa: PLC0415
     app = _app_task(eng, task)
     if _not_the_shift(eng, task, app):
         return None
-    # 这一趟真正开跑的时刻：手机「现在跑」、补跑这类晚于排定时刻建的任务，从它自己建起算（#151：
-    # 00:52 重跑 21:30 那一班，7 秒后就按 21:30 报了已跑 202 分钟）。AUTO-MAS 到点自己建的还按排定时刻。
-    start = app.created if app is not None and app.created.replace(second=0, microsecond=0) > due else due
+    # 这一趟真正开跑的时刻：手机「现在跑」、补跑这类晚于排定时刻建的任务（manual），从中继第一次看见它算起
+    # （#151：00:52 重跑 21:30 那一班，7 秒后就按 21:30 报了已跑 202 分钟）。AUTO-MAS 到点自己建的
+    # （timed）还按排定时刻：中继半路重启才第一次看见它，也不能把这一班的起点挪后。
+    start = (app.created if app is not None and app.source == trigger.MANUAL
+             and app.created.replace(second=0, microsecond=0) > due else due)
     items = _engine._task_items(task)
     states = "、".join(f"{i.get('name')} {i.get('status')}" for i in items)
     # 没跑完的里排第一个（运行，或卡在等待/启动中）就是这一班正在跑的那个

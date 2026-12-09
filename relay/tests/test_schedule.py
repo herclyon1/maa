@@ -809,7 +809,8 @@ def _part_runwatch_and_limits():
 
     # 3. 卡住/硬上限按真事件时刻重放：#176、#155 慢周一不报，#138 重试重新算，10-01 OK-WW 三次超时撞整班上限，
     #    日志不动 20 分钟算卡住，#151 晚开跑从它自己建起算，人手动开的不算这一班，终末任务排在前面也找对
-    mk_t = lambda tid, sr, q=MORNING_UID, inf=None, lg=None: {"taskId": tid, "mode": "AutoProxy", **({"queueId": q} if q else {}), **({"log": lg} if lg else {}),
+    trig = {"v": "timed"}               # 这些任务在运行快照里的触发原因（mkl 按要测的改）
+    mk_t = lambda tid, sr, q=MORNING_UID, inf=None, lg=None: {"taskId": tid, "mode": "AutoProxy", "trigger": trig["v"], **({"queueId": q} if q else {}), **({"log": lg} if lg else {}),
                                                               "task": {**({"info": inf} if inf else {}), "scripts": {"order": [{"uid": f"s{i}"} for i in range(len(sr))], "data": {f"s{i}": {"info": {"name": k, "status": v}} for i, (k, v) in enumerate(sr)}}}}
     snp = lambda ow, me, q=MORNING_UID: {"tasks": [mk_t("8f47a684", [("MAA", "完成"), ("OK-WW", ow), ("MaaEnd", me)], q, lg="正在启动游戏...")]}
     step = [0]
@@ -838,17 +839,19 @@ def _part_runwatch_and_limits():
         e6 = bld()
         for fn in (lambda: snp("异常", "完成"), lambda: snp("运行", "等待", "other"), lambda: None): eng._automas_snapshot = fn; e6._run_watch(at(13, 30)); e6._run_watch(at(15, 0))
         lat = datetime(2026, 10, 2, 0, 52, 21, tzinfo=SERVER_TZ); lt = lambda h, m, s=0: datetime(2026, 10, 2, h, m, s, tzinfo=SERVER_TZ)
-        def mkl(nd=lat, cr="2026-10-02 00:52:21.335", sr="manual_task", extra=""):
-            el = bld(); _write_ledger(el.state, at(0, 0), [("MAA", at(21, 30), at(21, 31))])
-            applog.write_text(f"{cr} | INFO | 业务调度 | 创建任务: 8f47a684-1111-4222-8333-944455556666, 模式: AutoProxy, 触发来源: {sr}\n" + extra, encoding="utf-8")
-            trigger.note_dispatch(el.cfg.state_dir, "run_now 晚班", now=nd); return el
+        def mkl(nd=lat, cr=lat, sr="manual", extra=""):
+            el = bld(); _write_ledger(el.state, at(0, 0), [("MAA", at(21, 30), at(21, 31))]); trig["v"] = sr
+            applog.write_text(extra, encoding="utf-8")
+            trigger.note_dispatch(el.cfg.state_dir, "run_now 晚班", now=nd)
+            trigger.remember(el.cfg.state_dir, {"tasks": [mk_t("8f47a684", [])]}, cr + timedelta(seconds=1)); return el   # 建好下一跳就看见
         eng._automas_snapshot = prog([("MAA", "完成"), ("OK-WW", "运行"), ("MaaEnd", "等待")], EVENING_UID)
         el0 = mkl(); late = []
         for n in (lt(0, 52, 28), lt(1, 42), lt(3, 22), lt(3, 23)): el0._run_watch(n); late.append(len(ov_t(el0)))
         el2 = mkl(extra="2026-10-02 01:10:00.000 | INFO | OK-WW 自动代理 | 用户 wuwa - 尝试次数: 2/3\n"); retry = []
         for n in (lt(1, 11), lt(3, 23), lt(3, 39), lt(3, 40)): el2._run_watch(n); retry.append(len(ov_t(el2)))
-        el3 = mkl(cr="2026-10-01 21:30:00.780", sr="scheduled_task"); el3._run_watch(lt(0, 0)); el3._run_watch(lt(0, 1))
+        el3 = mkl(cr=datetime(2026, 10, 1, 21, 30, 0, 780000, tzinfo=SERVER_TZ), sr="timed"); el3._run_watch(lt(0, 0)); el3._run_watch(lt(0, 1))
         el4 = mkl(nd=lat - timedelta(hours=2)); el4._run_watch(lt(3, 23)); el4._run_watch(lt(5, 0)); wlog(0)
+        trig["v"] = "timed"
         o58, l58 = mk_t("o58", [("MAA", "完成"), ("OK-WW", "异常"), ("MaaEnd", "完成")]), mk_t("l58", [("MAA", "完成"), ("OK-WW", "运行"), ("MaaEnd", "等待")])
         o59, c59, l59 = mk_t("o59", [("MAA", "完成"), ("MaaEnd", "完成")], None, {"name": "早班", "mode": "AutoProxy", "status": "success"}), mk_t("c59", [], None, {"name": "早班", "mode": "AutoProxy", "status": "cancelled"}), mk_t("l59", [("MAA", "完成"), ("MaaEnd", "运行")], None, {"name": "早班", "mode": "AutoProxy", "status": "running"})
         qt = (runwatch._queue_task({"tasks": [o58, l58]}, MORNING_UID, "早班") is l58, runwatch._queue_task({"tasks": [o59, c59, l59]}, MORNING_UID, "早班") is l59,
@@ -1165,8 +1168,8 @@ def _part_dispatch_guard():
     def mas_nt(p, b=None):
         if p == "/api/scripts/get": return {"data": {"s1": {"Info": {"Name": "OK-WW"}}}}
         if p == "/api/queue/get": return {"data": {"q1": {"Info": {"Name": "早班"}}}}
-        top = b["tasks"]["0"]; crtd.append(trigger.Task(id=top["children"]["0"]["uid"] if top["uid"] == "-" else top["uid"], mode="AutoProxy", source=trigger.MANUAL, created=clk["t"] + timedelta(seconds=2))); return {"status": "success"}
-    rn_ = trigger.note_dispatch; commands._mas = mas_nt; trigger.note_dispatch = lambda sd, wh, now=None: rn_(sd, wh, now=clk["t"])
+        top = b["tasks"]["0"]; crtd.append(trigger.Task(id=top["children"]["0"]["uid"] if top["uid"] == "-" else top["uid"], mode="AutoProxy", source=trigger.MANUAL, created=clk["t"] + timedelta(seconds=2))); return {"status": "success", "taskId": crtd[-1].id}
+    rn_ = trigger.note_dispatch; commands._mas = mas_nt; trigger.note_dispatch = lambda sd, wh, now=None, task_id="": rn_(sd, wh, now=clk["t"], task_id=task_id)
     okns = commands.run_script("OK-WW")[0]; hs1 = trigger.hand_started_task(crtd[-1], tnt / "state"); clk["t"] += timedelta(hours=1)
     oknq = commands._run_now("早班")[0]; hs2 = trigger.hand_started_task(crtd[-1], tnt / "state")
     check("test debug & note timing", (

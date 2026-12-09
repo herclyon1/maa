@@ -740,7 +740,10 @@ def _part_hand_started_and_outcome_revert():
             if self.down: return ["企业微信机器人 超时"]
             self.sent.append((t, b, kw.get("alert", False))); return []
     KEY, dispatched = ("MaaEnd", "endfield"), []; FIRST, SECOND, THIRD = (f"{TODAY}/endfield/MaaEnd-{s}" for s in ("09-21-28", "09-23-36", "09-53-33"))
-    bld = lambda sd=None: ((e := _engine(DNotes(), automas_dir=AUTOMAS, history_dir=HIST, **({"state_dir": sd} if sd else {}))), setattr(e, "_verify_outcome", lambda r: None), setattr(e, "_archive_maaend_evidence", lambda r: None), e)[3]
+    # 10-16 13:21:27 有人在 AUTO-MAS 上手点的那个任务，按中继从运行快照记下的样子（trigger=manual）放进每个引擎的状态目录
+    SEEN = json.dumps({"open": [], "tasks": {TASK: {"trigger": "manual", "mode": "AutoProxy", "first": f"{TODAY}T13:21:27.412+08:00", "last": f"{TODAY}T14:11:40.729+08:00"}}})
+    seen = lambda e: (_write(Path(e.cfg.state_dir) / trigger.TASKS_FILE, SEEN), trigger._SEEN.pop(str(e.cfg.state_dir), None), e)[2]
+    bld = lambda sd=None: seen(((e := _engine(DNotes(), automas_dir=AUTOMAS, history_dir=HIST, **({"state_dir": sd} if sd else {}))), setattr(e, "_verify_outcome", lambda r: None), setattr(e, "_archive_maaend_evidence", lambda r: None), e)[3])
     alrm = lambda e: [(t, b) for t, b, a in e.notifier.sent if a]; hid = lambda e: e._pending[KEY].run_id if KEY in e._pending else None
     recs_of = lambda *st: [r for r in collector.scan(HIST, set()) if not st or r.run_id.rsplit("/", 1)[-1].removeprefix("MaaEnd-") in st]
 
@@ -774,6 +777,10 @@ def _part_hand_started_and_outcome_revert():
         eu2 = bld()
         for r in recs_of("09-21-28", "09-23-36"): handle._handle(eu2, r)
         eu2.notifier.down = True; eu2._flush_pending(); handle._handle(eu2, sched(14, 40, False)); qu = [x[2] for x in eu2._unsent_unresolved]; eu2.notifier.down = False; eu2._flush_pending()
+        from ark_relay.features import shutdown  # noqa: PLC0415
+        check("快照 trigger=manual、不是中继派的：账本记成人开的、不补跑、这一轮按手动留机",
+              ({x.get("raw", {}).get("hand_started") for x in e.state.read_ledger(TODAY)}, makeup.candidates(e), dispatched,
+               shutdown._last_round_manual(e, datetime.now(tz=SERVER_TZ), e.state.read_ledger(TODAY))), ({TASK}, [], [], True))
         check("hand-started 10-16 retry & shift interaction",
               (([r.run_id for r in recs], [(r.ok, r.raw.get("maaend_result")) for r in recs]),
                ([x.get("raw", {}).get("hand_started") for x in e.state.read_ledger(TODAY)], [t for t, _ in alrm(e)], dict(e._pending), hasattr(e, "_recovered"), dispatched, makeup.read_marker(e.cfg.state_dir, TODAY)),
@@ -786,29 +793,33 @@ def _part_hand_started_and_outcome_revert():
                ((True, []), [(texts.failed("MaaEnd"), texts.HAND_STARTED_NOTE)], ([], SECOND, [], [SECOND]), TASK, [(texts.failed("MaaEnd"), texts.HAND_STARTED_NOTE)]),
                ([texts.self_healed("MaaEnd"), texts.ROUND_INCOMPLETE], {}, [([texts.failed("MaaEnd")], True, True, 1)] * 4, [SECOND], 1)))
 
-        # 2. trigger.read, manual vs scheduled vs relay-dispatched, timeouts, corrupt dispatch
-        APP = ("2026-09-25 21:30:00.780 | INFO | 业务调度 | 创建任务: e715210d-7445-4ff4-97c4-642e1a55afe7, 模式: AutoProxy, 触发来源: scheduled_task\n"
-               "2026-09-25 22:01:10.000 | INFO | 业务调度 | 任务结束: e715210d-7445-4ff4-97c4-642e1a55afe7\n"
-               "2026-10-03 00:19:50.991 | INFO | 业务调度 | 创建任务: 68b6e221-419d-444b-aff7-8643822c64ce, 模式: AutoProxy, 触发来源: manual_task\n"
-               "2026-10-03 00:40:01.000 | INFO | 业务调度 | 任务 68b6e221-419d-444b-aff7-8643822c64ce 已结束\n"
-               "2026-10-03 01:00:00.100 | INFO | 业务调度 | 创建任务: 0000aaaa-1111-2222-3333-444455556666, 模式: AutoProxy, 触发来源: manual_task\n")
-        (AUTOMAS / "debug" / "app.log").write_text(APP, encoding="utf-8")
+        # 2. trigger.read (the tasks the relay remembered from runtime-snapshot), manual vs timed vs relay-dispatched,
+        # timeouts, corrupt dispatch
+        def seen(m68="manual"):
+            (TMP / "state").mkdir(exist_ok=True)
+            _write(TMP / "state" / trigger.TASKS_FILE, json.dumps({"open": ["0000aaaa-1111-2222-3333-444455556666"], "tasks": {
+                "e715210d-7445-4ff4-97c4-642e1a55afe7": {"trigger": "timed", "mode": "AutoProxy", "first": "2026-09-25T21:30:00.780+08:00", "last": "2026-09-25T22:01:10+08:00"},
+                "68b6e221-419d-444b-aff7-8643822c64ce": {"trigger": m68, "mode": "AutoProxy", "first": "2026-10-03T00:19:50.991+08:00", "last": "2026-10-03T00:40:01+08:00"},
+                "0000aaaa-1111-2222-3333-444455556666": {"trigger": "manual", "mode": "AutoProxy", "first": "2026-10-03T01:00:00.100+08:00", "last": "2026-10-03T01:00:00.100+08:00"}}}))
+            trigger._SEEN.clear()
+        seen()
         at = lambda d, h, m, s=0: datetime(2026, 9 if d == 25 else 10, d, h, m, s, tzinfo=SERVER_TZ)
         rh = lambda rid, st, ok=False: RunRecord(rid, "MAA", "arknights", st, st.replace(minute=st.minute + 5), ok, [] if ok else ["自动肉鸽"], {})
         bh = lambda: ((TMP / "state").mkdir(exist_ok=True), (e_ := _engine(_Notes2(), idle=False, state_dir=TMP / "state")), setattr(e_, "_verify_outcome", lambda r: None), e_)[3]
-        tks = trigger.read(AUTOMAS)
-        both = trigger.parse("2026-10-04 09:00:00.100 | INFO | 业务调度 | 创建任务: aaaa0000-0000-0000-0000-000000000001, 模式: AutoProxy, 触发来源: scheduled_task\n2026-10-04 09:10:00.100 | INFO | 业务调度 | 创建任务: bbbb0000-0000-0000-0000-000000000002, 模式: AutoProxy, 触发来源: manual_task\n".splitlines())
+        tks = trigger.read(TMP / "state")
+        both = [trigger.Task("aaaa0000-0000-0000-0000-000000000001", "AutoProxy", "timed", at(4, 9, 0, 0)),
+                trigger.Task("bbbb0000-0000-0000-0000-000000000002", "AutoProxy", trigger.MANUAL, at(4, 9, 10, 0))]
         eh = bh(); rm = rh("m1", at(3, 0, 20)); eh._handle(rm); elm = makeup.eligible(rm, now=at(3, 0, 30)); eh._flush_pending()
         eh_hs = [x.get("raw", {}).get("hand_started", "")[:8] for x in eh.state.read_ledger("2026-10-03")]
         es1 = bh(); es1._handle(rh("s1", at(25, 21, 31))); trigger.note_dispatch(TMP / "state", "队列 晚班", now=at(3, 0, 59, 58))
         er1 = bh(); er1._handle(rh("r1", at(3, 1, 1))); eu1 = bh(); eu1._verify_outcome = lambda r: "MAA 这一轮有 1 项没干成"; eu1._handle(rh("m2", at(3, 0, 25), ok=True))
         efx = bh(); efx._handle(rh("s2", at(3, 0, 10).replace(day=2, hour=21, minute=31))); hadf = ("MAA", "arknights") in efx._pending; efx._handle(rh("m3", at(3, 0, 30), ok=True))
         et = bh(); runwatch.check_timeouts(et, [runwatch.Timeout(at(3, 0, 29), "MAA", "运行超时", 1, 3, at(3, 0, 20))], at(3, 0, 30))
-        (AUTOMAS / "debug" / "app.log").write_text(APP.replace("触发来源: manual_task", "触发来源: scheduled_task", 1), encoding="utf-8")
+        seen("timed")
         runwatch.check_timeouts(et, [runwatch.Timeout(at(3, 0, 29, 30), "MAA", "运行超时", 2, 3, at(3, 0, 20))], at(3, 0, 30))
-        (AUTOMAS / "debug" / "app.log").write_text(APP, encoding="utf-8")
+        seen()
         nts_r = [runwatch._not_the_shift(et, {"taskId": tid}) for tid in ("68b6e221-419d-444b-aff7-8643822c64ce", "e715210d-7445-4ff4-97c4-642e1a55afe7", "deadbeef", "0000aaaa-1111-2222-3333-444455556666")]
-        (AUTOMAS / "debug" / "app.log").unlink(); en = bh(); en._handle(rh("x1", at(3, 0, 20)))
+        (TMP / "state" / trigger.TASKS_FILE).unlink(); trigger._SEEN.clear(); en = bh(); en._handle(rh("x1", at(3, 0, 20)))
         with _cap(trigger.log) as wt:
             sdt = tmpdir(); g0 = trigger._read_dispatches(sdt); _write(sdt / trigger.DISPATCH_FILE, '[{"at": "2026-10-0'); gb = [trigger._read_dispatches(sdt) for _ in range(3)]
             w1_ = len([ln for ln in wt.lines if "当成有人手动开的" in ln]); _write(sdt / trigger.DISPATCH_FILE, "[]"); trigger._read_dispatches(sdt); _write(sdt / trigger.DISPATCH_FILE, "{bad"); trigger._read_dispatches(sdt); w2_ = len(wt.lines)
@@ -817,7 +828,7 @@ def _part_hand_started_and_outcome_revert():
                (elm, ("MAA", "arknights") in eh._pending, [(t, a) for t, _, a in eh.notifier.sent], eh.notifier.sent[-1][1].splitlines()[:1], eh_hs, ("MAA", "arknights") in es1._pending, ("MAA", "arknights") in er1._pending,
                 [(t, a) for t, _, a in eu1.notifier.sent], eu1.notifier.sent[-1][1].startswith(texts.HAND_STARTED_NOTE), hadf, ("MAA", "arknights") in efx._pending, [(t, a) for t, _, a in efx.notifier.sent[-1:]], efx.notifier.sent[-1][1].splitlines()[:1]),
                ([a for _, _, a in et.notifier.sent], et.notifier.sent[0][1].startswith(texts.HAND_STARTED_NOTE), et.notifier.sent[1][1].startswith(texts.HAND_STARTED_NOTE), nts_r, ("MAA", "arknights") in en._pending, g0, gb, w1_, w2_)),
-              ((["scheduled_task", "manual_task", "manual_task"], at(3, 0, 40, 1), at(25, 22, 1, 10), ["68b6e221"], ["scheduled_task"], 2, None, "bbbb"),
+              ((["timed", "manual", "manual"], at(3, 0, 40, 1), at(25, 22, 1, 10), ["68b6e221"], ["timed"], 2, None, "bbbb"),
                (False, False, [(texts.failed("MAA"), True)], [texts.HAND_STARTED_NOTE], ["68b6e221"], True, True, [(texts.ROUND_INCOMPLETE, True)], True, True, False, [(texts.failed("MAA"), True)], [texts.hand_fixed_note("00:30")]),
                ([True, True], True, False, [True, False, False, False], True, [], [[], [], []], 1, 2)))
 

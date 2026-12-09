@@ -2177,7 +2177,7 @@ def _hand_started(eng, rec: RunRecord) -> str:
     """
     try:
         from ark_relay.features import trigger  # noqa: PLC0415
-        task = trigger.hand_started(eng.cfg.automas_dir, eng.cfg.state_dir, rec.started)
+        task = trigger.hand_started(eng.cfg.state_dir, rec.started)
     except Exception:
         log.exception("判断是不是有人手动开的出错，按定时的处理")
         return ""

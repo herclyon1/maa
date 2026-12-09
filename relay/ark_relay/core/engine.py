@@ -12,13 +12,11 @@ after the verdict is already fixed.
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 import threading
 import time
 from datetime import datetime, timedelta
 from functools import partial
-from pathlib import Path
 import types
 
 from ark_relay.core import config, texts, winproc
@@ -26,7 +24,7 @@ from ark_relay.features import handle, handle as missed
 from ark_relay.features import modes
 from ark_relay.features import selfcheck as tape
 from ark_relay.core import plan
-from ark_relay.features import report, runwatch
+from ark_relay.features import report, runwatch, trigger
 from ark_relay.features import shutdown
 from ark_relay.core.config import SERVER_TZ, Config, RunRecord
 from ark_relay.core.ledger import State
@@ -183,75 +181,31 @@ def _automas_snapshot():
     return got
 
 
-def _open_other_mode_tasks(automas_dir, snap, now: datetime) -> list:
-    """Open non-AutoProxy tasks (e.g. ScriptConfig 「设置脚本」) seen in AUTO-MAS app.log
-    that are not already listed in `snap`."""
-    if not automas_dir:
-        return []
-    from ark_relay.features import trigger  # noqa: PLC0415
-    listed = {str((task or {}).get("taskId") or "") for task in ((snap or {}).get("tasks") or [])}
-    f = Path(automas_dir) / "debug" / "app.log"
-    try:
-        with f.open("rb") as fh:
-            fh.seek(max(0, f.stat().st_size - _APPLOG_TAIL))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
-    except OSError:
-        return []
-    return [
-        t for t in trigger.parse(lines)
-        if (t.mode != "AutoProxy" and t.ended is None
-            and timedelta(0) <= now - t.created <= timedelta(minutes=OTHER_MODE_OPEN_MIN)
-            and not any(tid and (t.id == tid or t.id.startswith(tid)) for tid in listed))
-    ]
+def script_config_open() -> bool:
+    """True while AUTO-MAS has an open 「设置脚本」 (ScriptConfig) session: master-config writers
+    must not race AUTO-MAS's close-session copy-back (R-09). runtime-snapshot lists those
+    sessions (its update of 2026-11-16 hides only the old update-maintenance tasks); the
+    app.log fallback read 「创建任务」 lines AUTO-MAS has not written since then, and went."""
+    snap = _automas_snapshot()
+    return isinstance(snap, dict) and any(
+        str((task or {}).get("mode") or "") == "ScriptConfig" and _task_unfinished(task) for task in snap.get("tasks") or [])
 
 
-def script_config_open(automas_dir=None, now: "datetime | None" = None) -> bool:
-    """True while AUTO-MAS has an open 「设置脚本」 (ScriptConfig) session.
-
-    Checks runtime-snapshot on Windows first (unfinished task with mode == ScriptConfig),
-    then falls back to AUTO-MAS debug/app.log so master-config writers refuse to race
-    AUTO-MAS's close-session copy-back even when runtime-snapshot omits ScriptConfig.
-    """
-    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    snap = None
-    if config.IS_WINDOWS:
-        snap = _automas_snapshot()
-        if isinstance(snap, dict):
-            for task in snap.get("tasks") or []:
-                if str((task or {}).get("mode") or "") == "ScriptConfig" and _task_unfinished(task):
-                    return True
-    amas = automas_dir or _BUSY_SEEN["automas_dir"] or os.environ.get("ARK_AUTOMAS_DIR")
-    return any(t.mode == "ScriptConfig" for t in _open_other_mode_tasks(amas, snap, cur))
-
-
-def _automas_busy(automas_dir=None, now: "datetime | None" = None):
+def _automas_busy():
     """Ask AUTO-MAS whether a task is running. True/False; None when it cannot be asked.
 
     A timeout means AUTO-MAS's listener is up while its event loop is blocked
     (e.g. MaaEnd's 10 s launch setup on 2026-11-23 10:24:53-10:25:03): treat as
     busy rather than falling through to tasklist before the game process exists.
-    Also checks AUTO-MAS debug/app.log for open non-AutoProxy tasks (such as
-    ScriptConfig 「设置脚本」) that runtime-snapshot omits, preventing master-config
-    overwrite races (R-09).
     """
     _SNAP_STATE.timed_out = False
     snap = _automas_snapshot()
-    cur = (now or datetime.now(tz=SERVER_TZ)).astimezone(SERVER_TZ)
-    amas = automas_dir or _BUSY_SEEN["automas_dir"] or os.environ.get("ARK_AUTOMAS_DIR")
     if snap is None:
         if getattr(_SNAP_STATE, "timed_out", False):
             log.info("AUTO-MAS 运行快照超时，暂按有脚本在跑处理")
             return True
-        if amas and (app_open := _open_other_mode_tasks(amas, None, cur)):
-            log.info("AUTO-MAS 日志里有未结束的 %s 任务（%s），按在忙处理", app_open[0].mode, app_open[0].id[:8])
-            return True
         return None
-    if _judge_snapshot(snap):
-        return True
-    if amas and (app_open := _open_other_mode_tasks(amas, snap, cur)):
-        log.info("AUTO-MAS 运行快照未列，但日志里有未结束的 %s 任务（%s），按在忙处理", app_open[0].mode, app_open[0].id[:8])
-        return True
-    return False
+    return _judge_snapshot(snap)
 
 
 def _okww_up() -> bool:
@@ -305,14 +259,9 @@ def _okww_up() -> bool:
 _OKWW_NOLOG: dict = {"since": None, "gone_said": False, "unread_said": False}
 
 
-# Where AUTO-MAS's app.log is found; set by Engine.__init__.
-_BUSY_SEEN: dict = {"state_dir": None, "automas_dir": None}
-# An app.log task with no end line counts as open for this long after its start.
-OTHER_MODE_OPEN_MIN = 30
 HANDLE_TRIES = 3
 # A given-up record (queues.given_up) is dropped from that list after this many days.
 GIVEN_UP_KEEP_DAYS = 30
-_APPLOG_TAIL = 512 * 1024
 
 
 # A skip of a queue (跳过模式, skip_today) that did not take effect, or whose restore
@@ -351,7 +300,6 @@ class _Forward:
 class Engine:
     def __init__(self, cfg: Config, source: Source, state: State, notifier: Notifier):
         self.cfg, self.source, self.state, self.notifier = cfg, source, state, notifier
-        _BUSY_SEEN.update(state_dir=cfg.state_dir, automas_dir=cfg.automas_dir)
         # Hook for the last pull of pending orders before powering off, wired up by
         # service (see _maybe_shutdown). None when running tests standalone, and then
         # nothing is pulled.
@@ -766,7 +714,7 @@ class Engine:
         """Before each MAA due: pull MAA from that queue run when its stage cannot be
         navigated to; put it back afterwards (stagegate.py). Local files only.
         lead_min: the boot pass looks further ahead (stagegate.BOOT_LEAD_MIN)."""
-        if getattr(self.cfg, "automas_dir", None) and not self._scripts_running() and not script_config_open(self.cfg.automas_dir):
+        if getattr(self.cfg, "automas_dir", None) and not self._scripts_running() and not script_config_open():
             try:
                 from ark_relay.features import modes  # noqa: PLC0415
                 modes.maybe_restore_maa_fight(self.cfg, now=now)
@@ -1127,6 +1075,7 @@ class Engine:
         self._unsent_timeouts = runwatch.check_timeouts(self, self._unsent_timeouts + self._applog.poll(), now)
         self._unsent_skips = runwatch.check_config_skips(self, self._unsent_skips + self._applog.take_skips(), now)
         snap = _automas_snapshot() if config.IS_WINDOWS else None
+        trigger.remember(self.cfg.state_dir, snap, now)     # 谁开的这一趟：只有运行快照里有（trigger.py）
         # 问不到 AUTO-MAS（snap 为 None）也要查：一班过了整班硬上限还没结果照样报
         runwatch.check_overrun(self, now, snap)
         self._sync_live_hb(snap)
