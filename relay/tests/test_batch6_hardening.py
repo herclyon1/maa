@@ -496,6 +496,47 @@ def _part_d50_snapshot():
     check("快照问不到（None）：什么都不记", (trigger.remember(s, None), [t.id for t in trigger.read(tmpdir())]), (None, []))
 
 
+# 12-08 早班真机 AUTO-MAS app.log（11-16 更新后的写法：MAA 的日志名就叫「MAA」、尝试行写「账号 …」、
+# 脚本开跑是「<脚本> 调度器 | <uid>已锁定」）。只读取回，原样照抄。
+REAL_APPLOG_1208 = """\
+2026-12-08 09:00:07.385 | SUCCESS  | MAA 调度器 | 754d129e-d587-435b-b75f-a0b91aac7020已锁定, MAA配置提取完成
+2026-12-08 09:00:33.757 | INFO     | MAA | 账号 arknights - 模式: Routine - 尝试次数: 1/3
+2026-12-08 09:00:36.604 | INFO     | MAA | MAA 进程已创建: D:\\ark\\maa\\MAA.exe - PID: 16512
+2026-12-08 09:19:06.395 | INFO     | MAA | MAA 任务结果: Success!, 日志锁已释放
+2026-12-08 09:19:07.545 | SUCCESS  | OK-WW 调度器 | c5e96ddc-aae9-4a73-b6fe-1312a417382d 已锁定，OK-WW 账号配置已提取
+2026-12-08 09:19:07.867 | INFO     | OK-WW 自动代理 | 账号 wuwa - 尝试次数: 1/3
+2026-12-08 09:41:35.359 | INFO     | OK-WW 自动代理 | OK-WW 任务结果: Success!, 日志锁已释放
+2026-12-08 09:42:22.604 | SUCCESS  | MaaEnd 调度器 | 59da8762-8fa7-4260-8aee-10f9ca00097a已锁定, MAAEnd配置提取完成
+2026-12-08 09:42:22.689 | INFO     | MaaEnd 自动代理 | 账号 endfield - 原配置阶段尝试次数: 1/1
+2026-12-08 10:04:37.941 | INFO     | MaaEnd 自动代理 | MaaEnd 任务结果: Success!, 日志锁已释放
+"""
+
+
+def _part_applog_1116_shapes():
+    """runwatch / collector read AUTO-MAS's app.log as it is written since its 11-16 update."""
+    from ark_relay.core import collector
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import runwatch
+
+    at = lambda hms: datetime.fromisoformat(f"2026-12-08T{hms}").replace(tzinfo=SERVER_TZ)
+    lines = REAL_APPLOG_1208.splitlines()
+    al = runwatch.AppLog(None); outs = al.feed(lines)
+    check("12-08 真日志：三个脚本的尝试行、MAA 的动静、最后开跑的脚本都读得到", (
+        outs, {k: v[:2] + (v[2].strftime("%H:%M:%S"),) for k, v in al._attempt.items()},
+        al.activity_at.get("MAA"), al._started_uid,
+        [(m.group(2), m.group(1)) for line in lines if (m := collector._RESULT_LINE.match(line))]),
+        ([], {"MAA": (1, 3, "09:00:33"), "OK-WW": (1, 3, "09:19:07"), "MaaEnd": (1, 1, "09:42:22")},
+         at("09:19:06"), "59da8762-8fa7-4260-8aee-10f9ca00097a",
+         [("MAA", "2026-12-08 09:19:06"), ("OK-WW", "2026-12-08 09:41:35"), ("MaaEnd", "2026-12-08 10:04:37")]))
+    # 超时与配置检查没过：照 AUTO-MAS 源码的写法（maa_adapter auto_proxy.py「MAA 进程超时」、MaaEnd manager.py）
+    al2 = runwatch.AppLog(None)
+    t = al2.feed(lines[:3] + ["2026-12-08 09:40:00.100 | INFO     | MAA | MAA 任务结果: MAA 进程超时, 日志锁已释放"])
+    al2.feed(lines[7:8] + ["2026-12-08 09:42:23.000 | WARNING  | MaaEnd 调度器 | 未通过配置检查: 未设置用户"])
+    check("MAA 超时进超时告警、MaaEnd 配置检查没过记在它自己名下",
+          ([(x.script, x.what, x.attempt, x.of, x.began) for x in t], [(k.script, k.uid) for k in al2.take_skips()]),
+          ([("MAA", "进程超时", 1, 3, at("09:00:33"))], [("MaaEnd", "59da8762-8fa7-4260-8aee-10f9ca00097a")]))
+
+
 def _part_d50_binding():
     """A dispatch record with a taskId matches that task only; without one, given the task list,
     one record claims one task (the one created right after it); a known taskId is judged alone."""
@@ -755,5 +796,5 @@ def _part_host_env_wiring():
 if __name__ == "__main__":
     sys.exit(run_parts([_part_d47_watchdog, _part_d48_queue_timeouts, _part_d48_backup_cap,
                         _part_d49_poll_throttle, _part_d49_fetch_retry_and_edges,
-                        _part_d50_snapshot, _part_d50_binding,
+                        _part_d50_snapshot, _part_applog_1116_shapes, _part_d50_binding,
                         _part_host_env_values, _part_host_env_wiring]))

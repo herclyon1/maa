@@ -386,7 +386,8 @@ def _build_record(raw: dict, json_path: Path, history_root: Path, maaend_dir: Pa
     )
 
 
-_RESULT_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S+) 自动代理 \| \S+ 任务结果: ")
+# The logger is 「<脚本> 自动代理」, or plain 「MAA」 for MAA since AUTO-MAS's 11-16 update (runwatch._STAMP).
+_RESULT_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S+?)(?: 自动代理)? \| \S+ 任务结果: ")
 
 
 def _automas_result_time(history_root: Path, script: str, started) -> "datetime | None":

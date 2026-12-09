@@ -74,11 +74,14 @@ def stall_min(script: str, phase: str = AUTOMAS_RUNNING) -> int:
 
 
 _ANY_ISO_TS = re.compile(r"^\[?(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)")
-_STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S+) 自动代理 \| "
+# A script's own AutoProxy logger: 「MaaEnd 自动代理」「OK-WW 自动代理」; MAA's (the maa_adapter plugin
+# since AUTO-MAS's 11-16 update) is plain 「MAA」. Its attempt line says 「账号 …」 since then, 「用户 …」 before.
+_STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S+?)(?: 自动代理)? \| "
 _PROGRESS = re.compile(_STAMP)      # any line a script's own AutoProxy writes
 _TIMEOUT = re.compile(_STAMP + r".*?任务结果: \S+ (\S{2}超时)")
-_ATTEMPT = re.compile(_STAMP + r"用户 .*?尝试次数: (\d+)/(\d+)")
-_SCRIPT_START = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| 业务调度 \| 任务开始: ([0-9a-fA-F-]{36})\s*$")
+_ATTEMPT = re.compile(_STAMP + r"(?:用户|账号) .*?尝试次数: (\d+)/(\d+)")
+# A script's start: 「业务调度 | 任务开始: <uid>」 before 11-16, 「<脚本> 调度器 | <uid>已锁定…」 since.
+_SCRIPT_START = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (?:业务调度 \| 任务开始: |\S+ 调度器 \| )([0-9a-fA-F-]{36})(?:\s*$| ?已锁定)")
 _CONFIG_SKIP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \|[^|]*\| (\S+) 调度器 \| 未通过配置检查: (.+?)\s*$")
 
 
@@ -200,11 +203,11 @@ class AppLog:
             if (m_p := _PROGRESS.match(line)) and (ts := _parse(m_p.group(1))) is not None:
                 if (prev := self.activity_at.get(m_p.group(2))) is None or ts > prev:
                     self.activity_at[m_p.group(2)] = ts
-            if "业务调度" in line and (m := _SCRIPT_START.match(line)):
+            if ("业务调度" in line or "已锁定" in line) and (m := _SCRIPT_START.match(line)):
                 self._started_uid = m.group(2).lower()
             elif "未通过配置检查" in line and (m := _CONFIG_SKIP.match(line)):
                 self.skips.append(ConfigSkip(_when(m.group(1)), m.group(2), m.group(3), self._started_uid))
-            elif "自动代理" in line:
+            elif "尝试次数" in line or "任务结果" in line:
                 if m := _ATTEMPT.match(line):
                     self._attempt[m.group(2)] = (int(m.group(3)), int(m.group(4)), _when(m.group(1)))
                 elif m := _TIMEOUT.match(line):
