@@ -80,9 +80,9 @@ def _is_daily_report(title: str) -> bool:
 
 
 def _wake_ai_for_group_alarm(title: str, body: str) -> tuple[bool, str]:
-    """群报警首先投给本机 alertdaemon（:8931）由 AI 接单排查，不可达时直连 agy_send / claude_send 兜底。
+    """群推送无条件先投给本机 alertdaemon（:8931）由 AI 接单排查，不可达时直连 agy_send / claude_send 兜底。
 
-    Mac 本机告警一律置 hold=False，防止误锁 Win11 游戏机关机。
+    Mac 本机告警一律置 hold=False，防止误锁 Win11 游戏机关机；日报抄送走 class=info 不立阻塞发版账本但照样接 AI。
     """
     if _in_test_context():
         return False, "测试环境已拦截 AI 唤醒"
@@ -92,7 +92,7 @@ def _wake_ai_for_group_alarm(title: str, body: str) -> tuple[bool, str]:
         "title": title,
         "text": body or title,
         "game": "Mac本机",
-        "class": "fault",
+        "class": "info" if _is_daily_report(title) else "fault",
         "hold": False,
         "source": "mac_push",
     }
@@ -118,15 +118,15 @@ def _wake_ai_for_group_alarm(title: str, body: str) -> tuple[bool, str]:
     # alertdaemon 不可达时的直接 AI 唤醒备援（主路 Gemini A → 备援 Claude B/A）
     letter = f"【Mac本机群报警｜自动唤醒排查】\n标题：{title}\n\n{body or title}"
     py = "/opt/homebrew/bin/python3" if Path("/opt/homebrew/bin/python3").is_file() else sys.executable
+    env = dict(os.environ, CS_SYSTEM_ALERT="1", AGY_SYSTEM_ALERT="1")
     if AGY_SEND.is_file():
         try:
-            r = subprocess.run([py, str(AGY_SEND), letter, "f998512b"], capture_output=True, text=True, timeout=25)
-            if r.returncode == 0:
+            r = subprocess.run([py, str(AGY_SEND), letter, "f998512b"], capture_output=True, text=True, timeout=25, env=env)
+            if r.returncode == 0 and ("已投给" in (r.stdout or "")):
                 return True, "agy_send(f998512b)"
         except Exception:  # noqa: BLE001
             pass
     if CLAUDE_SEND.is_file():
-        env = dict(os.environ, CS_SYSTEM_ALERT="1")
         for target in ("B", "A"):
             try:
                 r = subprocess.run([str(CLAUDE_SEND), target, letter], capture_output=True, text=True, timeout=25, env=env)
@@ -241,15 +241,12 @@ def main(argv: list[str]) -> int:
         print("✅ 已发到企业微信私聊（用户口述的内容）")
         return 0
     if mode == "group":
-        # 群报警第一职责是唤醒 AI 接手排查（通过本机 :8931 alertdaemon 或直连 agy_send/claude_send），
-        # 企微群仅作留档抄送，绝不把单向企微群当成甩给用户的垃圾桶。
-        ai_ok, ai_via = (False, "日报不唤醒 AI")
-        if not _is_daily_report(title):
-            ai_ok, ai_via = _wake_ai_for_group_alarm(title, body)
-            if ai_ok:
-                print(f"✅ 已唤醒 AI 接单排查（渠道：{ai_via}）")
-            else:
-                print(f"  ✗ 唤醒 AI 失败：{ai_via}", file=sys.stderr)
+        # 12-09 10:22 硬红线：企微群推送是给 AI 看的，不是给人看的；所有 --group 推送无条件先唤醒 AI。
+        ai_ok, ai_via = _wake_ai_for_group_alarm(title, body)
+        if ai_ok:
+            print(f"✅ 已唤醒 AI 接单排查（渠道：{ai_via}）")
+        else:
+            print(f"  ✗ 唤醒 AI 失败：{ai_via}", file=sys.stderr)
         order = (("企业微信机器人", notifier.wecom_bot, lambda: notifier.wecom_bot.send_text(joined)),
                  ("Server酱", notifier.serverchan, lambda: notifier.serverchan.send_text(title, body)))
     else:

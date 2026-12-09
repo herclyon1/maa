@@ -338,9 +338,42 @@ def _part_mac_push_group_wakes_ai():
                             input="剩余 8GiB", text=True, capture_output=True, env=env, timeout=15)
         r2 = subprocess.run([sys.executable, str(push_py), "--group", "每日日报 12-09", "-"],
                             input="今日全绿", text=True, capture_output=True, env=env, timeout=15)
-        check("push.py --group 群报警必先唤醒 AI（hold=False）且日报不误唤",
-              (r1.returncode, len(received), received[0]["title"], received[0]["hold"], received[0]["game"], r2.returncode),
-              (0, 1, "⚠️ Mac磁盘空间吃紧", False, "Mac本机", 1))
+        check("push.py --group 所有群推送无条件先唤醒 AI（告警 fault、日报 info，均 hold=False）",
+              (r1.returncode, r2.returncode, len(received),
+               [(x["title"], x["class"], x["hold"], x["game"]) for x in received]),
+              (0, 0, 2, [
+                  ("⚠️ Mac磁盘空间吃紧", "fault", False, "Mac本机"),
+                  ("每日日报 12-09", "info", False, "Mac本机"),
+              ]))
+
+        # ark_watchdog.push 同样同步直送 Mac :8931 唤醒 AI（即使企微群失败也返回 True）
+        import importlib.util as _ilu
+        win_stubs = {}
+        for mod_name in ("pywintypes", "win32api", "win32con", "win32event", "win32service",
+                         "win32serviceutil", "win32ts", "servicemanager"):
+            if mod_name not in sys.modules:
+                m = types.ModuleType(mod_name)
+                if mod_name == "pywintypes":
+                    m.error = OSError
+                if mod_name == "win32serviceutil":
+                    m.ServiceFramework = type("ServiceFramework", (), {})
+                win_stubs[mod_name] = m
+                sys.modules[mod_name] = m
+        try:
+            wd_spec = _ilu.spec_from_file_location("ark_watchdog_push_test", ROOT / "packaging" / "watchdog" / "ark_watchdog.py")
+            wd = _ilu.module_from_spec(wd_spec)
+            wd_spec.loader.exec_module(wd)
+        finally:
+            for mod_name in win_stubs:
+                sys.modules.pop(mod_name, None)
+        before_wd = len(received)
+        with mock.patch.object(wd, "_mac_alert_url", lambda: f"http://127.0.0.1:{port}/alert"), \
+             mock.patch.object(wd, "_bot_url", lambda: f"http://127.0.0.1:{port}/wecom-fail"), \
+             mock.patch.object(wd, "_log", lambda *a: None):
+            wd_ok = wd.push("🚨 中继停了\n连续拉起失败")
+        check("ark_watchdog.push 同步直送 Mac :8931 唤醒 AI（企微 500 仍返回 True）",
+              (wd_ok, len(received) - before_wd, received[-1]["game"], received[-1]["class"], received[-1]["hold"]),
+              (True, 1, "游戏机看门狗", "fault", True))
     finally:
         srv.shutdown()
         srv.server_close()

@@ -266,12 +266,48 @@ def _test_no_logon() -> bool:
     return _env("ARK_WATCHDOG_TEST_NO_LOGON") == "1"
 
 
+def _mac_alert_url() -> str:
+    """ARK_ALERT_PUSH_URL from the relay's .env (Mac alertdaemon :8931)."""
+    return _env("ARK_ALERT_PUSH_URL")
+
+
+def _push_mac_alert(text: str) -> bool:
+    """把看门狗故障告警直送 Mac :8931 唤醒 AI 接手排查（12-09 10:22 红线：所有群报警必须接 AI）。"""
+    url = _mac_alert_url()
+    if not url:
+        return False
+    first_line = (text.splitlines()[0] if text else "中继看门狗告警").strip()[:120]
+    row = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "game": "游戏机看门狗",
+        "title": first_line,
+        "text": text,
+        "class": "fault",
+        "hold": True,
+        "fault_id": "watchdog",
+    }
+    body = json.dumps(row, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, body, {"Content-Type": "application/json; charset=utf-8"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ok = 200 <= int(resp.status) < 300
+            if ok:
+                _log(f"已直送 Mac 唤醒 AI：{first_line}")
+            else:
+                _log(f"直送 Mac 唤醒 AI 失败（HTTP {resp.status}）：{first_line}")
+            return ok
+    except (OSError, http.client.HTTPException) as exc:
+        _log(f"直送 Mac 唤醒 AI 失败（{exc!r}）：{first_line}")
+        return False
+
+
 def push(text: str) -> bool:
-    """Send one line to the group bot. True only when it answered HTTP 200 with errcode 0."""
+    """Send one alarm to Mac AI (:8931) and the group bot. True when either accepted it."""
+    mac_ok = _push_mac_alert(text)
     url = _bot_url()
     if not url:
         _log("想进群但没有 WECOM_BOT_URL：" + text)
-        return False
+        return mac_ok
     body = json.dumps({"msgtype": "text", "text": {"content": text}}).encode("utf-8")
     req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
     try:
@@ -279,7 +315,7 @@ def push(text: str) -> bool:
             status, raw = resp.status, resp.read()
     except (OSError, http.client.HTTPException) as exc:   # HTTPError and timeouts are OSErrors
         _log(f"进群失败（{exc!r}）：{text}")
-        return False
+        return mac_ok
     try:
         reply = json.loads(raw.decode("utf-8"))
     except ValueError:
@@ -290,7 +326,7 @@ def push(text: str) -> bool:
         return True
     errmsg = reply.get("errmsg", "") if isinstance(reply, dict) else raw[:200]
     _log(f"进群失败（HTTP {status}，errcode {errcode} {errmsg}）：{text}")
-    return False
+    return mac_ok
 
 
 class Watch:
