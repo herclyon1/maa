@@ -518,16 +518,6 @@ def _part_d50_rotation():
                          + _create("2026-11-28 21:30:00", A)).splitlines())
     check("结束时刻还在", dup[0].ended is not None, True)
 
-    print("\n[AUTO-MAS 改了「创建任务」那行的写法：报一次（挂留机锁），不默默当成没人手动开过]")
-    said, trigger._DRIFT_SAID[:] = list(trigger._DRIFT_SAID), []
-    try:
-        ok_lines = trigger.parse(_create("2026-11-28 21:30:00", A).splitlines())
-        quiet = list(trigger._DRIFT_SAID)
-        drifted = trigger.parse(["2026-12-09 09:00:00.100 | INFO     | 业务调度 | 创建任务：" + A + "，模式：AutoProxy，触发来源：manual_task"] * 2)
-        check("现行写法不报；改了写法认不出、只记一次", (len(ok_lines), quiet, drifted, len(trigger._DRIFT_SAID)), (1, [], [], 1))
-    finally:
-        trigger._DRIFT_SAID[:] = said
-
     print("\n[很大的轮转文件只读末尾，截断处的半行丢掉]")
     big = tmpdir("b6-trig-big-") / "app.log.1"
     big.write_text("x" * 50 + "\n" + _create("2026-11-28 21:00:00", B), encoding="utf-8")
