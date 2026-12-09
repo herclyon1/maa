@@ -1,14 +1,23 @@
 {
-  "version": 2026120801,
-  "name": "改设置",
-  "note": "从电脑发来的指令：改设置",
+  "version": 2026120901,
+  "name": "set_stage、set_medicine、改设置",
+  "note": "从电脑发来的指令：set_stage、set_medicine、改设置",
   "commands": [
+    {
+      "action": "set_stage",
+      "value": "1-7",
+      "confirmed": true
+    },
+    {
+      "action": "set_medicine",
+      "value": 0,
+      "confirmed": true
+    },
     {
       "action": "set_config",
       "script": "MAA",
       "path": "Task.IfFight",
-      "value": false,
-      "restore_after_day": "2026-12-09",
+      "value": true,
       "confirmed": true
     }
   ]
