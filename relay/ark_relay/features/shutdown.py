@@ -210,6 +210,39 @@ def _not_shift(eng, now: datetime, entries: list[dict], booted, shift: list[dict
 BOOT_SLACK_S = 120   # the boot time is now - uptime, so two reads of one boot differ by seconds
 
 
+def _maa_incomplete_only_fight(e: dict) -> bool:
+    """True when an ok=True MAA ledger row was marked incomplete solely because `fight` did not run on this retry."""
+    if e.get("script") != "MAA" or not e.get("ok"):
+        return False
+    inc = e.get("incomplete")
+    if not isinstance(inc, dict):
+        return False
+    checks = inc.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    failed = [c for c in checks if isinstance(c, dict) and not c.get("ok")]
+    return bool(failed) and all(c.get("key") == "fight" for c in failed)
+
+
+def _maa_shift_has_fight_evidence(entries: list[dict], *, since: datetime, user: str, mode: str,
+                                  off: "set[int] | frozenset", core) -> bool:
+    """True when an earlier MAA run in the same shift already fought (e.g. Attempt 1 spent sanity before retry)."""
+    for e0 in entries:
+        try:
+            if e0.get("script") != "MAA" or id(e0) in off or _entry_time(e0) < since:
+                continue
+            if str(e0.get("user") or "") != user or core.maa_mode(e0) != mode:
+                continue
+            raw0 = e0.get("raw") or {}
+            if (int(raw0.get("fight_count") or 0) > 0
+                    or int(raw0.get("sanity_spent") or 0) > 0
+                    or bool(raw0.get("stages"))):
+                return True
+        except (KeyError, TypeError, ValueError):
+            continue
+    return False
+
+
 def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | frozenset" = frozenset()) -> list[str]:
     """「明日方舟（开始唤醒）」 for each (script, user, mode) of the current shift (_current_shift)
     whose latest record since the shift's time is still unfixed by its ledger outcome (core.outcome:
@@ -259,6 +292,9 @@ def _shift_unfixed(shift: list[dict], entries: list[dict], off: "set[int] | froz
         if o.get("any_user") and any(
                 s2 == script and m2 == mode and _entry_time(e2) >= _entry_time(e) and got[id(e2)]["state"] == core.DONE
                 for (s2, _u2, m2), e2 in latest_final.items()):
+            continue
+        if _maa_incomplete_only_fight(e) and _maa_shift_has_fight_evidence(
+                entries, since=since, user=_user, mode=mode, off=off, core=core):
             continue
         label = ({"OK-WW": "鸣潮", **GAME}).get(script, script) + ("剿灭" if mode == "剿灭" else "")
         out.append(f"{label}（{o['why'] or '没说是哪一项'}）")

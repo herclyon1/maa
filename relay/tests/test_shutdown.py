@@ -1316,7 +1316,7 @@ def _part_causes_and_ledger_outcome():
     from ark_relay.core import causes, ledger
     from ark_relay.core.ledger import State
     from ark_relay.core.config import RunRecord, SERVER_TZ
-    from ark_relay.features import makeup
+    from ark_relay.features import makeup, shutdown
     sd = tmpdir("causes-"); st = State(sd); t0 = datetime(2026, 12, 8, 9, 0, tzinfo=SERVER_TZ)
     rec = lambda rid, ok, raw=None, failed=(): RunRecord(rid, "MaaEnd", "u", t0, t0 + timedelta(minutes=5), ok, list(failed), raw=dict(raw or {}))
     st.append_ledger(rec("a", True)); st.append_ledger(rec("b", False, failed=["自动采集"])); st.append_ledger(rec("c", True))
@@ -1337,6 +1337,28 @@ def _part_causes_and_ledger_outcome():
             "c": {"state": "unfixed", "why": "没干完：· 基质刷取：没刷"}, "d": {"state": "blocked", "why": "有人按了停", "cause": "manual_stop"}},
            ["done", "blocked", "unfixed", None], [True, False, False, True], {"m": "maintenance", "n": "nosanity"},
            ["hand_started", "maaend_agreement_at"]))
+
+    # 回归 2026-12-10 (#248): Attempt 1 已刷 19 次 1-7，Attempt 2 重试前若已被旧版记成 incomplete=[fight]，
+    # 关机闸门 _shift_unfixed 必须认出同班已刷过理智，不再卡死留机 7 小时；反之若 Attempt 1 确实没刷则继续拦截。
+    due = datetime(2026, 12, 10, 9, 0, tzinfo=SERVER_TZ)
+    shift_m = [{"name": "早班", "due": due, "kinds": ["MAA"]}]
+    inc_fight = {"who": "MAA", "checks": [
+        {"label": "每一项都做到了结尾", "ok": True, "detail": "", "kind": "", "key": "", "data": {}},
+        {"label": "理智作战实际刷了关", "ok": False, "detail": "消耗 0 理智", "kind": "", "key": "fight", "data": {"state": "not_fought"}},
+    ]}
+    e1_fought = {"run_id": "r1", "script": "MAA", "user": "u", "started": due.isoformat(),
+                 "finished": (due + timedelta(minutes=14)).isoformat(), "ok": False,
+                 "raw": {"fight_count": 19, "sanity_spent": 114, "stages": ["1-7"]}}
+    e1_none = {"run_id": "r1b", "script": "MAA", "user": "u", "started": due.isoformat(),
+               "finished": (due + timedelta(minutes=14)).isoformat(), "ok": False,
+               "raw": {"fight_count": 0}}
+    e2_retry = {"run_id": "r2", "script": "MAA", "user": "u", "started": (due + timedelta(minutes=15)).isoformat(),
+                "finished": (due + timedelta(minutes=26)).isoformat(), "ok": True,
+                "incomplete": inc_fight, "raw": {"fight_count": 0}}
+    check("同班前次 MAA 已刷理智时，重试行的旧 incomplete=[fight] 不再阻断 D-1010 关机",
+          (shutdown._shift_unfixed(shift_m, [e1_fought, e2_retry]),
+           bool(shutdown._shift_unfixed(shift_m, [e1_none, e2_retry]))),
+          ([], True))
 
 
 if __name__ == "__main__":
