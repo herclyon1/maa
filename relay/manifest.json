@@ -1,8 +1,8 @@
 {
- "version": 20261210013230,
- "ref": "relay-20261210013230",
+ "version": 20261210015404,
+ "ref": "relay-20261210015404",
  "files": {
-  "RELEASE-NOTES.md": "20c0afa5be385db6be061c7e095a36c14a704ae2",
+  "RELEASE-NOTES.md": "6fcd82e29e4e6f89344ca1e1235c2db4af5d8459",
   "app_main.py": "f8786389af23bc8891a4a828fee28a5937607df5",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -63,7 +63,7 @@
   "ark_relay/features/okww_files/parts/common.py.txt": "67e0d3f39347a97b96395ec096c6300153f35f36",
   "ark_relay/features/okww_files/parts/echo_nest.py.txt": "580148438fd12150485ba8898f25537744742f99",
   "ark_relay/features/okww_files/parts/entry.py.txt": "73bb1602f930f0b788275b90c5d2063b5fab59c8",
-  "ark_relay/features/okww_files/parts/stamina_daily.py.txt": "47b26be6ab438e608dc062a0aaa32c1db99730da",
+  "ark_relay/features/okww_files/parts/stamina_daily.py.txt": "14c7b4439083df7c7774f99d1e8473fee77f817a",
   "ark_relay/features/okww_files/parts/weekly_boss.py.txt": "af70b106c8490ba2dc84ab6f5d19f497870ec6b0",
   "ark_relay/features/okww_overlay.py": "b8a413b1bc4290bf5eed1af43ee14a86e333d00c",
   "ark_relay/features/outcome.py": "62e523337d3b721938e1a474238d637034ee643b",
@@ -94,7 +94,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "68425db647f96df11c6974d67c2d96ae90670185c9d42296754d9d6aebdcc312",
+  "RELEASE-NOTES.md": "c32233b1e2348d8fceb86b39de5ac44645657bea58e1abece167d0114b111dbc",
   "app_main.py": "79f69407231a33e1eae4d22d2751a2a69f54524661a60987e7a49dcba69cca37",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -155,7 +155,7 @@
   "ark_relay/features/okww_files/parts/common.py.txt": "817491b4880eb73b947ff786da9dfaa11ad970dc1a6d5f0e18a00646a79add14",
   "ark_relay/features/okww_files/parts/echo_nest.py.txt": "236bb811067118ec5e5599b190f1ab6d2c18b1d1dfd1b2b84edbcfe25c333de6",
   "ark_relay/features/okww_files/parts/entry.py.txt": "19bc6fc2863811be7ea47e47b8e5dba54967501ac853540ba536674e4a76dacb",
-  "ark_relay/features/okww_files/parts/stamina_daily.py.txt": "5dbd06b4ca15a0c6151c99f633d9ec888c74f8a4d0100d1125217f1af84051f4",
+  "ark_relay/features/okww_files/parts/stamina_daily.py.txt": "1b99ec0992252b05e8216b6084d79003f9212b74cb35422e27ca1dc5a3bd2002",
   "ark_relay/features/okww_files/parts/weekly_boss.py.txt": "c51bac21f8af88826e51fe3818461cbcff563f6222307358444b2632e8bd50b1",
   "ark_relay/features/okww_overlay.py": "299a189246156639ed097b101cc8d5b29238ce5e45417c96233a322110d0a555",
   "ark_relay/features/outcome.py": "e9a68a5018919824f6c990647906e9aebee586e210a50110b19d0113e70ceeb4",

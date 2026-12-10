@@ -1,0 +1,1 @@
+- 鸣潮无音区领奖越箱（#249）：`walk_to_treasure` 首次微调未找到交互键时，改为先按宝箱图标重新回找再温和补步，避免把 `backward_time>0` 与 `raise_if_not_found=True` 一起传给上游 `walk_until_f` 导致在后退段直接抛 `CannotFindException` 中止。
