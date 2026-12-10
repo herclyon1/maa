@@ -859,17 +859,37 @@ def _install_hooks():
             if not found:
                 if not self.walk_until_f(
                     direction="w",
-                    time_out=2,
+                    time_out=1.2,
                     backward_time=0.8,
                     target_text=[_CLAIM_TEXT_RE],
                     raise_if_not_found=False,
                 ):
-                    self.walk_until_f(
-                        direction="w",
-                        time_out=2,
-                        backward_time=0.8,
-                        raise_if_not_found=raise_if_not_found,
-                    )
+                    # #249: 首次微调前进后若偏离宝箱，先按宝箱图标重新回找再补步（避免上游 walk_until_f
+                    # 在 backward_time>0 且 raise_if_not_found=True 时于后退段直接抛异常中止）
+                    if not self.walk_to_box(
+                        self.find_treasure_icon,
+                        end_condition=self.find_f_with_claim_text,
+                        time_out=12,
+                    ):
+                        self.walk_to_box(
+                            self.find_treasure_icon,
+                            end_condition=self.find_f_with_text,
+                            time_out=12,
+                        )
+                    self.sleep(0.3)
+                    if not (self.find_f_with_claim_text() or self.find_f_with_text()):
+                        if not self.walk_until_f(
+                            direction="w",
+                            time_out=2,
+                            backward_time=0.8,
+                            raise_if_not_found=False,
+                        ) and raise_if_not_found:
+                            self.walk_until_f(
+                                direction="w",
+                                time_out=0.5,
+                                backward_time=0,
+                                raise_if_not_found=True,
+                            )
             self.sleep(0.3)
             self._ark_after_treasure_walk = time.time()
             return None

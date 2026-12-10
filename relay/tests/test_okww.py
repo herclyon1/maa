@@ -2184,13 +2184,28 @@ def _part_weekly_claim_entry_revive_scroll():
     s4 = _stask(); s4.ocr_seq = [[_Box("c", 1260, 545, 80, 20)]] * 3 + [[_Box("c", 1260, 580, 80, 20)], [_Box("c", 1260, 545, 80, 20)]]
     s4.dlg_seq = [False, True]; s4.walk_to_treasure(); s4.pick_f(handle_claim=False)
     s5 = _stask(); s5.dlg_seq = [False]; s5.pick_f(handle_claim=True)
-    check("#223 scroll/overshoot/pick_f", (
+    # #249: 首次 walk_until_f 未命中时必须按宝箱图标 re-home，且绝不把 backward_time>0 与 raise_if_not_found=True 混传给上游
+    s6 = _stask(); s6.f_present = False; s6.wu_args = []
+    def _s6_wu(direction="w", time_out=1, raise_if_not_found=True, backward_time=0, target_text=None, **k):
+        s6.wu_args.append((backward_time, raise_if_not_found))
+        assert not (backward_time > 0 and raise_if_not_found), f"would raise on backward leg: {(backward_time, raise_if_not_found)}"
+        return False
+    s6.walk_until_f = _s6_wu
+    s6.walk_to_box = lambda fn, end_condition=None, time_out=30: (
+        s6.walks_b.append(time_out),
+        setattr(s6, "f_present", len(s6.walks_b) >= 2),
+        True,
+    )[2]
+    s6.ocr_seq = [[_Box("c", 1260, 545, 80, 20)]] * 4
+    s6.walk_to_treasure()
+    check("#223/#249 scroll/overshoot/rehome/pick_f", (
         (bool(s1.find_f_with_claim_text()), s1.scrolls),
         (bool(s1b.find_f_with_claim_text()), s1b.scrolls),
         s2.walks_u, s3.walks_u[:1],
         (len(s4.picks), s4.scrolls, not s4.in_world),
         (s5.picks, s5.walks_b),
-    ), ((True, [-1]), (True, [-1, 1]), [], [0.8], (2, [-1], True), ([True], [])))
+        (s6.walks_b, s6.wu_args),
+    ), ((True, [-1]), (True, [-1, 1]), [], [0.8], (2, [-1], True), ([True], []), ([30, 12], [(0.8, False)])))
 
 
 # =============================================================================
