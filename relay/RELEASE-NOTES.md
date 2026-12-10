@@ -1,1 +1,0 @@
-- 关机闸门去误阻（#248 续）：`shutdown._shift_unfixed` 放行「同班前一次 MAA 已真实刷过理智（有 `fight_count` / `sanity_spent` / `stages`），后续重试行因旧版记下 `incomplete=[fight]`」的情形，避免早班其实已全部跑完却因旧账本行空转不关机。
