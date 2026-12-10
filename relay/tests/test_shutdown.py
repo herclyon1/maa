@@ -1360,6 +1360,64 @@ def _part_causes_and_ledger_outcome():
            bool(shutdown._shift_unfixed(shift_m, [e1_none, e2_retry]))),
           ([], True))
 
+    # 回归 2026-12-10（消除 shift-failed 静默空转盲区）：
+    # 1) 故障留机锁开着时 shift-failed 仅记 INFO（不重复报警）；
+    # 2) 留机锁解除后若仍被同原因 shift-failed 阻断，立刻记 no_hold WARNING（推群唤醒 AI 且不反手重锁）；
+    # 3) 同原因后续 tick 只报 1 次不刷屏。
+    from ark_relay.features import errwatch, modes
+    _, _, sd_u = _relay_env(_shifts(_S123), **_NO_PUSH)
+    t_u = lambda h, m, s=0: datetime(2026, 12, 10, h, m, s, tzinfo=SERVER_TZ)
+    _ledger(sd_u, "2026-12-10", [
+        _rec("2026-12-10/arknights/MAA-1", "MAA", "u", t_u(9, 1), t_u(9, 10), True, []),
+        _rec("2026-12-10/wuwa/OK-WW-1", "OK-WW", "u", t_u(9, 11), t_u(9, 25), False, ["OK-WW 运行超时"]),
+        _rec("2026-12-10/endfield/MaaEnd-1", "MaaEnd", "u", t_u(9, 26), t_u(9, 30), True, []),
+    ])
+    e_u = _engine(_Quiet(False))
+    e_u._handled_any, e_u._started_at, e_u._boot_time = True, t_u(8, 45), lambda n: t_u(8, 45)
+    e_u.state.report_sent = lambda d: True
+    modes.set_alarm_hold(sd_u, "OK-WW 运行超时", now=t_u(9, 25), boot_at=t_u(8, 45).isoformat())
+    recs = []
+    pushed, noted = [], []
+    class _GroupSink:
+        def send(self, title, body="", **kw):
+            pushed.append((title, body, kw.get("alert"), (kw.get("kind") or {}).get("hold")))
+            return []
+        def note_alarm(self, title):
+            noted.append(title)
+    class _Cap(logging.Handler):
+        def emit(self, r):
+            if "不关机" in r.getMessage():
+                recs.append((r.levelname, r.getMessage(), bool(getattr(r, errwatch.NO_HOLD, False))))
+    cap = _Cap()
+    ew = errwatch.ErrorKindAlert(_GroupSink(), state_dir=sd_u, pace=0.0, retry=(0.01,))
+    lv_prev = shutdown.log.level
+    shutdown.log.setLevel(logging.INFO)
+    shutdown.log.addHandler(cap)
+    shutdown.log.addHandler(ew)
+    try:
+        v_code = shutdown.decide(e_u, t_u(9, 32)).code
+        # 阶段 1：留机锁有效 → 只打 INFO，不推群
+        shutdown.execute_tick(e_u, t_u(9, 32))
+        n_held = list(recs)
+        # 阶段 2：人工/AI 解锁后同原因仍被 shift-failed 阻断 → 立刻打 no_hold WARNING，推群唤醒 AI 且不重新上锁
+        modes.clear_alarm_hold(sd_u, now=t_u(9, 35))
+        shutdown.execute_tick(e_u, t_u(9, 36))
+        # 阶段 3：同原因下一 tick 去重，不重复告警
+        shutdown.execute_tick(e_u, t_u(9, 37))
+        ew.drain(2.0)
+        ew.close()
+    finally:
+        shutdown.log.removeHandler(ew)
+        shutdown.log.removeHandler(cap)
+        shutdown.log.setLevel(lv_prev)
+    check("shift-failed 有留机锁记 INFO、解锁后立即打 no_hold WARNING 推群唤醒 AI 且去重不重锁",
+          (v_code, len(n_held), n_held[0][0] if n_held else "",
+           len(recs), recs[-1][0] if recs else "", recs[-1][2] if recs else False,
+           "无故障留机锁" in (recs[-1][1] if recs else ""),
+           len(pushed), pushed[0][2] if pushed else None, pushed[0][3] if pushed else None,
+           noted, modes.alarm_hold_info(sd_u, now=t_u(9, 38))),
+          ("shift-failed", 1, "INFO", 2, "WARNING", True, True, 1, True, False, [], None))
+
 
 if __name__ == "__main__":
     sys.exit(run_parts([_part_shutdown_gates_and_modes, _part_shift_rounds_and_unfixed, _part_test_windows_and_fixtures,

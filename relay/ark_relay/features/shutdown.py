@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 
 from statemachine import State, StateMachine
 
-from ark_relay.features import modes
+from ark_relay.features import errwatch, modes
 from ark_relay.core import texts, plan
 from ark_relay.features import runwatch, stagegate
 from ark_relay.features import selfcheck as tape
@@ -1042,7 +1042,8 @@ def _say_if_moment_passed(eng, now: datetime, v) -> None:
     Every other reason the machine stays on is a state with its own push path, so it
     goes to relay.log only (why each is not a fault: USER-SWITCHES.txt at
     shutdown.py:_say_if_moment_passed); the two that are the relay losing track
-    (RELAY_LOST_TRACK) are a WARNING in ShutdownExecutionFSM._log_wait_change.
+    (RELAY_LOST_TRACK) and an unguarded ``shift-failed`` hold (no active
+    ``alarm_hold``) are a WARNING in ShutdownExecutionFSM._log_wait_change.
     """
     if not v.say:
         return        # ShutdownExecutionFSM._log_wait_change has logged the reason
@@ -1248,11 +1249,23 @@ class ShutdownExecutionFSM(StateMachine):
     # ---- 共享执行原语 ----
 
     def _log_wait_change(self, v: Verdict) -> None:
-        if v.reason == self.eng._last_wait_note:
+        # 2026-12-10 补盲：无故障留机锁却仍被本班未修失败项（shift-failed）长期阻断关机时，
+        # 必须推群告警并唤醒 AI（防解除留机锁后静默空转数小时）；挂 no_hold 避免反手重新锁机。
+        unguarded_failed = (
+            v.code == "shift-failed"
+            and not modes.alarm_hold_info(self.eng.state.dir, self.now)
+        )
+        note_key = f"{v.reason}\0unguarded" if unguarded_failed else v.reason
+        if note_key == self.eng._last_wait_note:
             return
-        self.eng._last_wait_note = v.reason
-        emit = log.warning if any(r in v.reason for r in RELAY_LOST_TRACK) else log.info
-        emit("不关机：%s", v.reason)
+        self.eng._last_wait_note = note_key
+        if any(r in v.reason for r in RELAY_LOST_TRACK):
+            log.warning("不关机：%s", v.reason)
+        elif unguarded_failed:
+            log.warning("不关机（无故障留机锁但被未修失败项阻断，请排查防空转）：%s",
+                        v.reason, extra=errwatch.no_hold())
+        else:
+            log.info("不关机：%s", v.reason)
 
     def _persist_skip(self, kind: str) -> tuple[str, bool]:
         """按 kind（'debug' | 'alarm' | 'human'）持久化跳过关机标记，返回 (key, 是否新写入)。"""
