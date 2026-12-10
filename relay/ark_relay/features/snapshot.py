@@ -370,24 +370,34 @@ _OKWW_TASK_UNIFIED = {
 
 
 def _plain_maa_task(raw: str) -> "tuple[str, str]":
-    """将 MAA 原生任务名统一映射为三游通用大白话 (主动作, 简短位置/说明)。"""
+    """将 MAA 原生任务名（含英文内部 ID 与中文名）统一映射为三游通用大白话 (主动作, 简短位置/说明)。"""
     s = raw.strip()
     if "唤醒" in s or "StartUp" in s or "启动" in s:
         return ("启动登录", "")
+    if "关闭" in s or "CloseDown" in s or "Closedown" in s:
+        return ("收尾退出", "")
     if "剿灭" in s or "Annihilation" in s:
         return ("周本", "剿灭")
     if "理智" in s or "作战" in s or "Fight" in s:
         return ("刷体力", "")
+    if "训练" in s or "Training" in s:
+        return ("基建", "训练室")
     if "基建" in s or "Infrast" in s:
         return ("基建", "换班")
-    if "训练" in s:
-        return ("基建", "训练室")
     if "公招" in s or "Recruit" in s:
         return ("公招", "")
     if "信用" in s or "Mall" in s:
         return ("基建", "信用商店")
     if "领取" in s or "奖励" in s or "Award" in s:
         return ("领奖励", "")
+    if "肉鸽" in s or "Roguelike" in s:
+        return ("肉鸽", "")
+    if "生息" in s or "Reclamation" in s:
+        return ("生息演算", "")
+    if "仓库" in s or "Depot" in s:
+        return ("基建", "仓库识别")
+    if "干员" in s or "OperBox" in s:
+        return ("基建", "干员识别")
     return (s, "")
 
 
@@ -412,13 +422,84 @@ def _maa_stage_with_type(stage: str) -> str:
     return s
 
 
+# MaaEnd 常见 taskName 英文内部 ID 的离线兜底译表；在线优先从 MaaEnd 本体 interface.json + zh_cn.json 动态读取。
+_MAAEND_TASK_ZH_FALLBACK: dict[str, str] = {
+    "GiftOperator": "赠送干员礼物",
+    "GearAssembly": "装备制造",
+    "VisitFriends": "拜访好友",
+    "DijiangRewards": "基建任务",
+    "CreditShopping": "信用点购物",
+    "CreditShoppingN2": "信用点购物",
+    "DeliveryJobs": "转交委托",
+    "SellProduct": "据点交易",
+    "OutpostTrading": "据点交易",
+    "EnvironmentMonitoring": "环境监测",
+    "AutoStockpile": "自动囤货",
+    "AutoSell": "售卖弹性物资",
+    "AutoStockStaple": "购买稳定物资",
+    "ProtocolSpace": "协议空间",
+    "TrialOfSwordmancy": "选剑演武",
+    "DecomposeWeaponEssence": "基质分解回收",
+    "EssenceFilter": "基质筛选锁定",
+    "AutoEssence": "基质刷取",
+    "AutoCollect": "自动采集",
+    "DailyRewards": "日常奖励领取",
+    "UmbralMonument": "影拓丰碑",
+    "WarEcho": "战争回响",
+    "ArenaOfGames": "百趣演武",
+    "AutoEcoFarm": "生态农场",
+    "ResourceRecycleStation": "资源回收站",
+    "ClaimSimulationRewards": "领取模拟空间奖励",
+    "AutoDailyMission": "自动日常任务",
+    "ExclusionZoneRebuilding": "重建禁区",
+    "ReceiveProdManual": "简制手册领取",
+    "StashBackpack": "背包存取与补给",
+    "SanityExtractor": "萃取理智",
+    "CloseGame": "关闭游戏",
+    "CloseGamePC": "关闭游戏",
+}
+
+
+def _maaend_task_zh_map(maaend_dir) -> dict[str, str]:
+    """从 MaaEnd 本体 interface.json 导入定义 + locales/interface/zh_cn.json 动态构建 taskName -> 中文名。"""
+    out = dict(_MAAEND_TASK_ZH_FALLBACK)
+    if not maaend_dir:
+        return out
+    try:
+        from ark_relay.core import mastercfg  # noqa: PLC0415
+        _, task_defs = mastercfg._maaend_defs(maaend_dir)
+        loc = mastercfg._Locale(maaend_dir)
+        for tn, td in task_defs.items():
+            if not isinstance(td, dict):
+                continue
+            lbl = loc(td.get("label") or "")
+            if lbl and not lbl.startswith("$") and lbl != tn:
+                out[tn] = lbl
+        # 兜底读取 locales/interface/zh_cn.json 中形如 task.<Name>.label 的直接条目
+        for k, v in loc.table.items():
+            if k.startswith("task.") and k.endswith(".label") and k.count(".") == 2 and isinstance(v, str) and v:
+                out.setdefault(k.split(".")[1], v)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _endfield_step_key(title: str, detail: str) -> tuple[str, str]:
+    """终末地子步骤规范去重键（忽略括号内动态地点，确保计划项与日志实跑项 1:1 严格对齐）。"""
+    return (title.strip(), detail.split("（", 1)[0].strip())
+
+
 def _plain_endfield_task(raw: str, loc: str = "") -> "tuple[str, str]":
-    """将 MaaEnd 任务名统一为三游大白话动词，完整保留刷取类型（基质/刷钱/材料等）与地点，绝不砍信息。"""
-    s = _RE_LEAD_EMOJI.sub("", raw.strip()).strip() or raw.strip()
+    """将 MaaEnd 任务名（支持中文日志名与英文 taskName）统一为三游大白话动词，绝不泄漏英文 ID、绝不让不同任务撞车。"""
+    s0 = _RE_LEAD_EMOJI.sub("", raw.strip()).strip() or raw.strip()
+    s = _RE_LEAD_EMOJI.sub("", _MAAEND_TASK_ZH_FALLBACK.get(s0, s0)).strip() or s0
     if "关闭游戏" in s or "退出" in s:
         return ("收尾退出", "")
     if "启动" in s or "登录" in s or "唤醒" in s:
         return ("启动登录", "")
+    # 先识别基质分解/筛选锁定，避免被下面的「基质」误归成「刷体力 · 基质」并与基质刷取撞车
+    if any(k in s for k in ("分解", "筛选", "锁定")):
+        return (s, "")
     if any(k in s for k in ("基质", "理智", "刷取", "协议空间", "副本", "钱币", "经验", "技能", "材料")):
         if "基质" in s:
             kind = "基质"
@@ -429,8 +510,9 @@ def _plain_endfield_task(raw: str, loc: str = "") -> "tuple[str, str]":
         detail = f"{kind}（{loc}）" if loc else kind
         return ("刷体力", detail)
     if any(k in s for k in ("采集", "稀土", "巡逻", "矿")):
-        return ("采集", s.replace("采集", "").strip(" ·：:") or "")
-    if any(k in s for k in ("周常", "周本", "影拓")):
+        sub = "" if s in ("自动采集", "野外采集", "采集") else s.replace("采集", "").strip(" ·：:")
+        return ("采集", sub)
+    if any(k in s for k in ("周常", "周本", "影拓", "战争回响")):
         return ("周本", s)
     if any(k in s for k in ("帝江号", "基建", "制造", "生产", "线索", "会客", "收菜", "仓库", "换班")):
         return ("基建", s.replace("基建", "").strip(" ·：:") or "换班")
@@ -452,14 +534,14 @@ def _okww_farm_detail(cls_name: str, default_place: str) -> str:
         if cls_name == "ForgeryTask":
             idx = doc.get("Which Forgery Challenge to Farm")
             if isinstance(idx, int) and not isinstance(idx, bool):
-                lbl = wuwa_forgery.label(idx)
+                lbl = wuwa_forgery.label(idx).removeprefix("凝素领域·").strip()
                 rew = wuwa_forgery.reward(idx)
-                sub = f"{lbl}·{rew}" if rew else lbl
+                sub = f"{lbl}·{rew}" if (lbl and rew) else (lbl or rew)
                 return f"凝素领域（{sub}）" if sub else default_place
         if cls_name == "TacetTask":
             idx = doc.get("Which Tacet Suppression to Farm")
             if isinstance(idx, int) and not isinstance(idx, bool):
-                lbl = wuwa_tacet.label(idx)
+                lbl = wuwa_tacet.label(idx).removeprefix("无音区·").strip()
                 return f"无音区（{lbl}）" if lbl else default_place
         if cls_name == "SimulationTask":
             mat = str(doc.get("Material Selection") or "")
@@ -580,20 +662,23 @@ def _maaend_planned_steps(now: "datetime | None" = None) -> list[tuple[str, str]
         today_wd = (now or datetime.now(tz=SERVER_TZ)).weekday()
         from ark_relay.core import plan  # noqa: PLC0415
         maaend_dir = plan.script_dir(am, "MaaEnd") if am else None
+        zh_map = _maaend_task_zh_map(maaend_dir)
         out: list[tuple[str, str]] = []
-        seen_titles: set[tuple[str, str]] = set()
+        seen_keys: set[tuple[str, str]] = set()
         for t in ins.get("tasks") or []:
             if not isinstance(t, dict) or not t.get("enabled"):
+                continue
+            name = str(t.get("taskName") or t.get("name") or "").strip()
+            if not name or name.startswith("__MXU_"):
                 continue
             days = sanity_plan._ticked_days(t, maaend_dir)
             if days is not None and today_wd not in days:
                 continue
-            name = str(t.get("taskName") or t.get("name") or "").strip()
-            if not name:
-                continue
-            item = _plain_endfield_task(name)
-            if item not in seen_titles:
-                seen_titles.add(item)
+            resolved = zh_map.get(name, name)
+            item = _plain_endfield_task(resolved)
+            key = _endfield_step_key(*item)
+            if key not in seen_keys:
+                seen_keys.add(key)
                 out.append(item)
         return out
     except Exception:  # noqa: BLE001
@@ -634,7 +719,9 @@ def _parse_live_step(script: str, log_text: str) -> dict:
 
     if script == "MAA":
         planned = [m.group(1).strip() for m in _RE_MAA_PLAN.finditer(text)]
-        if _maa_planned_weekly_annihilation() and not any("剿灭" in x or "Annihilation" in x for x in planned):
+        # MAA 已打印权威 TaskQueueViewModel Index 列表时以本趟真实任务队列为准，不把周二..周日已关掉的剿灭硬塞进待跑
+        has_authoritative_queue = "[TaskQueueViewModel]" in text and "Index " in text
+        if (not has_authoritative_queue) and _maa_planned_weekly_annihilation() and not any("剿灭" in x or "Annihilation" in x for x in planned):
             planned.append("剿灭作战")
         stage_m = list(_RE_MAA_STAGE.finditer(text))
         stage, null_cands = "", ""
@@ -684,11 +771,13 @@ def _parse_live_step(script: str, log_text: str) -> dict:
             elif facs := list(_RE_MAA_FACILITY.finditer(tail_after)):
                 fac = facs[-1].group(1).strip()
                 cur_detail = f"{cur_base_det} · {fac}" if cur_base_det else fac
-        ordered_raw = list(planned)
-        for sm in starts:
-            sn = sm.group(1).strip()
-            if sn not in ordered_raw:
-                ordered_raw.append(sn)
+        ordered_raw: list[str] = []
+        seen_maa_keys: set[tuple[str, str]] = set()
+        for cand in list(planned) + [sm.group(1).strip() for sm in starts]:
+            k = _plain_maa_task(cand)
+            if cand not in ordered_raw and k not in seen_maa_keys:
+                seen_maa_keys.add(k)
+                ordered_raw.append(cand)
         steps: list[dict] = []
         for raw_t in ordered_raw:
             t_zh, d_zh = _plain_maa_task(raw_t)
@@ -703,13 +792,17 @@ def _parse_live_step(script: str, log_text: str) -> dict:
             else:
                 det = stage if (t_zh == "刷体力" and stage) else d_zh
                 steps.append({"title": t_zh, "status": "pending", "detail": det, "at": 0})
+        done_cnt = sum(1 for s in steps if s["status"] == "done")
+        has_running = any(s["status"] == "running" for s in steps)
         if cur_done:
             done_zh, done_det = _plain_maa_task(dones[-1].group(1).strip())
             done_lbl = f"{done_zh} · {done_det}" if done_det else done_zh
             step = f"已完成 {done_lbl}，准备下一步"
+            step_idx = done_cnt
         else:
             step = f"{cur_title} · {cur_detail}" if cur_detail else cur_title
-        return {"step": step, "step_idx": step_idx, "step_total": len(ordered_raw) or step_total, "step_at": last_ts, "steps": steps}
+            step_idx = (done_cnt + 1) if has_running else step_idx
+        return {"step": step, "step_idx": step_idx, "step_total": len(steps) or step_total, "step_at": last_ts, "steps": steps}
 
     if script == "MaaEnd":
         ef_planned = _maaend_planned_steps()
@@ -736,37 +829,46 @@ def _parse_live_step(script: str, log_text: str) -> dict:
         cur_raw = _RE_LEAD_EMOJI.sub("", cur_m.group(1).strip()).strip() or cur_m.group(1).strip()
         cur_done = bool(dones and dones[-1].start() > cur_m.start())
         steps = []
-        seen: set[str] = set()
-        seen_plain: set[tuple[str, str]] = set()
-        for sm in starts:
+        seen_keys: set[tuple[str, str]] = set()
+        step_by_key: dict[tuple[str, str], int] = {}
+        for i, sm in enumerate(starts):
             sn = _RE_LEAD_EMOJI.sub("", sm.group(1).strip()).strip() or sm.group(1).strip()
-            if sn in seen:
-                continue
-            seen.add(sn)
-            seg_end = starts[starts.index(sm) + 1].start() if starts.index(sm) + 1 < len(starts) else len(text)
+            seg_end = starts[i + 1].start() if i + 1 < len(starts) else len(text)
             loc_m = list(_RE_EF_LOC.finditer(text[sm.end():seg_end]))
             loc = loc_m[-1].group(1).strip() if loc_m else ""
             t_zh, d_zh = _plain_endfield_task(sn, loc=loc)
-            seen_plain.add((t_zh, d_zh))
-            if sn == cur_raw and not cur_done:
-                steps.append({"title": t_zh, "status": "running", "detail": d_zh, "at": last_ts or _line_ts_before(text, sm.start())})
-            elif sn in done_by_name:
-                steps.append({"title": t_zh, "status": "done", "detail": d_zh, "at": done_by_name[sn]})
-            else:
-                steps.append({"title": t_zh, "status": "done", "detail": d_zh, "at": _line_ts_before(text, sm.start())})
+            key = _endfield_step_key(t_zh, d_zh)
+            is_cur_running = (sn == cur_raw and not cur_done and i == len(starts) - 1)
+            st_val = "running" if is_cur_running else "done"
+            ts_val = (last_ts or _line_ts_before(text, sm.start())) if is_cur_running else (done_by_name.get(sn) or _line_ts_before(text, sm.start()))
+            if key in step_by_key:
+                prev = steps[step_by_key[key]]
+                prev["status"] = st_val
+                if d_zh:
+                    prev["detail"] = d_zh
+                if ts_val:
+                    prev["at"] = ts_val
+                continue
+            seen_keys.add(key)
+            step_by_key[key] = len(steps)
+            steps.append({"title": t_zh, "status": st_val, "detail": d_zh, "at": ts_val})
         for pt, pd in ef_planned:
-            if (pt, pd) not in seen_plain and not any(s["title"] == pt and (not pd or pd in s["detail"]) for s in steps):
+            key = _endfield_step_key(pt, pd)
+            if key not in seen_keys:
+                seen_keys.add(key)
                 steps.append({"title": pt, "status": "pending", "detail": pd, "at": 0})
+        done_cnt = sum(1 for s in steps if s["status"] == "done")
+        has_running = any(s["status"] == "running" for s in steps)
         if cur_done:
             done_raw = _RE_LEAD_EMOJI.sub("", dones[-1].group(1).strip()).strip() or cur_raw
             dz, dd = _plain_endfield_task(done_raw)
             done_lbl = f"{dz} · {dd}" if dd else dz
             step = f"已完成 {done_lbl}，切换下一步"
-            idx = len(dones)
+            idx = done_cnt
         else:
             cur_item = next((s for s in steps if s["status"] == "running"), steps[-1])
             step = f"{cur_item['title']} · {cur_item['detail']}" if cur_item["detail"] else cur_item["title"]
-            idx = len(dones) + 1
+            idx = done_cnt + (1 if has_running else 0)
         total = len(steps) if ef_planned else 0
         return {"step": step, "step_idx": idx, "step_total": total, "step_at": last_ts, "steps": steps}
 
@@ -796,7 +898,8 @@ def _parse_live_step(script: str, log_text: str) -> dict:
                 if any(k in low for k in ("wait_login", "monthly_card", "wait_main", "login", "check_update")):
                     title, detail = "启动登录", ""
                 elif any(k in low for k in ("open_daily", "daily progress", "daily points", "活跃度")):
-                    title, detail = "领奖励", "核对活跃"
+                    # open_daily 在刷体力前只读体力与活跃，绝不能提前把结尾的「领奖励」标成已完成
+                    title, detail = "核对日常", ""
                 elif any(k in low for k in ("claim", "mail", "podcast", "battle_pass", "battle pass", "领奖", "战令")):
                     title, detail = "领奖励", "日常/邮件/战令"
                 else:
@@ -1115,16 +1218,16 @@ def live_run_progress(cfg=None, state_dir=None, *, runtime_procs: "list[str] | N
     est_sec = _estimate_script_sec(sd, script, now_dt)
     elapsed = max(0, now_i - started)
     step_info = _parse_live_step(script, detail.get("log") or "")
-    # 若子步骤清单里仍有未跑完的耗时环节（如周常乐园/周本），确保预计总耗时不低于「已跑 + 剩余底限」
+    # 若子步骤清单里仍有未跑完的耗时环节（如采集/周常乐园/周本），确保预计总耗时不低于「已跑 + 剩余底限」
     if step_info.get("steps"):
         rem_floor = 0
         for st_item in step_info["steps"]:
             st_state = st_item.get("status")
             st_title = str(st_item.get("title") or "")
             if st_state == "pending":
-                rem_floor += 600 if st_title == "周常乐园" else (300 if st_title == "周本" else 120)
+                rem_floor += 900 if st_title == "采集" else (600 if st_title == "周常乐园" else (300 if st_title == "周本" else 90))
             elif st_state == "running":
-                rem_floor += 300 if st_title == "周常乐园" else (180 if st_title == "周本" else 60)
+                rem_floor += 300 if st_title in ("采集", "周常乐园") else (180 if st_title == "周本" else 60)
         if rem_floor > 0:
             est_sec = max(est_sec, elapsed + rem_floor)
     pct = min(99, max(0, int(round(elapsed * 100.0 / est_sec))))

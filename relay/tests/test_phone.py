@@ -1737,6 +1737,83 @@ def _part_skland_reuse_and_live_progress():
                snapshot._maa_stage_with_type("null")),
               ([("启动登录", "done", ""), ("刷体力", "pending", "已跳过（DS-2 未开放）"),
                 ("基建", "running", "换班 · 发电站 02")], ""))
+
+        # 回归 2026-12-10 见一反十：终末地 16 个英文 taskName 动态译成中文与实跑日志 1:1 去重、
+        # 基质分解回收不与基质刷取撞车；方舟权威 TaskQueueViewModel 不凭空追加周本·剿灭；
+        # 鸣潮 open_daily 不抢先把「领奖励」标成已完成
+        ef_cfg = am_dir / "data" / "maaend_u" / "Default" / "ConfigFile"
+        ef_cfg.mkdir(parents=True)
+        ef_task_names = [
+            "GiftOperator", "GearAssembly", "VisitFriends", "DijiangRewards",
+            "CreditShoppingN2", "DeliveryJobs", "SellProduct", "EnvironmentMonitoring",
+            "AutoStockpile", "AutoSell", "AutoStockStaple", "TrialOfSwordmancy",
+            "DecomposeWeaponEssence", "AutoEssence", "AutoCollect", "DailyRewards",
+        ]
+        (ef_cfg / "mxu-MaaEnd.json").write_text(json.dumps({
+            "instances": [{"id": "automas", "tasks": [
+                {"enabled": True, "taskName": tn} for tn in ef_task_names
+            ] + [{"enabled": True, "taskName": "__MXU_WEBHOOK__"}]}]
+        }), encoding="utf-8")
+        ef_log_1210 = (
+            "[2026-12-10 09:47:52.867] 任务开始: 💝赠送干员礼物\n"
+            "[2026-12-10 09:51:03.037] 任务完成: 💝赠送干员礼物\n"
+            "[2026-12-10 09:51:03.114] 任务开始: 🔧装备制造\n"
+            "[2026-12-10 09:51:20.269] 任务完成: 🔧装备制造\n"
+            "[2026-12-10 09:51:20.314] 任务开始: 🤝拜访好友\n"
+            "[2026-12-10 09:52:42.423] 任务完成: 🤝拜访好友\n"
+            "[2026-12-10 09:52:42.597] 任务开始: 🎁基建任务\n"
+            "[2026-12-10 09:53:44.833] 任务完成: 🎁基建任务\n"
+            "[2026-12-10 09:53:44.885] 任务开始: 🛍️信用点购物\n"
+            "[2026-12-10 09:55:19.750] 任务完成: 🛍️信用点购物\n"
+            "[2026-12-10 09:55:19.798] 任务开始: 🚚转交委托\n"
+            "[2026-12-10 09:56:20.637] 任务完成: 🚚转交委托\n"
+            "[2026-12-10 09:56:20.689] 任务开始: 🛒据点交易\n"
+            "[2026-12-10 09:57:56.156] 任务完成: 🛒据点交易\n"
+            "[2026-12-10 09:57:56.200] 任务开始: 🌿环境监测\n"
+            "[2026-12-10 09:58:03.050] 任务完成: 🌿环境监测\n"
+            "[2026-12-10 09:58:03.099] 任务开始: 📦自动囤货\n"
+            "[2026-12-10 09:58:23.770] 任务完成: 📦自动囤货\n"
+            "[2026-12-10 09:58:23.817] 任务开始: 💰售卖弹性物资\n"
+            "[2026-12-10 09:58:54.903] 任务完成: 💰售卖弹性物资\n"
+            "[2026-12-10 09:58:54.959] 任务开始: 🏪购买稳定物资\n"
+            "[2026-12-10 10:01:24.473] 任务完成: 🏪购买稳定物资\n"
+            "[2026-12-10 10:01:24.531] 任务开始: 🗡️选剑演武\n"
+            "[2026-12-10 10:05:20.778] 任务完成: 🗡️选剑演武\n"
+            "[2026-12-10 10:05:20.898] 任务开始: ♻️基质分解回收\n"
+            "[2026-12-10 10:05:34.046] 任务完成: ♻️基质分解回收\n"
+            "[2026-12-10 10:05:34.114] 任务开始: 🎱基质刷取\n"
+            "📌目标地点：源石研究园\n"
+        )
+        ef_1210 = snapshot._parse_live_step("MaaEnd", ef_log_1210)
+        ef_1210_steps = ef_1210["steps"]
+        has_ascii_id = any(re.search(r"[A-Za-z]{4,}", s["title"]) for s in ef_1210_steps)
+        thu_okww = snapshot._parse_live_step("OK-WW", (
+            "2026-12-10 09:28:40,100 INFO TaskExecutor DailyTask:wait_login ok\n"
+            "2026-12-10 09:29:01,100 INFO TaskExecutor DailyTask:open_daily\n"
+            "2026-12-10 09:30:50,315 INFO TaskExecutor TacetTask:info_set current_stamina 240\n"
+        ))
+        old_ann = snapshot._maa_planned_weekly_annihilation
+        snapshot._maa_planned_weekly_annihilation = lambda: True
+        try:
+            thu_maa = snapshot._parse_live_step("MAA", (
+                '[2026-12-10 09:15:30.286][INF][TaskQueueViewModel] <2> Index 0, Type "StartUp", Name 开始唤醒, IsEnable true\n'
+                '[2026-12-10 09:15:30.307][INF][TaskQueueViewModel] <2> Index 6, Type "Award", Name 领取奖励, IsEnable true\n'
+                '[2026-12-10 09:15:31.000][INF][TaskQueueViewModel] <2> 开始任务: 开始唤醒\n'
+                '[2026-12-10 09:15:40.000][INF][TaskQueueViewModel] <2> 完成任务: 开始唤醒\n'
+                '[2026-12-10 09:15:41.000][INF][TaskQueueViewModel] <2> 开始任务: 领取奖励\n'
+                '[2026-12-10 09:15:50.000][INF][TaskQueueViewModel] <2> 完成任务: 领取奖励\n'
+            ))
+        finally:
+            snapshot._maa_planned_weekly_annihilation = old_ann
+        check("三游步骤零英文泄漏、零重复与非周常日不伪造待跑",
+              (ef_1210["step_idx"], ef_1210["step_total"], len(ef_1210_steps), has_ascii_id,
+               [(s["title"], s["status"]) for s in ef_1210_steps[-4:]],
+               any(s["title"] == "领奖励" and s["status"] == "pending" for s in thu_okww["steps"]),
+               any(s["title"] == "周本" for s in thu_maa["steps"]),
+               (thu_maa["step_idx"], thu_maa["step_total"])),
+              (14, 16, 16, False,
+               [("基质分解回收", "done"), ("刷体力", "running"), ("采集", "pending"), ("领奖励", "pending")],
+               True, False, (2, 2)))
     finally:
         if old_am is None:
             os.environ.pop("ARK_AUTOMAS_DIR", None)
