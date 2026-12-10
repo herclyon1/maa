@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from ark_relay.core.config import SERVER_TZ, RunRecord, atomic_write_text, EVENING, MORNING
 from ark_relay.core import config, texts, ledger as core, plan
 from ark_relay.core.ledger import maaend_unbacked_why, maaend_unverified
-from ark_relay.features import maintenance as efstatus, outcome, collector_maaend, stagegate
+from ark_relay.features import maintenance as efstatus, outcome, collector_maa, collector_maaend, stagegate
 from types import SimpleNamespace
 
 def _maintenance_today(eng, game: str) -> bool:
@@ -867,13 +867,64 @@ def _row_started(e: dict) -> datetime | None:
     return t if t.tzinfo else None
 
 
+def _kicked_offline_reason(rec: RunRecord) -> str:
+    """判断失败记录是否明确由账号在别处登录被挤号顶下线造成（覆盖方舟/终末地/鸣潮三游）；否则返空串。"""
+    raw = rec.raw or {}
+    if rec.script == "MAA":
+        return str(raw.get("maa_kicked_offline") or "").strip()
+    if rec.script == "OK-WW":
+        if why := str(raw.get("okww_kicked_offline") or "").strip():
+            return why
+        err = str(raw.get("okww_error") or "")
+        return outcome.KICKED_SAY if outcome.KICKED_SAY in err else ""
+    if rec.script == "MaaEnd":
+        if not raw.get("maaend_logged_out_at"):
+            return ""
+        causes = raw.get("maaend_fail_causes") or {}
+        failed = list(rec.failed_tasks or [])
+        if not failed or all(causes.get(t) == collector_maaend.LOGGED_OUT for t in failed):
+            return collector_maaend.LOGGED_OUT
+    return ""
+
+
+# 同班重试时 AUTO-MAS 会把前次已跑完的理智任务置为 IsEnable false
+_MAA_FIGHT_DISABLED = re.compile(r'Type "Fight",\s*Name\s+\S+?,\s*IsEnable\s+false\b', re.I)
+
+
+def _maa_fight_done_in_shift(eng, rec: RunRecord, run_log: str) -> str:
+    """本趟 MAA 明确关闭了理智任务且同班前次记录已实打过理智作战时，返回前次 run_id，避免重试误报没刷理智。"""
+    if not run_log or not _MAA_FIGHT_DISABLED.search(run_log):
+        return ""
+    day, shift = where(eng, rec)
+    want_mode = core.maa_mode(_job(rec))
+    for d in dict.fromkeys((day, _day(rec.started))):
+        try:
+            rows = eng.state.read_ledger(d)
+        except Exception:  # noqa: BLE001 - 账本读不出时保守不放行
+            continue
+        for e in rows:
+            if (e.get("run_id") == rec.run_id or e.get("script") != "MAA"
+                    or e.get("user") != rec.user or core.maa_mode(e) != want_mode):
+                continue
+            other = _row_rec(e)
+            try:
+                before = other.started is not None and other.started < rec.started
+            except TypeError:
+                before = False
+            if before and where(eng, other) == (day, shift) and collector_maa.work_evidence(e.get("raw") or {}):
+                return str(e.get("run_id") or "")
+    return ""
+
+
 def _diagnosis(eng, rec: RunRecord) -> str:
     """What is known about why `rec` failed, as the relay already worked it out. No model
     is asked (every model call was cut on 12-01)."""
     eng.log_tails.pop(rec.run_id, None)     # the run's tail is done with once it is judged
-    causes = (rec.raw or {}).get("maaend_fail_causes") or {}
+    raw = rec.raw or {}
+    causes = raw.get("maaend_fail_causes") or {}
     return "\n".join(x for x in (
-        texts.ANNIHILATION_NO_PROXY if (rec.raw or {}).get("annihilation_no_proxy") else "",
+        texts.ANNIHILATION_NO_PROXY if raw.get("annihilation_no_proxy") else "",
+        str(raw.get("maa_kicked_offline") or ""),
         texts.known_cause(causes),
     ) if x)
 
@@ -993,6 +1044,10 @@ def _verify_outcome(eng, rec: RunRecord) -> "dict | str | None":
                     "MAA 自己的日志里没有这一轮的记录，基建做没做成核对不了")],
                     "MAA")
             expect_fight, cfg_stage = _maa_fight_context(eng)
+            if expect_fight is not False and (prev_fight := _maa_fight_done_in_shift(eng, rec, text)):
+                log.info("MAA %s 为同班重试且理智任务已关，理智作战已在同班前次记录 %s 完成，跳过本趟理智作战复核",
+                         rec.run_id, prev_fight)
+                expect_fight = False
             if fs := outcome.fight_state(maa_log, rec.raw, expect_fight):
                 # Onto the ledger: the make-up (makeup.candidates) and the daily report read it there.
                 rec.raw["fight_state"] = fs
@@ -1464,9 +1519,12 @@ def after_makeup(eng, rec, now: datetime | None = None) -> tuple[str, str]:
 
 # ------------------------------------------- rounds left undone (「没干完」)
 
+_UNDONE_ZH = {outcome.FIGHT_KEY: "理智作战"}
+
+
 def undone_label(msg) -> str:
     """「基建换班、自动采集」 for the alarm's head (outcome.undone_items); '' when none is known."""
-    items = list(dict.fromkeys(outcome.undone_items(msg)))
+    items = list(dict.fromkeys(_UNDONE_ZH.get(x, x) for x in outcome.undone_items(msg)))
     return "、".join(items[:3]) + ("…" if len(items) > 3 else "")
 
 
@@ -2025,6 +2083,10 @@ def _retry_healed(eng, rec: RunRecord, key: tuple) -> None:
     if _is_restart_transition(eng, bad, day):
         log.info("↪️ %s 更新/中途重启后重跑成功（原记录 %s，新记录 %s）", rec.script, bad.run_id, rec.run_id)
         return
+    if kick_why := _kicked_offline_reason(bad):
+        log.info("↪️ %s 曾被挤号顶下线（%s），后续重试 %s 已通过，非故障不报群不锁机",
+                 rec.script, kick_why, rec.run_id)
+        return
     title = _healed_title(eng, bad, day)
     why = "、".join(bad.failed_tasks or []) or "未写明具体失败项"
     tries = _attempts(eng, bad, day)
@@ -2462,6 +2524,12 @@ def _book(eng, rec: RunRecord) -> None:
             # it, _same_job); the alarm and the daily row say why (texts.ANNIHILATION_NO_PROXY).
             rec.raw["annihilation_no_proxy"] = True
             _mark_raw_on_ledger(eng, rec, "annihilation_no_proxy", True)
+        if kicked := collector_maa.detect_maa_kicked_offline(
+                eng.cfg.maa_dir, rec.started, rec.finished if rec.duration_known else None,
+                app_log=app_log, raw=rec.raw):
+            rec.raw["maa_kicked_offline"] = kicked
+            _mark_raw_on_ledger(eng, rec, "maa_kicked_offline", kicked)
+            log.info("ℹ️ MAA %s 识别为被挤号顶下线（%s），仍照常等待自动重试/补跑", rec.run_id, kicked)
     if rec.script == "MAA" and not rec.ok and eng._maintenance_today("明日方舟"):
         # A MAA failure on a day with a registered version update is still a
         # failure: pushed now, saying it is the update day, and not held for a
@@ -2575,15 +2643,40 @@ def _flush_pending(eng) -> None:
                 if _is_restart_transition(eng, rec, day):
                     log.info("↪️ %s 更新/中途重启后补跑走通（%s）", rec.script, rec.run_id)
                     continue
+                if kick_why := _kicked_offline_reason(rec):
+                    log.info("↪️ %s 曾被挤号顶下线（%s），后续自动补跑已走通，非故障不报群不锁机",
+                             rec.script, kick_why)
+                    continue
                 why = "、".join(rec.failed_tasks or []) or "未写明具体失败项"
                 _push_healed(eng, rec, texts.makeup_passed(GAME[rec.script], where(eng, rec)[1]), why,
                              f"{GAME[rec.script]} 这一轮原失败于：{why}（共跑 {attempts} 次），后续自动补跑已走通。",
                              f"（尝试 {attempts} 次）：补跑走通，已报群排查原故障")
                 continue
+            if kick_why := _kicked_offline_reason(rec):
+                who = GAME.get(rec.script, rec.script)
+                title = texts.kicked_offline_title(who)
+                body = (f"{who} 这一轮共试 {attempts} 次均因被挤号顶下线未能跑完（{kick_why}；{phrase}）。\n"
+                        "这不是机器故障，不会开启故障留机锁，本班结束照常自动关机。")
+                if not send(eng, day, UNRESOLVED_KIND, rec.run_id, title, body):
+                    continue
+                _forget_held(eng, rec)
+                log.info("ℹ️ %s 被挤号顶下线未跑完（尝试 %d 次），已按非故障通报、不锁机", rec.script, attempts)
+                continue
             if not _push_unresolved(eng, rec, phrase, attempts):
                 continue  # still on disk, retry next tick
             _forget_held(eng, rec)
             log.info("❌ %s 没处理好，已进群（%s；尝试 %d 次）", rec.script, phrase, attempts)
+            continue
+        if kick_why := _kicked_offline_reason(rec):
+            who = "鸣潮" if rec.script == "OK-WW" else rec.script
+            title = texts.kicked_offline_title(who)
+            body = (f"{who} 这一轮共试 {attempts} 次均因被挤号顶下线未能跑完（{kick_why}）。\n"
+                    "这不是机器故障，不会开启故障留机锁，本班结束照常自动关机。")
+            if errors := eng.notifier.send(title, body, alert=True):
+                log.error("顶下线通报推送出错，保留待重发: %s", "；".join(errors))
+                continue
+            _forget_held(eng, rec)
+            log.info("ℹ️ %s 被挤号顶下线未跑完（尝试 %d 次），已按非故障通报、不锁机", rec.script, attempts)
             continue
         # Every final failure is pushed, the same step failing again the same day
         # included.

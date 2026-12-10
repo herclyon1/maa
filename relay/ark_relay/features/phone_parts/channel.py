@@ -1585,7 +1585,7 @@ def state_payload(cfg, state_dir: Path) -> dict:
                     "原因": str(ah_info.get("reason") or ""),
                     "到": str(ah_info.get("until") or ""),
                 }
-                if ah_info else {}
+                if ah_info else None
             ),
             "今天跳过": modes.skipped_today(state_dir) or "",
             "今天跳过队列": modes.skipped_today_all(state_dir),

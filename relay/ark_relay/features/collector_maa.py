@@ -8,11 +8,13 @@ collector_maaend reads its run log through `read_run_log`.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import logging
 import re
 from pathlib import Path
 
 from ark_relay.core import texts
+from ark_relay.core.config import SERVER_TZ
 
 log = logging.getLogger("ark.collector_maa")
 # (logger, path) of run logs whose read failure has been said; cleared when the file reads again.
@@ -344,5 +346,99 @@ def never_started(raw: dict) -> bool:
     if "in_game" not in raw:
         return bool(raw.get("maa_unreachable"))
     return raw["in_game"] is False and not work_evidence(raw) and not raw.get("maa_config_rejected")
+
+
+# ------------------------------------------------------------ 被挤号顶下线识别
+
+# MAA 任务日志（asst.log）命中掉线弹窗/退登确认节点的强信号（仅匹配实际触发节点，不匹配候选列表）
+_MAA_OFFLINE_HIT = re.compile(
+    r'"task"\s*:\s*"(?:OfflineConfirm|OfflineConfirmAfterBattle|AccountLogoutConfirm)"'
+    r'|MatchTemplate\s+(?:OfflineConfirm|AccountLogoutConfirm)\b'
+)
+# MAA 失败截图（debug/interface/YYYY.MM.DD-HH.MM.SS.*_raw.png）文件名时间戳
+_MAA_IFACE_SHOT = re.compile(
+    r"^(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2})(?:\.\d+)?_raw\.png$"
+)
+# 截图文字命中掉线/他处登录弹窗
+_MAA_KICKED_POPUP = re.compile(r"其他设备登[录陆]|别处登[录陆]|异地登[录陆]|登录认证已失效|返回登录界面")
+# 已经成功进入游戏后退回到登录标题页（「开始唤醒」+ 登录页底栏按钮组合）
+_MAA_TITLE_BUTTONS = ("账号管理", "扫码登录", "切换账号", "查看公告")
+
+
+def _iface_shot_time(path: Path) -> "datetime | None":
+    """从 MAA 失败截图文件名解析北京时间；不合格式时回退文件修改时间。"""
+    if m := _MAA_IFACE_SHOT.match(path.name):
+        try:
+            y, mo, d, hh, mm, ss = (int(x) for x in m.groups())
+            return datetime(y, mo, d, hh, mm, ss, tzinfo=SERVER_TZ)
+        except ValueError:
+            return None
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=SERVER_TZ)
+    except OSError:
+        return None
+
+
+def _ocr_says_kicked(ocr_text: str) -> str:
+    """判断 MAA 失败截图 OCR 文本是否命中掉线弹窗或登录后被退回标题页。"""
+    compact = re.sub(r"\s+", "", str(ocr_text or ""))
+    if not compact:
+        return ""
+    if _MAA_KICKED_POPUP.search(compact):
+        return "账号在别处登录，游戏弹掉线提示"
+    if "开始唤醒" in compact and any(w in compact for w in _MAA_TITLE_BUTTONS):
+        return "账号在别处登录，游戏已退回「开始唤醒」登录页"
+    return ""
+
+
+def detect_maa_kicked_offline(
+    maa_dir: "str | Path | None",
+    started: datetime,
+    finished: "datetime | None" = None,
+    *,
+    app_log: str = "",
+    raw: "dict | None" = None,
+    ocr_fn=None,
+) -> str:
+    """识别明日方舟运行中途被其他设备挤号顶下线；非顶下线返回空串。
+
+    防误判硬前提：本趟必须已先完成「开始唤醒」进入游戏（raw['in_game'] is True），
+    绝不把开机没进游戏/模拟器卡死误判成被挤号。
+    """
+    if not (raw or {}).get("in_game"):
+        return ""
+    if app_log and _MAA_OFFLINE_HIT.search(app_log):
+        return "账号在别处登录，游戏弹掉线提示后中止"
+    if not maa_dir:
+        return ""
+    iface = Path(maa_dir) / "debug" / "interface"
+    if not iface.is_dir():
+        return ""
+    lo = started.astimezone(SERVER_TZ) - timedelta(seconds=5)
+    hi = (finished.astimezone(SERVER_TZ) if finished else lo + timedelta(minutes=30)) + timedelta(seconds=30)
+    shots: list[tuple[datetime, Path]] = []
+    try:
+        for p in iface.glob("*_raw.png"):
+            ts = _iface_shot_time(p)
+            if ts is not None and lo <= ts <= hi:
+                shots.append((ts, p))
+    except OSError:
+        return ""
+    if not shots:
+        return ""
+    shots.sort(key=lambda item: item[0])
+    # 最多识首尾 2 张失败截图（<1 秒），首张命中即返回
+    picks = [shots[0][1]] if len(shots) == 1 else [shots[0][1], shots[-1][1]]
+    if ocr_fn is None:
+        from ark_relay.core import desktop  # noqa: PLC0415
+        ocr_fn = desktop.ocr_image_file
+    for img in picks:
+        try:
+            text = ocr_fn(img) or ""
+        except Exception:  # noqa: BLE001 - 读图异常保守按未识别处理
+            continue
+        if why := _ocr_says_kicked(text):
+            return why
+    return ""
 
 

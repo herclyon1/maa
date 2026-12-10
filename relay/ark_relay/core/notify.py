@@ -48,6 +48,8 @@ def alarm_class(title: str) -> str:
             return cls
     if title.startswith("⏸ ") and " 进不了游戏" in title:
         return "notice"
+    if title.startswith(texts.KICKED_OFFLINE_PREFIX) and texts.KICKED_OFFLINE_SUFFIX in title:
+        return "notice"
     return "fault"
 
 

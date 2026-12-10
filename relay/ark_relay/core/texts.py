@@ -544,6 +544,16 @@ def cant_enter(script: str) -> str:
     return f"⏸ {script} 进不了游戏，稍后补跑"
 
 
+# 账号在别处登录被顶下线（并非机器故障，不触发故障留机锁）
+KICKED_OFFLINE_PREFIX = "ℹ️ "
+KICKED_OFFLINE_SUFFIX = "被挤号顶下线"
+
+
+def kicked_offline_title(who: str) -> str:
+    """账号在别处登录被顶下线的通知标题（非故障、不触发故障留机锁）。"""
+    return f"{KICKED_OFFLINE_PREFIX}{who}{KICKED_OFFLINE_SUFFIX}，未跑完"
+
+
 def makeup_passed(game: str, shift: str) -> str:
     """运行失败后经自动补跑走通时的群告警标题（原故障仍需排查，推群不进日报）。"""
     return f"⚠️ {game}{shift}失败过，补跑后走通了"

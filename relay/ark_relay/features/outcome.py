@@ -1881,6 +1881,8 @@ def parse_okww_log(log_path: Path) -> dict:
         out["okww_unreachable"] = True
     if err := _okww_error(text):
         out["okww_error"] = err
+        if KICKED_SAY in err:
+            out["okww_kicked_offline"] = KICKED_SAY
     info = okww_info(text)
     if info["fields"] or info["tasks"]:
         out["okww_info"] = info["fields"]

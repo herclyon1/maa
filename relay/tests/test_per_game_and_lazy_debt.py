@@ -417,6 +417,12 @@ def _part_mac_push_group_wakes_ai():
         # 4-18 channel.build_status 同步导出 故障留机 + 全仓 relay 覆盖层出处台账强校验
         from ark_relay.features import modes as _modes
         sd = tmpdir()
+        st_off = chmod.state_payload(
+            types.SimpleNamespace(automas_dir=None, skland_cred="", kurobbs_did="", kurobbs_token=""),
+            sd,
+        )
+        check("channel.build_status 无留机锁时导出 None（避免 ark-remote 将空对象 {} 误判为开启）",
+              (st_off.get("relay") or {}).get("故障留机"), None)
         _modes.set_alarm_hold(sd, "模拟真错留机")
         st_snap = chmod.state_payload(
             types.SimpleNamespace(automas_dir=None, skland_cred="", kurobbs_did="", kurobbs_token=""),
@@ -441,9 +447,112 @@ def _part_mac_push_group_wakes_ai():
         srv.server_close()
 
 
+def _part_kicked_offline_and_retry_fight_fix():
+    """2026-12-10 三游被挤号顶下线非故障识别（不锁机）+ 同班重试理智作战不误报 #248。"""
+    from ark_relay.core import notify, texts
+    from ark_relay.core.config import RunRecord, SERVER_TZ
+    from ark_relay.core.ledger import State
+    from ark_relay.features import collector_maa, collector_maaend, handle, outcome
+
+    t0 = datetime(2026, 12, 10, 9, 0, 54, tzinfo=SERVER_TZ)
+    t1 = datetime(2026, 12, 10, 9, 14, 53, tzinfo=SERVER_TZ)
+    maa_root = tmpdir()
+    iface = maa_root / "debug" / "interface"
+    iface.mkdir(parents=True, exist_ok=True)
+    shot = iface / "2026.12.10-09.13.54.846_raw.png"
+    shot.write_bytes(b"\x89PNG\r\n")
+
+    # 1. MAA 被挤号识别：未进游戏硬拒；仅候选列表不误判；实命中标题页/掉线弹窗则识别
+    real_ocr = "^RK\\〖冒日S\n开始唤醒\n玩家\n扫码登录\n账号管理\n查看公告\n设置"
+    check("未完成开始唤醒时绝不误判为被挤号",
+          collector_maa.detect_maa_kicked_offline(
+              maa_root, t0, t1, raw={"in_game": False}, ocr_fn=lambda _p: real_ocr),
+          "")
+    check("仅候选列表包含 OfflineConfirm 不误判",
+          collector_maa.detect_maa_kicked_offline(
+              maa_root, t0, t1,
+              app_log='{"to_be_recognized":["EndOfClueExchange@OfflineConfirm"]}',
+              raw={"in_game": True}, ocr_fn=lambda _p: "基建会客室"),
+          "")
+    check("asst.log 实命中 OfflineConfirm 节点即识别被挤号",
+          bool(collector_maa.detect_maa_kicked_offline(
+              maa_root, t0, t1,
+              app_log='SubTaskStart {"task":"OfflineConfirm"}',
+              raw={"in_game": True}, ocr_fn=lambda _p: "")),
+          True)
+    check("已进游戏后失败截图退回开始唤醒登录页即识别被挤号",
+          "开始唤醒" in collector_maa.detect_maa_kicked_offline(
+              maa_root, t0, t1, raw={"in_game": True}, ocr_fn=lambda _p: real_ocr),
+          True)
+
+    # 2. 三游统一 _kicked_offline_reason 判定
+    r_maa = RunRecord("2026-12-10/arknights/MAA-05-00-49", "MAA", "arknights", t0, t1, False,
+                      ["基建换班"], raw={"maa_kicked_offline": "退回登录页"})
+    r_okww = RunRecord("2026-12-10/wuwa/OK-WW-05-20-00", "OK-WW", "wuwa", t0, t1, False,
+                       [f"每日任务：{outcome.KICKED_SAY}"],
+                       raw={"okww_error": f"每日任务：{outcome.KICKED_SAY}"})
+    r_ef_pure = RunRecord("2026-12-10/endfield/MaaEnd-05-30-00", "MaaEnd", "endfield", t0, t1, False,
+                          ["自动采集", "领取奖励"],
+                          raw={"maaend_logged_out_at": "09:35:00",
+                               "maaend_fail_causes": {"自动采集": collector_maaend.LOGGED_OUT,
+                                                      "领取奖励": collector_maaend.LOGGED_OUT}})
+    r_ef_mix = RunRecord("2026-12-10/endfield/MaaEnd-05-30-01", "MaaEnd", "endfield", t0, t1, False,
+                         ["自动采集", "基质"],
+                         raw={"maaend_logged_out_at": "09:35:00",
+                              "maaend_fail_causes": {"自动采集": collector_maaend.LOGGED_OUT,
+                                                     "基质": collector_maaend.BAG_FULL}})
+    check("三游纯被挤号识别（混合真错不豁免）",
+          (bool(handle._kicked_offline_reason(r_maa)),
+           bool(handle._kicked_offline_reason(r_okww)),
+           bool(handle._kicked_offline_reason(r_ef_pure)),
+           bool(handle._kicked_offline_reason(r_ef_mix))),
+          (True, True, True, False))
+
+    # 3. 顶下线通知豁免故障留机锁 + 重试成功后静默不推群
+    ktitle = texts.kicked_offline_title("明日方舟")
+    check("被挤号未跑完通知归类 notice 且不锁机",
+          (notify.alarm_class(ktitle), notify.is_hold_exempt(ktitle)),
+          ("notice", True))
+    pushed: list[tuple] = []
+    sd = tmpdir()
+    eng = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(state_dir=sd, automas_dir=None, maa_dir=maa_root, history_dir=None),
+        state=State(sd),
+        notifier=types.SimpleNamespace(send=lambda t, b, **k: pushed.append((t, b, k)) or []),
+        _pending={("MAA", "arknights"): r_maa},
+        _persist_pending=lambda: None,
+        log_tails={},
+    )
+    r_ok = RunRecord("2026-12-10/arknights/MAA-05-14-54", "MAA", "arknights",
+                     datetime(2026, 12, 10, 9, 15, 14, tzinfo=SERVER_TZ),
+                     datetime(2026, 12, 10, 9, 26, 20, tzinfo=SERVER_TZ), True, [])
+    handle._retry_healed(eng, r_ok, ("MAA", "arknights"))
+    check("被挤号后重试成功不推故障群报警", pushed, [])
+
+    # 4. #248 回归：Attempt 1 已刷理智、Attempt 2 关理智任务重跑其余项 → 零误报；无前次刷关仍报
+    r1 = RunRecord("2026-12-10/arknights/MAA-05-00-49", "MAA", "arknights", t0, t1, False,
+                   ["基建换班"], raw={"fight_count": 19, "sanity_spent": 114, "stages": ["1-7"]})
+    eng.state.append_ledger(r1)
+    log2_off = '[2026-12-10 09:15:30][INF] Index 1, Type "Fight", Name 理智任务, IsEnable false\n'
+    log2_on = '[2026-12-10 09:15:30][INF] Index 1, Type "Fight", Name 理智任务, IsEnable true\n'
+    check("同班重试关理智且前次已刷关 → 认出前次记录跳过误报",
+          handle._maa_fight_done_in_shift(eng, r_ok, log2_off), r1.run_id)
+    check("理智任务仍开着时绝不跳过复核",
+          handle._maa_fight_done_in_shift(eng, r_ok, log2_on), "")
+    sd_empty = tmpdir()
+    eng_empty = types.SimpleNamespace(cfg=types.SimpleNamespace(state_dir=sd_empty, automas_dir=None),
+                                      state=State(sd_empty))
+    check("同班没有任何前次刷关记录时绝不跳过复核",
+          handle._maa_fight_done_in_shift(eng_empty, r_ok, log2_off), "")
+    check("undone_label 将 fight 译为中文理智作战",
+          handle.undone_label(outcome.verdict([outcome.Check("理智作战实际刷了关", False, "未刷", key=outcome.FIGHT_KEY)], "MAA")),
+          "理智作战")
+
+
 if __name__ == "__main__":
     run_parts([
         _part_per_game_phone_queue,
         _part_modes_missed_selfupdate_and_pending,
         _part_mac_push_group_wakes_ai,
+        _part_kicked_offline_and_retry_fight_fix,
     ])
