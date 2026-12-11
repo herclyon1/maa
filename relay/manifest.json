@@ -1,8 +1,8 @@
 {
- "version": 20261210100049,
- "ref": "relay-20261210100049",
+ "version": 20261211000426,
+ "ref": "relay-20261211000426",
  "files": {
-  "RELEASE-NOTES.md": "914b3bf2dc6a5daa09fcbee1c689c923ce67af29",
+  "RELEASE-NOTES.md": "35cd26fc1fdbf83f902cfb936207e74e055ae869",
   "app_main.py": "f8786389af23bc8891a4a828fee28a5937607df5",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -83,7 +83,7 @@
   "ark_relay/features/selfupdate.py": "cc0798f630eea33f53f91080cc9f1c6bc89d4d97",
   "ark_relay/features/selfupdate_idle.py": "81360f1c310cdf581b0cd4fdfc309864fb4316aa",
   "ark_relay/features/shutdown.py": "096796af8fb1910851dd6f4640a599cc0e64295e",
-  "ark_relay/features/snapshot.py": "7f5af26ba074989c7fefe7310e4266f6ef6ce8ee",
+  "ark_relay/features/snapshot.py": "ea76e5824ea6f08815007bb51d7392464af99920",
   "ark_relay/features/stagegate.py": "9875558c73275b6a4aed7ffaab1fadbeed596641",
   "ark_relay/features/task_shots.py": "6ac8fc14d4414b0b755893c014831a0a93bb78c1",
   "ark_relay/features/trigger.py": "546a4ca8a2c057a82450ea0adce93bb1f7cffc07",
@@ -94,7 +94,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "f482f1ab0024c4e5f2f30f1b1bfcc7be82419ea21d19de123b4967a9b5dafa3d",
+  "RELEASE-NOTES.md": "3dee68f5a6d95dd94bf660f241b0eca9d59972ac002646b1c1cb206f4964fcad",
   "app_main.py": "79f69407231a33e1eae4d22d2751a2a69f54524661a60987e7a49dcba69cca37",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -175,7 +175,7 @@
   "ark_relay/features/selfupdate.py": "e1d2458d7a51876a424c82125b6c91597baca35ff5e7d273e3c5d8dd32a6a9bf",
   "ark_relay/features/selfupdate_idle.py": "9675aaba075bf1fb6e1b1ac28ab832880a02e738e78e088bb9cb3d4f4911a213",
   "ark_relay/features/shutdown.py": "843066c4378ba0a56c46bbb3eea093a7383d291f67107c20d7202eed4cd6703d",
-  "ark_relay/features/snapshot.py": "335e71f826188b077ca01ae3d06d07a67cc9e92fbee7b8a151704a99be5ea479",
+  "ark_relay/features/snapshot.py": "60dc446330aa48bf4c8e851c5408e5a22b7c320a49789ae7446f77adc6eddf01",
   "ark_relay/features/stagegate.py": "38d92275cb855c4fb6d6ba3c737cddec8cab78f4bdd39d3c4cfe198092b14b51",
   "ark_relay/features/task_shots.py": "af565ecfe4427ac6f8a0898355c20b4ff257fb39d408b329cc22ea86063bde73",
   "ark_relay/features/trigger.py": "1048c11e402067db8f63ab0b46c29dcf957afd222a7c9fc52256fe30a7eb20b8",
