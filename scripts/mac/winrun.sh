@@ -139,7 +139,7 @@ preflight_scan_check() {
   # 2026-08-27 闸门自检发现：原来的规则只认 Path("C:\\")，
   # 一个 Path("C:/") 就能大摇大摆穿过去——闸门看着在，其实拦不住。
   local root_pat='(Path|os\.walk)\(\s*r?["'"'"']([A-Za-z]:[\\/]{0,2}|/|~)["'"'"']'
-  local sys_pat='["'"'"'][A-Za-z]:[\\/](Windows|Users|Program Files|ProgramData)'
+  local sys_pat='["'"'"'][A-Za-z]:[\\/](Windows|Users|Program Files|ProgramData|ark)'
   hits=$(grep -nE 'rglob|os\.walk|glob\.glob' "$f" \
          | grep -viE 'logs|configs|history|screenshots|state|\bsrc\b|working' \
          | grep -iE "$root_pat|$sys_pat|Path\.home\(\)" \

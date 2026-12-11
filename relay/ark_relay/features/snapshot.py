@@ -489,10 +489,11 @@ def _endfield_step_key(title: str, detail: str) -> tuple[str, str]:
     return (title.strip(), detail.split("（", 1)[0].strip())
 
 
-def _plain_endfield_task(raw: str, loc: str = "") -> "tuple[str, str]":
+def _plain_endfield_task(raw: str, loc: str = "", zh_map: dict[str, str] | None = None) -> "tuple[str, str]":
     """将 MaaEnd 任务名（支持中文日志名与英文 taskName）统一为三游大白话动词，绝不泄漏英文 ID、绝不让不同任务撞车。"""
     s0 = _RE_LEAD_EMOJI.sub("", raw.strip()).strip() or raw.strip()
-    s = _RE_LEAD_EMOJI.sub("", _MAAEND_TASK_ZH_FALLBACK.get(s0, s0)).strip() or s0
+    mapped = (zh_map or _MAAEND_TASK_ZH_FALLBACK).get(s0) or _MAAEND_TASK_ZH_FALLBACK.get(s0, s0)
+    s = _RE_LEAD_EMOJI.sub("", mapped).strip() or s0
     if "关闭游戏" in s or "退出" in s:
         return ("收尾退出", "")
     if "启动" in s or "登录" in s or "唤醒" in s:
@@ -685,6 +686,16 @@ def _maaend_planned_steps(now: "datetime | None" = None) -> list[tuple[str, str]
         return []
 
 
+def _maaend_active_zh_map() -> dict[str, str]:
+    try:
+        from ark_relay.core import plan  # noqa: PLC0415
+        am = config.automas_dir()
+        maaend_dir = plan.script_dir(am, "MaaEnd") if am else None
+        return _maaend_task_zh_map(maaend_dir)
+    except Exception:  # noqa: BLE001
+        return dict(_MAAEND_TASK_ZH_FALLBACK)
+
+
 def _maa_planned_weekly_annihilation() -> bool:
     """检查 MAA 母本 scripts.yaml 是否启用了周常剿灭（在日志未打印计划前预先列出）。"""
     try:
@@ -806,6 +817,7 @@ def _parse_live_step(script: str, log_text: str) -> dict:
 
     if script == "MaaEnd":
         ef_planned = _maaend_planned_steps()
+        ef_zh_map = _maaend_active_zh_map()
         starts = list(_RE_EF_START.finditer(text))
         dones = list(_RE_EF_DONE.finditer(text))
         if not starts:
@@ -836,7 +848,7 @@ def _parse_live_step(script: str, log_text: str) -> dict:
             seg_end = starts[i + 1].start() if i + 1 < len(starts) else len(text)
             loc_m = list(_RE_EF_LOC.finditer(text[sm.end():seg_end]))
             loc = loc_m[-1].group(1).strip() if loc_m else ""
-            t_zh, d_zh = _plain_endfield_task(sn, loc=loc)
+            t_zh, d_zh = _plain_endfield_task(sn, loc=loc, zh_map=ef_zh_map)
             key = _endfield_step_key(t_zh, d_zh)
             is_cur_running = (sn == cur_raw and not cur_done and i == len(starts) - 1)
             st_val = "running" if is_cur_running else "done"
@@ -861,7 +873,7 @@ def _parse_live_step(script: str, log_text: str) -> dict:
         has_running = any(s["status"] == "running" for s in steps)
         if cur_done:
             done_raw = _RE_LEAD_EMOJI.sub("", dones[-1].group(1).strip()).strip() or cur_raw
-            dz, dd = _plain_endfield_task(done_raw)
+            dz, dd = _plain_endfield_task(done_raw, zh_map=ef_zh_map)
             done_lbl = f"{dz} · {dd}" if dd else dz
             step = f"已完成 {done_lbl}，切换下一步"
             idx = done_cnt
