@@ -2109,12 +2109,10 @@ def _push_healed(eng, rec: RunRecord, title: str, why: str, head: str, said: str
 
 
 def _drop_update_after_done(eng, rec: RunRecord, done: str) -> None:
-    """本班已做完后 MaaEnd 装新版自重启：不压着、不补跑、不进日报；AUTO-MAS 记成失败的这一趟照样 WARNING 报群。"""
-    from ark_relay.features import errwatch  # noqa: PLC0415
+    """本班已做完后 MaaEnd 装新版自重启：正常更新收尾，不压着、不补跑、不进日报，仅记 INFO。"""
     _mark_raw_on_ledger(eng, rec, "maaend_update_after_done", done)
-    log.warning("↪️ MaaEnd %s 前面那趟已经做完（%s），这趟是装新版 %s 重启（%s）",
-                rec.run_id, done, rec.raw.get("maaend_update_restart"), texts.MAAEND_UPDATE_AFTER_DONE,
-                extra=errwatch.no_hold())
+    log.info("↪️ MaaEnd %s 前面那趟已经做完（%s），这趟是装新版 %s 重启（%s）",
+             rec.run_id, done, rec.raw.get("maaend_update_restart"), texts.MAAEND_UPDATE_AFTER_DONE)
 
 
 def _pending_key(eng, rec: RunRecord, base_key: tuple) -> tuple:

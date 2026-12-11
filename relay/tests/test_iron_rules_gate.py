@@ -486,12 +486,22 @@ def _g2_schema_and_negative_behavior() -> None:
          "started": f"{day}T09:15:00+08:00", "finished": f"{day}T09:17:00+08:00",
          "failed_tasks": ["基建换班"], "raw": {}},
         {"run_id": f"{day}/endfield/ok2", "script": "MaaEnd", "user": "endfield", "ok": True,
-         "started": f"{day}T09:20:00+08:00", "finished": f"{day}T09:45:00+08:00",
+         "started": f"{day}T09:20:00+08:00", "finished": f"{day}T09:30:00+08:00",
          "failed_tasks": [], "incomplete": "MaaEnd 这一轮有 1 项没干成：自动采集没走路线",
-         "raw": {"tasks_done": ["赠送干员礼物", "装备制造", "自动采集"],
+         "raw": {"tasks_done": ["赠送干员礼物", "自动采集"],
+                 "tasks_evidence": {"赠送干员礼物": "获得 信用 ×400"},
+                 "maaend_farm": "基质刷取", "maaend_farm_runs": 2, "maaend_sanity_unfit": "没对上"}},
+        {"run_id": f"{day}/endfield/ok3", "script": "MaaEnd", "user": "endfield", "ok": True,
+         "started": f"{day}T09:32:00+08:00", "finished": f"{day}T09:45:00+08:00",
+         "failed_tasks": [],
+         "raw": {"tasks_done": ["赠送干员礼物", "装备制造"],
                  "tasks_evidence": {"赠送干员礼物": "获得 信用 ×400"},
                  "tasks_trail": {"装备制造": {"found": False, "unread": True}},
                  "maaend_farm": "基质刷取", "maaend_farm_runs": 2, "maaend_sanity_unfit": "没对上"}},
+        {"run_id": f"{day}/wuwa/inc1", "script": "OK-WW", "user": "wuwa", "ok": True,
+         "started": f"{day}T09:46:00+08:00", "finished": f"{day}T09:49:00+08:00",
+         "failed_tasks": [], "incomplete": "OK-WW 这一轮有 1 项没干成：周本奖励没领：结晶波片不足",
+         "raw": {"okww_step_errors": ["周本（奖励没领：结晶波片不足，这一趟没打）"]}},
         {"run_id": f"{day}/wuwa/upd1", "script": "OK-WW", "user": "wuwa", "ok": False, "transitional": True,
          "started": f"{day}T09:50:00+08:00", "finished": f"{day}T09:51:00+08:00",
          "failed_tasks": [], "raw": {"okww_restart_dialog": True}},
@@ -578,6 +588,34 @@ def _g2_schema_and_negative_behavior() -> None:
     check("G2 告警通道收到卡池崩溃 WARNING", "卡池那一段整体失败" in msgs, True)
     check("G2 告警通道收到终末地未核实/未读理智 WARNING",
           ("没读到游戏内完成证据" in msgs and "理智" in msgs), True)
+    check("G2 缺读数去重：已报 incomplete 的记录（#238 形态）不经日报二次复报",
+          (f"{day}/endfield/ok2" in msgs, f"{day}/wuwa/inc1" in msgs, "周本（奖励没领" in msgs),
+          (False, False, False))
+
+    # 晚班正式日报重跑同一天账本（新建 State 跨进程/跨班次复读持久化标记），绝不重播早班已告警的同一项（消 #239+#241）
+    spy_eve = _AlertSpy()
+    ark_logger.addHandler(spy_eve)
+    try:
+        report._alert_daily_missing_readings(entries, state=_g2_report_eng(sd).state, day=day)
+        eve_replay_msgs = [m for _, m in spy_eve.captured]
+        # 同一天晚班新落地一趟非 incomplete 且缺读数的记录，应照常报 1 次；已由 _push_unverified 推过群的项不再复报
+        eve_st = _g2_report_eng(sd).state
+        eve_st.store.update("marks", f"alerted:{day}", lambda cur: [*(cur or []), f"没证据|OK-WW:{day}/wuwa/ok2:日常奖励"])
+        new_entries = [
+            *entries,
+            {"run_id": f"{day}/wuwa/ok2", "script": "OK-WW", "user": "wuwa", "ok": True,
+             "started": f"{day}T21:30:00+08:00", "finished": f"{day}T21:40:00+08:00",
+             "failed_tasks": [], "raw": {"okww_steps": ["日常奖励（未核实）", "周常乐园（没读到）"]}},
+        ]
+        report._alert_daily_missing_readings(new_entries, state=eve_st, day=day)
+        eve_new_msgs = [m for _, m in spy_eve.captured]
+    finally:
+        ark_logger.removeHandler(spy_eve)
+    check("G2 缺读数持久化防重：晚班不重播早班同项，新记录照常报且跳过 _push_unverified 已报项",
+          (eve_replay_msgs, len(eve_new_msgs),
+           any("未读到完整结果" in m and f"{day}/wuwa/ok2" in m for m in eve_new_msgs),
+           any("没读到游戏内完成证据" in m for m in eve_new_msgs)),
+          ([], 1, True, False))
     check("G2 告警通道收到瞬态耗尽 WARNING",
           any("维护公告：明日方舟 官方公告取不到" in m for _, m in spy.captured), True)
     check("G2 告警通道 100% 收到 plan.next_plan 全部读不到/未贴补丁 WARNING",

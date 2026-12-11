@@ -870,7 +870,7 @@ class Mailbox:
     OUTAGE_SEC = 0
 
     def _late_backlog(self, on_backlog) -> None:
-        """开机读手机信箱失败、连上长连接后补读：开机读失败属于真实通道异常，保持 warning 直推企微群。"""
+        """开机读手机信箱失败、连上长连接后补读：已成功补读闭环，仅记 INFO 不误报群。"""
         raw_cmds = self._read_backlog()
         if len(raw_cmds) > 1:
             raw_cmds.sort(key=lambda b: sanitize_cmd_ts(b) or 0)
@@ -883,9 +883,8 @@ class Mailbox:
                     cmds.append(body)
         self.backlog_missed = False
         self.backlog_late = {"at": time.time(), "n": len(cmds), "why": self.backlog_why}
-        from ark_relay.features import errwatch  # noqa: PLC0415
-        log.warning("开机时没读到手机信箱，手机通道连上后补读到了 %d 条指令\n开机那次：%s",
-                    len(cmds), self.backlog_why or "原因没记下", extra=errwatch.no_hold())
+        log.info("开机时没读到手机信箱，手机通道连上后补读到了 %d 条指令\n开机那次：%s",
+                 len(cmds), self.backlog_why or "原因没记下")
         try:
             on_backlog(cmds)
         except Exception:
@@ -906,15 +905,15 @@ class Mailbox:
 
     @staticmethod
     def _connected(down_since: "float | None", fault: str, warned: bool) -> None:
-        """报告手机通道连接恢复（已报群闭环记 INFO，未报群真实断连记 WARNING，空闲超时记 INFO）。"""
+        """报告手机通道连接恢复（已自动重连闭环一律记 INFO，不误报群）。"""
         if down_since is None:
             log.info("📱 手机通道已连上（长连接，不轮询）")
         elif warned:
             log.info("手机通道断过 %.0f 秒，已经自己连上，断开期间的指令照样补收（期间报过群）\n断开原因：%s",
                      time.time() - down_since, fault or "读的时候超时")
         elif fault:
-            log.warning("手机通道断过 %.0f 秒，已经自己连上，断开期间的指令照样补收\n断开原因：%s",
-                        time.time() - down_since, fault)
+            log.info("手机通道断过 %.0f 秒，已经自己连上，断开期间的指令照样补收\n断开原因：%s",
+                     time.time() - down_since, fault)
         else:
             log.info("📱 手机通道又连上了（断了 %.0f 秒，断开期间的指令照样补收）",
                      time.time() - down_since)

@@ -3,7 +3,8 @@
 
     push.py "标题"                    # 正文从 stdin 读 → Server酱
     push.py "标题" 正文.md
-    push.py --group "标题" 正文.md    # 企业微信群机器人：只放日报和真报警
+    push.py --group "标题" 正文.md          # 企业微信群机器人：只放日报和真报警（同步唤醒 AI）
+    push.py --group --no-wake "标题" 正文.md # 企业微信群留档：跳过 AI 唤醒，不打 :8931/兜底直连
     push.py --private "标题" 正文.md  # 企业微信私聊：只发用户本人口述要发的内容
     push.py --decree N "text"         # decree number N: group robot only, N = last one + 1
     push.py --decree --check          # probe the robot key (nothing is posted), print the next N
@@ -65,6 +66,8 @@ ALERT_PUSH_URL = os.environ.get("ARK_ALERT_PUSH_URL", "")
 ALERT_PUSH_DEFAULTS = ("http://127.0.0.1:8931/alert", "http://100.110.87.36:8931/alert")
 AGY_SEND = Path.home() / "Money" / "手机迁移" / "dsh_web" / "agy_send.py"
 CLAUDE_SEND = Path.home() / "Money" / "手机迁移" / "dsh_web" / "claude_send.sh"
+GEMINI_OFF = Path.home() / ".cache" / "ark-relay" / "Gemini停手.txt"
+CLAUDE_OFF = Path.home() / ".cache" / "ark-relay" / "Claude停手.txt"
 _REPORT_PREFIXES = ("每日日报", "早班日报", "晚班日报", "日报")
 _TEST_ENV_FLAGS = ("ARK_NO_REAL_PUSH", "WX_NO_REAL_PUSH", "PYTEST_CURRENT_TEST")
 
@@ -117,18 +120,25 @@ def _wake_ai_for_group_alarm(title: str, body: str) -> tuple[bool, str]:
         except Exception as exc:  # noqa: BLE001 - fall through to next URL or direct AI wakeup
             err_8931 = f"{url}: {type(exc).__name__}: {exc}"
 
-    # alertdaemon 不可达时的直接 AI 唤醒备援（主路 Gemini A → 备援 Claude B/A）
+    # alertdaemon 不可达时的直接 AI 唤醒备援（主路 Gemini A → 备援 Claude B/A；遵守停手标记文件）
     letter = f"【Mac本机群报警｜自动唤醒排查】\n标题：{title}\n\n{body or title}"
     py = "/opt/homebrew/bin/python3" if Path("/opt/homebrew/bin/python3").is_file() else sys.executable
     env = dict(os.environ, CS_SYSTEM_ALERT="1", AGY_SYSTEM_ALERT="1")
-    if AGY_SEND.is_file():
+    gemini_off = Path(os.environ.get("ARK_GEMINI_OFF_FILE", "").strip() or GEMINI_OFF)
+    claude_off = Path(os.environ.get("ARK_CLAUDE_OFF_FILE", "").strip() or CLAUDE_OFF)
+    skipped: list[str] = []
+    if gemini_off.exists():
+        skipped.append("Gemini已停手")
+    elif AGY_SEND.is_file():
         try:
             r = subprocess.run([py, str(AGY_SEND), letter, "f998512b"], capture_output=True, text=True, timeout=25, env=env)
             if r.returncode == 0 and ("已投给" in (r.stdout or "")):
                 return True, "agy_send(f998512b)"
         except Exception:  # noqa: BLE001
             pass
-    if CLAUDE_SEND.is_file():
+    if claude_off.exists():
+        skipped.append("Claude已停手")
+    elif CLAUDE_SEND.is_file():
         for target in ("B", "A"):
             try:
                 r = subprocess.run([str(CLAUDE_SEND), target, letter], capture_output=True, text=True, timeout=25, env=env)
@@ -136,7 +146,8 @@ def _wake_ai_for_group_alarm(title: str, body: str) -> tuple[bool, str]:
                     return True, f"claude_send({target})"
             except Exception:  # noqa: BLE001
                 continue
-    return False, f"alertdaemon 不可达({err_8931})且直连 AI 唤醒失败"
+    skip_note = f"（{'、'.join(skipped)}）" if skipped else ""
+    return False, f"alertdaemon 不可达({err_8931})且直连 AI 唤醒失败{skip_note}"
 
 
 def load_env(path: Path) -> None:
@@ -202,8 +213,7 @@ def main(argv: list[str]) -> int:
     # `push.py --help` once went out as a real message titled 「--help」 with
     # body 「.」 (2026-09-11 01:25, the user: 「你把谁关禁闭了，他给我发help呢」).
     # Anything starting with "-" is a flag, never a title.
-    if not argv or argv[0] in ("-h", "--help") or (
-            argv[0].startswith("-") and argv[0] not in ("--group", "--private", "--decree")):
+    if not argv or argv[0] in ("-h", "--help"):
         sys.exit(__doc__)
     if argv[0] == "--decree":
         return decree(argv[1:])
@@ -211,13 +221,21 @@ def main(argv: list[str]) -> int:
     # the group robot (daily report / real alarms only); --private is the
     # self-built app's private chat, only for text the user dictated himself.
     mode = "info"
-    if argv[0] in ("--group", "--private"):
-        mode, argv = argv[0][2:], argv[1:]
-    if not argv:
+    no_wake = False
+    rest = list(argv)
+    while rest and rest[0].startswith("-"):
+        flag = rest.pop(0)
+        if flag in ("--group", "--private") and mode == "info":
+            mode = flag[2:]
+        elif flag == "--no-wake" and not no_wake:
+            no_wake = True
+        else:
+            sys.exit(__doc__)
+    if (no_wake and mode != "group") or not rest:
         sys.exit(__doc__)
-    title = argv[0]
-    if len(argv) > 1 and argv[1] != "-":
-        body = Path(argv[1]).read_text(encoding="utf-8")
+    title = rest[0]
+    if len(rest) > 1 and rest[1] != "-":
+        body = Path(rest[1]).read_text(encoding="utf-8")
     elif sys.stdin.isatty():
         body = ""              # title-only push is legitimate
     else:
@@ -243,14 +261,19 @@ def main(argv: list[str]) -> int:
         print("✅ 已发到企业微信私聊（用户口述的内容）")
         return 0
     if mode == "group":
-        # 12-09 10:22 硬红线：企微群推送是给 AI 看的，不是给人看的；所有 --group 推送无条件先唤醒 AI。
-        ai_ok, ai_via = _wake_ai_for_group_alarm(title, body)
-        if ai_ok:
-            print(f"✅ 已唤醒 AI 接单排查（渠道：{ai_via}）")
+        if no_wake:
+            # 调用方（如 wx_whitelist_watch / disk_guard）已自行直连唤醒 AI，仅发企微群留档，不再二次唤醒或回退 Server酱。
+            ai_ok, ai_via = False, ""
+            order = (("企业微信机器人", notifier.wecom_bot, lambda: notifier.wecom_bot.send_text(joined)),)
         else:
-            print(f"  ✗ 唤醒 AI 失败：{ai_via}", file=sys.stderr)
-        order = (("企业微信机器人", notifier.wecom_bot, lambda: notifier.wecom_bot.send_text(joined)),
-                 ("Server酱", notifier.serverchan, lambda: notifier.serverchan.send_text(title, body)))
+            # 12-09 10:22 硬红线：企微群推送是给 AI 看的，不是给人看的；所有 --group 推送无条件先唤醒 AI。
+            ai_ok, ai_via = _wake_ai_for_group_alarm(title, body)
+            if ai_ok:
+                print(f"✅ 已唤醒 AI 接单排查（渠道：{ai_via}）")
+            else:
+                print(f"  ✗ 唤醒 AI 失败：{ai_via}", file=sys.stderr)
+            order = (("企业微信机器人", notifier.wecom_bot, lambda: notifier.wecom_bot.send_text(joined)),
+                     ("Server酱", notifier.serverchan, lambda: notifier.serverchan.send_text(title, body)))
     else:
         ai_ok, ai_via = False, ""
         order = (("Server酱", notifier.serverchan, lambda: notifier.serverchan.send_text(title, body)),)

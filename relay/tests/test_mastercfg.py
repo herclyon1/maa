@@ -792,12 +792,12 @@ def _part_maaend_update_and_no_d3d11():
                                                   ([r4, s4], r4, s4, None, "2026-10-04", ("重试后成功",), 23),
                                                   ([s5, r5], r5, s5, "v2.32.0-beta.2", "2026-10-05", ("最终失败",), 49),
                                                   ([r5, s5], r5, s5, None, "2026-10-05", ("最终失败",), 49)):
-            e, got = drv(recs, ak=False); first = first or e; lw = arec.msgs(logging.WARNING)
+            e, got = drv(recs, ak=False); first = first or e; lw = arec.msgs(logging.WARNING); li = arec.msgs(logging.INFO)
             check(f"{day} upd-after-done", (got, e.notifier.sent, dict(e._pending), hasattr(e, "_recovered"),
                                             said(f"{rc.run_id} {drp}（{sc.run_id}）" + (f"，这趟是装新版 {ver} 重启" if ver else "")),
                                             [f for f in nev if said(f)], core.episode_kinds(e.state.read_ledger(day)).get(rc.run_id),
-                                            len(lw) == 1 and drp in lw[0], said(f"✅ MaaEnd {sc.run_id}（{mins} 分钟）静默记账")),
-                  ([], [], {}, False, True, [], "update", True, True))
+                                            (lw, any(drp in m for m in li)), said(f"✅ MaaEnd {sc.run_id}（{mins} 分钟）静默记账")),
+                  ([], [], {}, False, True, [], "update", ([], True), True))
         l4, tech4 = {x["run_id"]: x for x in first.state.read_ledger("2026-10-04")}, []
         t4, b4 = core.format_daily("2026-10-04", first.state.read_ledger("2026-10-04"), tech=tech4); first._flush_pending(); handle._handle(first, r4)
         rdn, cls = handle.done_in_shift, []

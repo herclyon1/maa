@@ -313,14 +313,11 @@ The loop's timeout stays, because some of what tick() does is genuinely
             if since is None:
                 self.log.info("目录变更通知已重建，恢复「记录一落盘立即处理」")
             else:
-                # 已报过群的重建恢复属事后闭环，改记 info（不重复刷群、不进日报）；
-                # 断开期间未报过群的异常断连必须保持 warning 直推企微群，避免真错被自愈隐藏。
+                # 首次断开或重建失败已记 WARNING 报群，重建恢复属事后闭环，统一记 INFO 不重复刷群。
                 span = wmi_diag._span(time.monotonic() - since)
-                if told:
-                    self.log.info("目录变更通知断过 %s，已经自己重建，跑完的结果又能马上处理了（期间报过群）\n原因：%s", span, self.lost_why)
-                else:
-                    from ark_relay.features import errwatch  # noqa: PLC0415
-                    self.log.warning("目录变更通知断过 %s，已经自己重建，跑完的结果又能马上处理了\n原因：%s", span, self.lost_why, extra=errwatch.no_hold())
+                note = "（期间报过群）" if told else ""
+                self.log.info("目录变更通知断过 %s，已经自己重建，跑完的结果又能马上处理了%s\n原因：%s",
+                              span, note, self.lost_why)
         self.retry_at = time.monotonic() + self.retry_delay
 
     def cap_wait(self, wait_s: float) -> float:
@@ -740,9 +737,7 @@ Two of the four things that can wake the loop live here: the backend dying,
             self.api_since, self.api_warned = None, False
             gone, self.gone = self.gone, None
             if gone is not None:
-                # 区分事后闭环（已报过群、安装程序更新、或 v5.10 热更新确实已完成切换）与未报过群的意外退出：
-                # 事后闭环改记 info（不重复刷群、不进日报），未报过群的意外退出直推企微群。
-                from ark_relay.features import errwatch  # noqa: PLC0415
+                # 意外退出本身已在 _exited() 记 WARNING 报群，此处后台接口已恢复响应属事后闭环，统一记 INFO 不重复刷群。
                 down = wmi_diag._span(time.monotonic() - gone["at"])
                 revived = bool(self.revive_failures)
                 hot_op = str(gone.get("hot_op") or "")
@@ -759,10 +754,7 @@ Two of the four things that can wake the loop live here: the backend dying,
                             if revived else f"现在又在运行了（断了 {down}，不是中继打开的）")
                     tag = "" if (not revived and gone["installer"]) else "意外"
                     msg = "AUTO-MAS 后台%s退出过（%s 退出，退出码 %s），%s\n%s"
-                    if gone["decided"] or (not revived and gone["installer"]):
-                        self.log.info(msg, tag, gone["clock"], gone["said"], tail, gone["how"])
-                    else:
-                        self.log.warning(msg, tag, gone["clock"], gone["said"], tail, gone["how"], extra=errwatch.no_hold())
+                    self.log.info(msg, tag, gone["clock"], gone["said"], tail, gone["how"])
             self.shell_only_since = self.revive_deadline = self.hold_said = None
             self.shell_grace_noted = self.revive_alerted = self.unattached_noted = False
             self.revive_wait, self.revive_failures = float(REVIVE_FIRST_WAIT), 0

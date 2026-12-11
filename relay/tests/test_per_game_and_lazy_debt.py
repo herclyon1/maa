@@ -299,8 +299,9 @@ def _part_modes_missed_selfupdate_and_pending():
 
 
 def _part_mac_push_group_wakes_ai():
-    """scripts/mac/push.py --group 实测强制 POST 本机 alertdaemon（hold=False），企微失败不倒垃圾给 Server酱，日报不唤 AI。"""
+    """scripts/mac/push.py --group 唤醒 AI / --no-wake 仅留档 / 停手标记文件遵从。"""
     received: list[dict] = []
+    wecom_got: list[dict] = []
 
     class _H(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -310,6 +311,12 @@ def _part_mac_push_group_wakes_ai():
                 self.send_response(500)
                 self.end_headers()
                 self.wfile.write(b'{"errcode":500,"errmsg":"fail"}')
+                return
+            if self.path == "/wecom-ok":
+                wecom_got.append(json.loads(body_raw))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"errcode":0,"errmsg":"ok"}')
                 return
             received.append(json.loads(body_raw))
             self.send_response(200)
@@ -345,6 +352,67 @@ def _part_mac_push_group_wakes_ai():
                   ("⚠️ Mac磁盘空间吃紧", "fault", False, "Mac本机"),
                   ("每日日报 12-09", "info", False, "Mac本机"),
               ]))
+
+        # --group --no-wake（及 --no-wake --group）：仅发企微群留档，跳过 :8931 与直连 AI 兜底，失败也不回退 Server酱
+        fake_home = Path(env["HOME"])
+        dsh_dir = fake_home / "Money" / "手机迁移" / "dsh_web"
+        dsh_dir.mkdir(parents=True)
+        hit_log = fake_home / "fallback_hits.txt"
+        agy_stub = dsh_dir / "agy_send.py"
+        agy_stub.write_text(
+            f"import pathlib\npathlib.Path({str(hit_log)!r}).open('a').write('agy\\n')\nprint('已投给 f998512b')\n",
+            encoding="utf-8",
+        )
+        claude_stub = dsh_dir / "claude_send.sh"
+        claude_stub.write_text(
+            f"#!/bin/sh\necho \"claude:$1\" >> {str(hit_log)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        claude_stub.chmod(0o755)
+        (fake_env_dir / "push.env").write_text(f"WECOM_BOT_URL=http://127.0.0.1:{port}/wecom-ok\n", encoding="utf-8")
+        before_alert = len(received)
+        r_nw1 = subprocess.run([sys.executable, str(push_py), "--group", "--no-wake", "⚠️ 留档1", "-"],
+                               input="已直连唤醒", text=True, capture_output=True, env=env, timeout=15)
+        r_nw2 = subprocess.run([sys.executable, str(push_py), "--no-wake", "--group", "⚠️ 留档2", "-"],
+                               input="反序参数", text=True, capture_output=True, env=env, timeout=15)
+        r_nw_bad = subprocess.run([sys.executable, str(push_py), "--no-wake", "非法单用", "-"],
+                                  input="x", text=True, capture_output=True, env=env, timeout=15)
+        (fake_env_dir / "push.env").write_text(f"WECOM_BOT_URL=http://127.0.0.1:{port}/wecom-fail\n", encoding="utf-8")
+        r_nw_fail = subprocess.run([sys.executable, str(push_py), "--group", "--no-wake", "⚠️ 留档失败", "-"],
+                                   input="企微挂了", text=True, capture_output=True, env=env, timeout=15)
+        check("push.py --group --no-wake 仅发企微群，不打 :8931、不唤直连 AI、不回退 Server酱，单用被拒",
+              (r_nw1.returncode, r_nw2.returncode, len(wecom_got), len(received) - before_alert,
+               hit_log.exists(), r_nw_bad.returncode != 0, r_nw_fail.returncode, "Server酱" in r_nw_fail.stderr),
+              (0, 0, 2, 0, False, True, 1, False))
+
+        # :8931 不可达时的直连 AI 备援遵守 Gemini停手.txt 与 Claude停手.txt
+        import socket as _sock
+        with _sock.socket() as _s:
+            _s.bind(("127.0.0.1", 0))
+            dead_port = _s.getsockname()[1]
+        env_down = dict(env, ARK_ALERT_PUSH_URL=f"http://127.0.0.1:{dead_port}/alert")
+        cache_dir = fake_home / ".cache" / "ark-relay"
+        cache_dir.mkdir(parents=True)
+        gem_off = cache_dir / "Gemini停手.txt"
+        cla_off = cache_dir / "Claude停手.txt"
+        gem_off.write_text("paused\n", encoding="utf-8")
+        r_gem_off = subprocess.run([sys.executable, str(push_py), "--group", "⚠️ 测停手1", "-"],
+                                   input="skip gemini", text=True, capture_output=True, env=env_down, timeout=15)
+        hits_after_gem_off = hit_log.read_text(encoding="utf-8").splitlines() if hit_log.exists() else []
+        cla_off.write_text("paused\n", encoding="utf-8")
+        r_both_off = subprocess.run([sys.executable, str(push_py), "--group", "⚠️ 测停手2", "-"],
+                                    input="skip both", text=True, capture_output=True, env=env_down, timeout=15)
+        hits_after_both_off = hit_log.read_text(encoding="utf-8").splitlines() if hit_log.exists() else []
+        gem_off.unlink()
+        r_cla_off = subprocess.run([sys.executable, str(push_py), "--group", "⚠️ 测停手3", "-"],
+                                   input="skip claude only", text=True, capture_output=True, env=env_down, timeout=15)
+        hits_after_cla_off = hit_log.read_text(encoding="utf-8").splitlines() if hit_log.exists() else []
+        check("push.py 直连备援严格遵从 Gemini停手.txt 与 Claude停手.txt",
+              (r_gem_off.returncode, hits_after_gem_off,
+               r_both_off.returncode, hits_after_both_off,
+               "Gemini已停手" in r_both_off.stderr and "Claude已停手" in r_both_off.stderr,
+               r_cla_off.returncode, hits_after_cla_off),
+              (0, ["claude:B"], 1, ["claude:B"], True, 0, ["claude:B", "agy"]))
 
         # ark_watchdog.push 同样同步直送 Mac :8931 唤醒 AI（即使企微群失败也返回 True）
         import importlib.util as _ilu

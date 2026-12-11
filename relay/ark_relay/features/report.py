@@ -124,41 +124,109 @@ def render_daily_whitelisted(title: str, sections: list[tuple[str, str]]) -> tup
     return ledger_report.plain_words(title), ledger_report.plain_words(body)
 
 
-def _alert_daily_missing_readings(entries: list[dict]) -> None:
-    """日报白名单省略缺读数/缺证据项前，将本应存在的读数异常与缺证据项直推企微群。"""
-    for e in entries:
-        if not e.get("ok") or core.manual_stop(e):
-            continue
-        raw = e.get("raw") or {}
-        script = str(e.get("script") or "")
-        rid = str(e.get("run_id") or "?")
-        if script == "MaaEnd":
-            farm = raw.get("maaend_farm")
-            runs = raw.get("maaend_farm_runs") or raw.get("protocol_runs") or 0
-            if raw.get("maaend_sanity_unfit") or (
-                farm and runs and not raw.get("maaend_sanity_spent") and not raw.get("maaend_medicine")
-                and not raw.get("sanity_exhausted")
-            ):
-                log.warning("终末地理智消耗读数异常，已从日报省略（记录 %s）", rid)
-            elif farm and runs and e.get("sanity") is None and not raw.get("sanity_exhausted"):
-                log.warning("终末地剩余理智读数缺失，已从日报省略（记录 %s）", rid)
-        elif script == "OK-WW":
-            raw_steps = list(raw.get("okww_steps") or []) + list(raw.get("okww_step_errors") or [])
-            unread_steps = [str(s) for s in raw_steps
-                            if "没读到" in str(s) and core.UNVERIFIED_STEP not in str(s)]
-            if unread_steps:
-                log.warning("鸣潮今日有 %d 项步骤未读到完整结果，已从日报省略：%s（记录 %s）",
-                            len(unread_steps), "、".join(unread_steps), rid)
-            other_step_errs = [str(s) for s in (raw.get("okww_step_errors") or [])
-                               if str(s) not in unread_steps and core.UNVERIFIED_STEP not in str(s)]
-            if other_step_errs:
-                from ark_relay.features import errwatch  # noqa: PLC0415
-                log.warning("鸣潮今日有 %d 项步骤异常，已从日报省略：%s（记录 %s）",
-                            len(other_step_errs), "、".join(other_step_errs), rid,
-                            extra=errwatch.no_hold())
-    for script, items in core.day_unverified_items(entries):
-        log.warning("%s 今日有 %d 项没读到游戏内完成证据，已从日报省略：%s",
-                    core._game(script), len(items), "、".join(items))
+_MISSING_READING_MARK = "日报缺读数:"
+
+
+def _alert_daily_missing_readings(entries: list[dict], *, state=None, day: str = "") -> None:
+    """日报白名单省略缺读数/缺证据项前，将本应存在的读数异常与缺证据项直推企微群。
+
+    已报过失败或未干完（ok=False 或带 incomplete）的记录不再借日报二次复报；
+    已推过的 (day, run_id, reason) 持久化到 state.store marks["alerted:<day>"]，
+    避免早班临时日报报过的同一项在晚班正式日报重播。
+    """
+    store = getattr(state, "store", None) if state is not None else None
+    can_persist = bool(store is not None and day and hasattr(store, "get") and hasattr(store, "update"))
+    alerted: set[str] = set()
+    if can_persist:
+        try:
+            got = store.get("marks", f"alerted:{day}")
+            if isinstance(got, list):
+                alerted = {str(x) for x in got}
+        except StateCorruptError as exc:
+            log.error("日报缺读数检查读取已告警标记失败（%s），本轮仅按内存防重", exc)
+    new_marks: list[str] = []
+
+    def _emit_once(key: str, msg: str, *args, **kw) -> None:
+        mark = f"{_MISSING_READING_MARK}{key}"
+        if mark in alerted:
+            return
+        log.warning(msg, *args, **kw)
+        alerted.add(mark)
+        new_marks.append(mark)
+
+    eligible: list[dict] = []
+    try:
+        for e in entries:
+            if not e.get("ok") or core.manual_stop(e) or e.get("incomplete"):
+                continue
+            eligible.append(e)
+            raw = e.get("raw") or {}
+            script = str(e.get("script") or "")
+            rid = str(e.get("run_id") or "?")
+            if script == "MaaEnd":
+                farm = raw.get("maaend_farm")
+                runs = raw.get("maaend_farm_runs") or raw.get("protocol_runs") or 0
+                if raw.get("maaend_sanity_unfit") or (
+                    farm and runs and not raw.get("maaend_sanity_spent") and not raw.get("maaend_medicine")
+                    and not raw.get("sanity_exhausted")
+                ):
+                    _emit_once(f"{rid}:maaend_sanity_spent",
+                               "终末地理智消耗读数异常，已从日报省略（记录 %s）", rid)
+                elif farm and runs and e.get("sanity") is None and not raw.get("sanity_exhausted"):
+                    _emit_once(f"{rid}:maaend_sanity_left",
+                               "终末地剩余理智读数缺失，已从日报省略（记录 %s）", rid)
+            elif script == "OK-WW":
+                raw_steps = list(raw.get("okww_steps") or []) + list(raw.get("okww_step_errors") or [])
+                unread_steps = [str(s) for s in raw_steps
+                                if "没读到" in str(s) and core.UNVERIFIED_STEP not in str(s)]
+                if unread_steps:
+                    _emit_once(f"{rid}:okww_unread:{'、'.join(unread_steps)}",
+                               "鸣潮今日有 %d 项步骤未读到完整结果，已从日报省略：%s（记录 %s）",
+                               len(unread_steps), "、".join(unread_steps), rid)
+                other_step_errs = [str(s) for s in (raw.get("okww_step_errors") or [])
+                                   if str(s) not in unread_steps and core.UNVERIFIED_STEP not in str(s)]
+                if other_step_errs:
+                    from ark_relay.features import errwatch  # noqa: PLC0415
+                    _emit_once(f"{rid}:okww_step_errors:{'、'.join(other_step_errs)}",
+                               "鸣潮今日有 %d 项步骤异常，已从日报省略：%s（记录 %s）",
+                               len(other_step_errs), "、".join(other_step_errs), rid,
+                               extra=errwatch.no_hold())
+        elig_unv = dict(core.day_unverified_items(eligible))
+        for script, items in core.day_unverified_items(entries):
+            keep = [it for it in items if it in set(elig_unv.get(script) or ())]
+            if not keep:
+                continue
+            already_pushed = {
+                it
+                for m in alerted
+                if m.startswith(f"没证据|{script}:")
+                for it in m.rsplit(":", 1)[-1].split("、")
+            }
+            fresh_items = [
+                it for it in keep
+                if it not in already_pushed
+                and f"{_MISSING_READING_MARK}unverified:{script}:{it}" not in alerted
+            ]
+            if not fresh_items:
+                continue
+            log.warning("%s 今日有 %d 项没读到游戏内完成证据，已从日报省略：%s",
+                        core._game(script), len(fresh_items), "、".join(fresh_items))
+            for it in fresh_items:
+                mark = f"{_MISSING_READING_MARK}unverified:{script}:{it}"
+                alerted.add(mark)
+                new_marks.append(mark)
+    finally:
+        if new_marks and can_persist:
+            def _add_many(cur):
+                lst = list(cur) if isinstance(cur, list) else []
+                for m in new_marks:
+                    if m not in lst:
+                        lst.append(m)
+                return lst
+            try:
+                store.update("marks", f"alerted:{day}", _add_many)
+            except StateCorruptError as exc:
+                log.error("日报缺读数检查写入已告警标记失败（%s）", exc)
 
 
 def _has_day_external_anomalies(state_dir, day: str) -> bool:
@@ -437,7 +505,7 @@ def _compose_daily(eng, day: str, entries: list[dict]) -> tuple[str, str]:
     log.info("记分：%s", scoreboard.line(eng.state.store, str(eng.state.store.get("versions", "code") or "")))
     log.info("日报用白名单结构化模板（报错一律推群，绝不进日报）")
     entries, tests = core.split_test(entries, test_windows(eng.cfg.state_dir))
-    _alert_daily_missing_readings(entries)
+    _alert_daily_missing_readings(entries, state=getattr(eng, "state", None), day=day)
     shifts = _shifts(eng)
     ext_anomalies = _has_day_external_anomalies(eng.cfg.state_dir, day)
     title2, runs_body = core.format_daily(day, entries, "", "", shifts=shifts,

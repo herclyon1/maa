@@ -37,14 +37,16 @@ _HOLD_EXEMPT: tuple[tuple[str, str], ...] = (
     (texts.ALARM_SHUTDOWN_ABORTED, "notice"),
     (texts.ALARM_EARLY_SHUTDOWN, "notice"),
     ("🔁 鸣潮早班活跃没满", "info"),
+    ("中途失败过，重试后成功", "notice"),
+    ("失败过，补跑后走通了", "notice"),
 )
 _NOTE_TLS = threading.local()
 
 
 def alarm_class(title: str) -> str:
     """'fault' | 'notice' | 'info' of a group alarm sent with alert=True (表见上)."""
-    for prefix, cls in _HOLD_EXEMPT:
-        if title.startswith(prefix):
+    for pattern, cls in _HOLD_EXEMPT:
+        if title.startswith(pattern) or (title.startswith("⚠️ ") and title.endswith(pattern)):
             return cls
     if title.startswith("⏸ ") and " 进不了游戏" in title:
         return "notice"
@@ -747,9 +749,11 @@ class Notifier:
         The group gets a heads-up the day before a banner goes live; other
         notifications go to Server酱. So this does not go through `send()`: an info
         title routes to `_INFO_ORDER`, which is Server酱 only.
-        `kind`：抄给 COS/Mac 的报警协议字段；不给就是 info（预告、通报）。errwatch 推故障时给 fault。
+        `kind`：抄给 COS/Mac 的报警协议字段；不给或 cls=="info"（预告、通报、无音区产出）仅发企微群，
+        不抄 COS 报警信箱也不唤醒 Mac AI；errwatch 推故障（fault）或显式 notice 时才抄送并唤醒 Mac。
         """
-        if self._wechat_locked(title, body, kind or {"cls": "info", "hold": False}):
+        alarm_kind = kind if (kind and kind.get("cls") != "info") else None
+        if self._wechat_locked(title, body, alarm_kind):
             return []
         delivered, failed = self._fan_out(title, body,
                                           order=("企业微信机器人",),
@@ -757,7 +761,8 @@ class Notifier:
         self._last.delivered = tuple(delivered)
         if delivered:
             _say_delivered("group", delivered, title)
-            self._copy_alarm(title, body, delivered, kind=kind or {"cls": "info", "hold": False})
+            if alarm_kind is not None:
+                self._copy_alarm(title, body, delivered, kind=alarm_kind)
             return []
         errs = [f"{n}: {e}" for n, e in failed.items()] or ["企业微信机器人没开"]
         log.error("群通知没送到：%s ｜ 标题：%s", "；".join(errs), title)

@@ -534,11 +534,19 @@ def _part_phone_quiet():  # noqa: C901
         mb.listen(live.append, lambda: not net.queue and len(live) >= 1, on_backlog=backlog.extend)
     finally:
         del PUSHES.note_alarm
-    check("f:补读走backlog直推群且不锁留机",
+    check("f:补读走backlog恢复闭环仅记INFO不误报群也不锁留机",
           (f0, [(b.get("action"), b["_meta"]["via"]) for b in backlog], [b.get("action") for b in live],
            "poll=1" in net.sent[0][0], "poll=1" in net.sent[1][0], mb.backlog_missed,
-           warned_ok("开机时没读到手机信箱"), any("timed out" in m for m in logs.warnings() if "开机时没读到" in m), noted),
-          (([], [], True, True, [1]), [("skip_today", "backlog")], ["debug_mode"], True, False, False, (1, [], True, False), True, []))
+           logs.warnings(), any("开机时没读到手机信箱" in m and "timed out" in m for m in logs.infos()), noted),
+          (([], [], True, True, [1]), [("skip_today", "backlog")], ["debug_mode"], True, False, False, [], True, []))
+
+    # 手机通道短断自动重连（warned=False, fault 非空）闭环同样仅记 INFO 不刷 WARNING
+    logs.clear()
+    phone.Mailbox._connected(time.time() - 12, "HTTP 502", False)
+    check("f2:手机通道自动重连闭环记INFO不报群",
+          (logs.warnings(), any("手机通道断过" in m and "HTTP 502" in m for m in logs.infos())),
+          ([], True))
+    logs.clear()
 
     class Idle(_Resp):
         def __iter__(self): yield from io.BytesIO(self._body); raise TimeoutError("The read operation timed out")

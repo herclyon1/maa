@@ -733,21 +733,19 @@ def _part_keeper_exit():  # noqa: C901
           any("正在重新打开" in m for m in rec.at(logging.INFO)))
     check("exit WARNING reached the group immediately", len(pushed(rec)), 1)
 
-    print("\n[... and the relay's revival brings it back: recovery WARNING, pushed]")
+    print("\n[... and the relay's revival brings it back: recovery INFO, no duplicate push]")
     with virtual():
         automas_keeper._automas_running = lambda: True
         automas_keeper._automas_handle = lambda: "handle:31000"
         k.check(False, k.revive_deadline + 1)
     warns = rec.at(logging.WARNING)
-    check("exit WARNING + recovery WARNING", len(warns), 2)
-    line = first(warns[-1]) if warns else ""
-    check("「AUTO-MAS 后台意外退出过（…退出码…），中继已重新打开」",
+    check("still only the initial exit WARNING (no duplicate recovery WARNING)", len(warns), 1)
+    infos = [first(m) for m in rec.at(logging.INFO) if "中继已重新打开" in m]
+    line = infos[-1] if infos else ""
+    check("「AUTO-MAS 后台意外退出过（…退出码…），中继已重新打开」 logged at INFO",
           line.startswith("AUTO-MAS 后台意外退出过（") and "退出码 0xC0000005" in line and "中继已重新打开" in line)
-    check("it is plain Chinese (the daily report quotes it)", texts.plain(line), [])
-    check("recovery pushed once", [x for x in pushed(rec) if "中继已重新打开" in x] != [], True)
-    section = errwatch.daily_section(rec.state, datetime.now(tz=SERVER_TZ).strftime("%Y-%m-%d"))
-    check("techlog lists it as pushed, never 「只进日报」",
-          "中继已重新打开" in section and "只进日报" not in section)
+    check("it is plain Chinese", texts.plain(line), [])
+    check("recovery does not push a 2nd alarm", [x for x in pushed(rec) if "中继已重新打开" in x], [])
     check("the keeper holds the new backend", (k.handle, k.gone), ("handle:31000", None))
 
     print("\n[the exit code cannot be read: said so, at WARNING immediately]")

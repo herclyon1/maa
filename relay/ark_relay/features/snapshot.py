@@ -689,7 +689,7 @@ def _maaend_planned_steps(now: "datetime | None" = None) -> list[tuple[str, str]
 def _maaend_active_zh_map() -> dict[str, str]:
     try:
         from ark_relay.core import plan  # noqa: PLC0415
-        am = config.automas_dir()
+        am = _env_path("ARK_AUTOMAS_DIR")
         maaend_dir = plan.script_dir(am, "MaaEnd") if am else None
         return _maaend_task_zh_map(maaend_dir)
     except Exception:  # noqa: BLE001

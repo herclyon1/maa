@@ -1717,6 +1717,18 @@ def _part_loop_and_netretry():
         check("目录监听 10 分钟告警一次+重建闭环", (len(lg.loud()), n.sent, any("期间报过群" in m for _, m in lg.lines)),
               (1, [ak.texts.WATCH_LOST], True))
 
+        # 断连未满 10 分钟即自己重建：首次 rearm 失败记 1 条 WARNING，恢复闭环记 INFO 不重复 WARNING
+        lg_short, n_short = _RL(), _N()
+        ak.win32file = rearm_fail
+        w3 = ak._DirWatch(types.SimpleNamespace(history_dir=Path("/nope"), poll_seconds=300), n_short, lg_short)
+        w3.rearm()
+        ak.win32file = ok_file
+        now[0] = w3.retry_at + 1
+        w3.maybe_rebuild()
+        check("目录监听短断重建仅记INFO不二次WARNING",
+              (len(lg_short.loud()), n_short.sent, any("已经自己重建" in m for lv, m in lg_short.lines if lv == "INFO")),
+              (1, [], True))
+
         w2.handle, w2.retry_at = None, now[0] + 5.0
         check("cap_wait 限睡眠不越重建/定时扫描", (w2.cap_wait(3600.0), (setattr(w2, "retry_at", now[0] + 9999), w2.cap_wait(3600.0))[1]), (5.0, 300.0))
     finally:
