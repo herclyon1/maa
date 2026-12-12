@@ -305,6 +305,38 @@ _WW_POSTER_SPAN = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日(\d{1,2})[:：]
                              r"(\d{4})年(\d{1,2})月(\d{1,2})日(\d{1,2})[:：](\d{2})")
 
 
+_WW_PREVIEW_DATE = re.compile(
+    r"(\d+\.\d+)版本(?:「[^」]+」)?(?:将于)?(\d{1,2})月(\d{1,2})日(?:即将更新|正式开启|正式上线|更新|开启)"
+)
+
+
+def wuwa_version_preview(events: list, detail_of, now: datetime, cur_ver: "tuple[int, int] | None" = None
+                         ) -> "tuple[str, datetime, str] | None":
+    """从库街区官方「版本前瞻」帖提取下一版本上线日期：(版本号, 无时刻日期, 来源描述)。
+    排除「前瞻通讯预告」（写的是直播时间而非更新日），且仅接受不早于今天、高于当前版本的日期。
+    """
+    rows = sorted(_kuro_rows(
+        events,
+        lambda at, title: at <= now and "预告" not in title and ("版本前瞻" in title or "版本内容前瞻" in title or "前瞻通讯" in title),
+        "库街区版本前瞻列表里有 %d 条发布时间解析失败，已跳过",
+    ), reverse=True)
+    for at, pid, title in rows[:6]:
+        if not (m := _WW_PREVIEW_DATE.search(title + " " + _kuro_text(detail_of(pid)))):
+            continue
+        ver = m.group(1)
+        if cur_ver is not None and tuple(int(x) for x in ver.split(".", 1)) <= cur_ver:
+            continue
+        if (day := _safe_dt(at.year, int(m.group(2)), int(m.group(3)), what="版本前瞻上线日期")) is None:
+            continue
+        if (day - at).days < -180:
+            if (day := _safe_dt(at.year + 1, day.month, day.day, what="版本前瞻跨年上线日期")) is None:
+                continue
+        if day.date() < now.date():
+            continue
+        return ver, day, f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发"
+    return None
+
+
 def wuwa_news_post(events: list, ver: "str | None", now: datetime) -> "tuple[str, str, datetime] | None":
     """(post id, title, published) of the newest 「版本资讯」 post up to `now`,
     for version `ver` when known."""
@@ -1284,11 +1316,13 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
     # Fetch the bulletin first: its 「全新角色」 section is the only authoritative basis
     # for telling a debut from a rerun. getPage gives only the banners and says nothing
     # about who is new; of the two banners in the first half of 3.6, 达妮娅 was a rerun.
-    debut, notice_ok, notice_banners, body, notice = [], True, [], "", {}
+    debut, notice_ok, notice_banners, body, notice, cur_ver = [], True, [], "", {}, None
     try:
         notice = hub._json(_WW_NOTICE, _UA_BROWSER, timeout=25)
-        body = newest_version([(str(n.get("tabTitle") or ""), str(n.get("content") or ""))
-                               for n in (notice.get("game") or []) if "版本内容说明" in str(n.get("tabTitle") or "")])
+        ver_notes = [(str(n.get("tabTitle") or ""), str(n.get("content") or ""))
+                     for n in (notice.get("game") or []) if "版本内容说明" in str(n.get("tabTitle") or "")]
+        body = newest_version(ver_notes)
+        cur_ver = max(((int(m.group(1)), int(m.group(2))) for t, _ in ver_notes if (m := hub._VER.search(t))), default=None)
         debut, notice_banners = parse_wuwa_preview(body), parse_wuwa_notice_banners(notice)
     except Exception:
         notice_ok = False
@@ -1425,4 +1459,19 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
         tr.until["鸣潮"] = end1
         tr.how["鸣潮"] = f"版本更新维护 {maint[1]:%m-%d %H:%M}～{maint[2]:%H:%M} 结束后开"
         return got, (maint[2], f"{maint[0]}版本第一期")
+    if not maint:
+        try:
+            get_ev = kuro_get or _kuro_default
+            evs = (kuro_checked(get_ev(_KURO_NEWS, {"gameId": 3, "eventType": 2, "pageSize": 40}), "版本前瞻列表").get("data") or {}).get("list")
+            prev = wuwa_version_preview(evs or [], lambda pid: _kuro_detail(get_ev, pid), now, cur_ver=cur_ver)
+        except Exception:
+            log.info("库街区版本前瞻取不到", exc_info=True)
+            prev = None
+        if prev:
+            pver, pday, pwhere = prev
+            tr.starts |= _stamps(pday)
+            tr.src("鸣潮", "版本前瞻", pwhere, f"{pver}版本 {pday:%Y-%m-%d} 更新（官方版本前瞻，仅日期无具体时刻）")
+            if notes is not None:
+                notes["鸣潮"] = " · ".join([f"官方 {pver} 版本前瞻"] + facts)
+            return got, (pday, f"{pver}版本第一期")
     return got, None
