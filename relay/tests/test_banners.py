@@ -849,7 +849,10 @@ def _part_wuwa_live_and_calendar():
     ]
     det_prev = {
         "1577659770143674368": {"postContent": [{"contentType": 1, "content": "4.0版本前瞻通讯将于2026年12月11日19:00正式播出。"}]},
-        "1580965852647227392": {"postContent": [{"contentType": 1, "content": "《鸣潮》版本前瞻 | 4.0版本「归于暮乡的旧痂」12月22日即将更新"}]},
+        "1580965852647227392": {"postContent": [
+            {"contentType": 1, "content": "《鸣潮》版本前瞻 | 4.0版本「归于暮乡的旧痂」12月22日即将更新"},
+            {"contentType": 2, "url": "https://prod-alicdn-community.kurobbs.com/forum/p4.png", "imgWidth": 1080, "imgHeight": 10136},
+        ]},
         "1568225829320335360": {"postContent": [{"contentType": 1, "content": "《鸣潮》版本前瞻 | 3.8版本「旧梦凋零的百合」11月12日即将更新"}]},
     }
     ev_ny = [{"postId": "999", "publishTime": int(D(2026, 12, 25, 20, tzinfo=_b.SERVER_TZ).timestamp() * 1000),
@@ -860,6 +863,23 @@ def _part_wuwa_live_and_calendar():
     p_same = _b.wuwa_version_preview(ev_prev, lambda pid: det_prev[pid], now40, cur_ver=(4, 0))
     p_past = _b.wuwa_version_preview(ev_prev, lambda pid: det_prev[pid], D(2026, 12, 23, 0, 0), cur_ver=(3, 8))
     p_ny = _b.wuwa_version_preview(ev_ny, lambda pid: det_ny[pid], D(2026, 12, 26, 12, 0), cur_ver=(4, 0))
+    # Real OCR coordinates from official 4.0 & 3.8 preview posters
+    from ark_relay.core.desktop import Line as _Line
+    p40_lines = [
+        _Line("全新角色", 495, 210, 220, 66), _Line("PHEREISEG RCTLT", 483, 305, 214, 57),
+        _Line("安娜", 305, 1365, 55, 30), _Line("驚希尔", 825, 1365, 90, 35),
+        _Line("角色活动喚取预告", 385, 1555, 435, 60), _Line("第一阶段", 525, 1814, 150, 46),
+        _Line("沉溺猩红夜色", 150, 2525, 165, 30), _Line("飞星自春天启航", 510, 2525, 190, 30), _Line("纵使星光于无穷远", 855, 2525, 220, 30),
+        _Line("第二阶段", 525, 2659, 150, 42),
+        _Line("沙与泪的晨曲", 150, 3359, 165, 36), _Line("仙风玉影水天清", 500, 3365, 200, 30), _Line("予明日以谎言", 885, 3365, 165, 31),
+        _Line("全新武器", 490, 3555, 220, 60),
+    ]
+    p38_lines = [
+        _Line("全新角色", 459, 251, 281, 76), _Line("莉莉", 935, 665, 100, 55),
+        _Line("角色活动唤取预告", 320, 1635, 560, 75), _Line("第一期", 535, 1775, 130, 46),
+        _Line("盛放于昨日梦土的花朵", 75, 2527, 331, 49), _Line("符文闪烁之刻", 520, 2530, 165, 41),
+        _Line("第二期", 535, 2646, 130, 45), _Line("牵翎祈万声", 170, 3406, 140, 35),
+    ]
     cat40 = {"code": 200, "data": {"results": {"records": [
         {"name": "安娜", "content": {"showTeaserIcon": True, "showTeaserIconNum": 2, "teaserDateRange": ["2026-12-01 00:00:00", "2026-12-30 00:00:00"]}},
         {"name": "露希尔", "content": {"showTeaserIcon": True, "showTeaserIconNum": 2, "teaserDateRange": ["2026-12-01 00:00:00", "2026-12-30 00:00:00"]}},
@@ -869,17 +889,26 @@ def _part_wuwa_live_and_calendar():
     js40 = lambda u, *a, **k: n38 if u == _b._WW_NOTICE else (cat40 if u.endswith("/wiki/core/catalogue/item/getPage") else ({} if u.endswith("/wiki/core/homepage/getPage") else offline(u)))  # noqa: E731
     notes40, tr40 = {}, Trace.new()
     with patched(_b, _json=js40, _text=lambda u, *a, **k: "[]" if u == _b._WW_SITE_ARTICLES else offline(u), parse_wuwa=lambda h, f: []):
-        got40, nxt40 = _b._wuwa(now40, notes=notes40, trace=tr40, kuro_get=kuro40)
+        got40, nxt40 = _b._wuwa(now40, notes=notes40, trace=tr40, read_image=lambda u: p40_lines if "p4.png" in u else [], kuro_get=kuro40)
     out40 = render(got40, now40, {"鸣潮": nxt40} if nxt40 else {}, notes40, tr40)
     ni40 = _b.notice_item("鸣潮", nxt40[0], nxt40[1], {}, notes40) if nxt40 and nxt40[0] else None
-    check("wuwa_version_preview (4.0 + guards + Dec->Jan + _wuwa/render/notice_item)",
+    notes40_noimg, tr40_noimg = {}, Trace.new()
+    with patched(_b, _json=js40, _text=lambda u, *a, **k: "[]" if u == _b._WW_SITE_ARTICLES else offline(u), parse_wuwa=lambda h, f: []):
+        _, nxt40_noimg = _b._wuwa(now40, notes=notes40_noimg, trace=tr40_noimg, read_image=None, kuro_get=kuro40)
+    check("wuwa_version_preview + poster OCR (4.0/3.8 + guards + Dec->Jan + _wuwa/render/notice_item)",
           (p40[:2] if p40 else None, p_same, p_past, p_ny[:2] if p_ny else None,
+           _b.parse_wuwa_preview_poster(p40_lines, teased=["安娜", "露希尔"]),
+           _b.parse_wuwa_preview_poster(p38_lines, teased=["莉莉"]),
            nxt40, tr40.withheld,
-           "· 下期：4.0版本第一期 · 12-22 开始（官方 4.0 版本前瞻 · 官方已预告下一版新角色：安娜、露希尔）" in out40,
-           ni40["pool"] if ni40 else "", ni40["up"] if ni40 else [], ni40["start_has_clock"] if ni40 else True),
+           "· 下期：沉溺猩红夜色 · 安娜 · 12-22 开始（官方 4.0 版本前瞻 · 第二期：沙与泪的晨曲 · 露希尔）" in out40,
+           ni40["pool"] if ni40 else "", ni40["up"] if ni40 else [], ni40["start_has_clock"] if ni40 else True,
+           nxt40_noimg),
           (("4.0", D(2026, 12, 22)), None, None, ("4.1", D(2027, 1, 15)),
-           (D(2026, 12, 22), "4.0版本第一期"), [], True,
-           "4.0版本第一期", ["安娜", "露希尔"], False))
+           [("安娜", "沉溺猩红夜色"), ("露希尔", "沙与泪的晨曲")],
+           [("莉莉", "盛放于昨日梦土的花朵")],
+           (D(2026, 12, 22), "安娜「沉溺猩红夜色」"), [], True,
+           "沉溺猩红夜色", ["安娜"], False,
+           (D(2026, 12, 22), "4.0版本第一期")))
 
 
 # ------------------------------------------------------------ 4. WuWa posters / 3-door Bili / gacha / history

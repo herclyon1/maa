@@ -308,11 +308,90 @@ _WW_POSTER_SPAN = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日(\d{1,2})[:：]
 _WW_PREVIEW_DATE = re.compile(
     r"(\d+\.\d+)版本(?:「[^」]+」)?(?:将于)?(\d{1,2})月(\d{1,2})日(?:即将更新|正式开启|正式上线|更新|开启)"
 )
+_WW_PREV_P1 = re.compile(r"第一(?:期|阶段|階段)")
+_WW_PREV_P2 = re.compile(r"第二(?:期|阶段|階段)")
+_WW_PREV_STOP = re.compile(r"全新武器|武器活动|武器活動|联动|聯動")
+_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _clean_preview_label(text: str, *, allow_one: bool = False) -> str:
+    s = re.sub(r"[\s·・•‧\-\u3000]+", lambda m: "·" if "·" in m.group(0) or "・" in m.group(0) else "", str(text or "")).strip("·")
+    cjk = len(_CJK_CHAR.findall(s))
+    if cjk < (1 if allow_one else 2) or cjk * 2 < len(s) or len(s) > 16:
+        return ""
+    return _one_dot(s)
+
+
+def _merge_card_lines(lines: list) -> list:
+    """同一卡片被 OCR 拆成左右紧挨两段时合回一段，卡片之间大间距不合并。"""
+    out = []
+    for ln in sorted(lines, key=lambda x: (x.y, x.x)):
+        txt = str(ln.text or "").replace(" ", "")
+        if not txt:
+            continue
+        if out:
+            prev = out[-1]
+            same_y = abs(ln.y - prev[1]) <= max(prev[3], ln.h, 1) // 2 + 4
+            gap = ln.x - (prev[0] + prev[2])
+            if same_y and -10 <= gap <= max(prev[3], ln.h, 1) * 2:
+                out[-1] = (prev[0], min(prev[1], ln.y), max(prev[0] + prev[2], ln.x + ln.w) - prev[0], max(prev[3], ln.h), prev[4] + txt)
+                continue
+        out.append((ln.x, ln.y, ln.w, ln.h, txt))
+    return out
+
+
+def parse_wuwa_preview_poster(lines: list, teased: "list[str] | tuple[str, ...] | None" = None) -> "list[tuple[str, str]]":
+    """从库街区官方「版本前瞻」长图 OCR 提取 [(新五星角色名, 卡池名)]（按第一/第二阶段顺序）。
+    每阶段最左侧卡片为新角色首发池，其余为复刻池；有预告角标列表时对单字 OCR 误识自动纠偏（如 驚希尔→露希尔）。
+    """
+    cards = _merge_card_lines(lines or [])
+    y_new = next((y for _, y, _, _, t in cards if "全新角色" in t), None)
+    if y_new is None:
+        return []
+    y_gacha = next((y for _, y, _, _, t in cards if y > y_new and ("唤取" in t or "喚取" in t) and ("预告" in t or "預告" in t or "活动" in t)), None)
+    if y_gacha is None:
+        return []
+    y_p1 = next((y for _, y, _, _, t in cards if y > y_gacha and _WW_PREV_P1.search(t)), None)
+    if y_p1 is None:
+        return []
+    y_p2 = next((y for _, y, _, _, t in cards if y > y_p1 and _WW_PREV_P2.search(t)), None)
+    y_end = next((y for _, y, _, _, t in cards if y > (y_p2 or y_p1) and _WW_PREV_STOP.search(t)), 10**9)
+
+    teased_clean = [_one_dot(str(x).strip()) for x in (teased or ()) if str(x or "").strip()]
+    new_chars: list[str] = []
+    for _, _, _, _, raw in sorted((c for c in cards if y_new < c[1] < y_gacha), key=lambda c: (c[1] // 120, c[0])):
+        nm = _clean_preview_label(raw, allow_one=bool(teased_clean))
+        if not nm:
+            continue
+        if teased_clean:
+            hit = next((t for t in teased_clean if t == nm), None) or next(
+                (t for t in teased_clean if len(t) >= 2 and (_fuzzy_name_in(t, nm, 1) or _fuzzy_name_in(nm, t, 1))), None)
+            if hit:
+                nm = hit
+            elif len(nm) == 1:
+                continue
+        if nm not in new_chars:
+            new_chars.append(nm)
+    if not new_chars:
+        return []
+
+    def leftmost_pool(lo: int, hi: int) -> str:
+        cands = [(x, y, lbl) for x, y, _, _, raw in cards if lo < y < hi
+                 and (lbl := _clean_preview_label(raw)) and len(lbl) >= 3
+                 and not (_WW_PREV_P1.search(lbl) or _WW_PREV_P2.search(lbl) or _WW_PREV_STOP.search(lbl))]
+        return min(cands, key=lambda c: c[0])[2] if cands else ""
+
+    out: list[tuple[str, str]] = []
+    if p1 := leftmost_pool(y_p1, y_p2 if y_p2 is not None else y_end):
+        out.append((new_chars[0], p1))
+    if y_p2 is not None and len(new_chars) >= 2 and (p2 := leftmost_pool(y_p2, y_end)):
+        out.append((new_chars[1], p2))
+    return out
 
 
 def wuwa_version_preview(events: list, detail_of, now: datetime, cur_ver: "tuple[int, int] | None" = None
-                         ) -> "tuple[str, datetime, str] | None":
-    """从库街区官方「版本前瞻」帖提取下一版本上线日期：(版本号, 无时刻日期, 来源描述)。
+                         ) -> "tuple[str, datetime, str, list[tuple[str, int, int]]] | None":
+    """从库街区官方「版本前瞻」帖提取下一版本上线日期与配图：(版本号, 无时刻日期, 来源描述, 图片列表)。
     排除「前瞻通讯预告」（写的是直播时间而非更新日），且仅接受不早于今天、高于当前版本的日期。
     """
     rows = sorted(_kuro_rows(
@@ -321,7 +400,8 @@ def wuwa_version_preview(events: list, detail_of, now: datetime, cur_ver: "tuple
         "库街区版本前瞻列表里有 %d 条发布时间解析失败，已跳过",
     ), reverse=True)
     for at, pid, title in rows[:6]:
-        if not (m := _WW_PREVIEW_DATE.search(title + " " + _kuro_text(detail_of(pid)))):
+        detail = detail_of(pid) or {}
+        if not (m := _WW_PREVIEW_DATE.search(title + " " + _kuro_text(detail))):
             continue
         ver = m.group(1)
         if cur_ver is not None and tuple(int(x) for x in ver.split(".", 1)) <= cur_ver:
@@ -333,7 +413,9 @@ def wuwa_version_preview(events: list, detail_of, now: datetime, cur_ver: "tuple
                 continue
         if day.date() < now.date():
             continue
-        return ver, day, f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发"
+        imgs = [(str(c["url"]), int(c.get("imgWidth") or 0), int(c.get("imgHeight") or 0))
+                for c in detail.get("postContent") or [] if c.get("contentType") == 2 and c.get("url")]
+        return ver, day, f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发", imgs
     return None
 
 
@@ -1454,24 +1536,47 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
         [f"{maint[0]} 版本更新维护 北京 {maint[1]:%m-%d %H:%M}～{maint[2]:%H:%M}"] if maint else [])
     if notes is not None and facts:
         notes["鸣潮"] = " · ".join(facts)
+    prev, phases = None, []
+    try:
+        get_ev = kuro_get or _kuro_default
+        evs = (kuro_checked(get_ev(_KURO_NEWS, {"gameId": 3, "eventType": 2, "pageSize": 40}), "版本前瞻列表").get("data") or {}).get("list")
+        prev = wuwa_version_preview(evs or [], lambda pid: _kuro_detail(get_ev, pid), now, cur_ver=cur_ver)
+    except Exception:
+        log.info("库街区版本前瞻取不到", exc_info=True)
+    if prev and read_image:
+        pver, _pday, pwhere, pimgs = prev
+        # 优先扫 1080 宽主长图（卡池预告都在宽版长图里），省掉窄版装饰图的 OCR 时间
+        long_imgs = sorted(((i, u, w, h) for i, (u, w, h) in enumerate(pimgs, 1) if h > 2.5 * max(w, 1)),
+                           key=lambda x: (0 if x[2] >= 1000 else 1, x[0]))
+        for idx, url, _w, _h in long_imgs:
+            try:
+                lines = read_image(url)
+            except Exception:
+                log.info("鸣潮 %s 版本前瞻第 %d 张长图读图失败", pver, idx, exc_info=True)
+                continue
+            if lines is None:
+                break
+            if phases := parse_wuwa_preview_poster(lines, teased=teased):
+                tr.src("鸣潮", "版本前瞻长图", f"{pwhere} 第 {idx} 张图 {url}",
+                       " / ".join(f"{w}「{p}」" for w, p in phases))
+                break
+    who1 = f"{phases[0][0]}「{phases[0][1]}」" if phases else ""
+    p2_note = [f"第二期：{phases[1][1]} · {phases[1][0]}"] if len(phases) >= 2 else []
     if maint and (end1 := _wuwa_first_half_end(maint[0], now, read_image, tr, kuro_get, bili_get, site=site_arg)):
         tr.ends |= _stamps(end1)
         tr.until["鸣潮"] = end1
         tr.how["鸣潮"] = f"版本更新维护 {maint[1]:%m-%d %H:%M}～{maint[2]:%H:%M} 结束后开"
-        return got, (maint[2], f"{maint[0]}版本第一期")
-    if not maint:
-        try:
-            get_ev = kuro_get or _kuro_default
-            evs = (kuro_checked(get_ev(_KURO_NEWS, {"gameId": 3, "eventType": 2, "pageSize": 40}), "版本前瞻列表").get("data") or {}).get("list")
-            prev = wuwa_version_preview(evs or [], lambda pid: _kuro_detail(get_ev, pid), now, cur_ver=cur_ver)
-        except Exception:
-            log.info("库街区版本前瞻取不到", exc_info=True)
-            prev = None
-        if prev:
-            pver, pday, pwhere = prev
-            tr.starts |= _stamps(pday)
-            tr.src("鸣潮", "版本前瞻", pwhere, f"{pver}版本 {pday:%Y-%m-%d} 更新（官方版本前瞻，仅日期无具体时刻）")
-            if notes is not None:
-                notes["鸣潮"] = " · ".join([f"官方 {pver} 版本前瞻"] + facts)
-            return got, (pday, f"{pver}版本第一期")
+        return got, (maint[2], who1 or f"{maint[0]}版本第一期")
+    if maint and who1:
+        tr.how["鸣潮"] = f"版本更新维护 {maint[1]:%m-%d %H:%M}～{maint[2]:%H:%M} 结束后开"
+        if notes is not None and p2_note:
+            notes["鸣潮"] = " · ".join(p2_note)
+        return got, (maint[2], who1)
+    if not maint and prev:
+        pver, pday, pwhere, _pimgs = prev
+        tr.starts |= _stamps(pday)
+        tr.src("鸣潮", "版本前瞻", pwhere, f"{pver}版本 {pday:%Y-%m-%d} 更新（官方版本前瞻，仅日期无具体时刻）")
+        if notes is not None:
+            notes["鸣潮"] = " · ".join([f"官方 {pver} 版本前瞻"] + (p2_note if who1 else facts))
+        return got, (pday, who1 or f"{pver}版本第一期")
     return got, None
