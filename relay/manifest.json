@@ -1,8 +1,8 @@
 {
- "version": 20261212013934,
- "ref": "relay-20261212013934",
+ "version": 20261212014232,
+ "ref": "relay-20261212014232",
  "files": {
-  "RELEASE-NOTES.md": "3a1c8313aa16217666045b749866b358c0000698",
+  "RELEASE-NOTES.md": "7cd71c5dca3dc2f15b51b56846299a5234900a55",
   "app_main.py": "f8786389af23bc8891a4a828fee28a5937607df5",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -40,7 +40,7 @@
   "ark_relay/features/collector_maaend.py": "bd1c005781bdcb6102b7b75350f82f5c0b6adf13",
   "ark_relay/features/commands.py": "97a870ccafe24ac32f5bedda1c657b10db607a4a",
   "ark_relay/features/daygoals.py": "738a4ae1c5ad7f5bca9c596cd37c97eaffb04306",
-  "ark_relay/features/echofarm.py": "af325a049d1d1f97e708a89a527830d3a5445488",
+  "ark_relay/features/echofarm.py": "bc16a94fcece93d10145c4d2628416dfc451e4d8",
   "ark_relay/features/efstart.py": "183c431da41c7851a870595e0c14397383afd6d0",
   "ark_relay/features/endfield.py": "cfb858945223412270ba0b603380251c52548667",
   "ark_relay/features/errwatch.py": "b71bcc4ba53edaea3a24e2be69676b9c456b33e4",
@@ -94,7 +94,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "8182702c75c6fdd632c03a9b4e7532c72b1c250ccc594d3f9eb49d66a5fdc9ff",
+  "RELEASE-NOTES.md": "434f35bdc503dca8cd380e532a537dd2d26564a33b712cfb9163e3763aa0bb98",
   "app_main.py": "79f69407231a33e1eae4d22d2751a2a69f54524661a60987e7a49dcba69cca37",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -132,7 +132,7 @@
   "ark_relay/features/collector_maaend.py": "24d83097e87cc58e4c68fb21d135caf741d6f32c30682933bc6e5614b28ab438",
   "ark_relay/features/commands.py": "9c7624a1a31eb692fee34028046b7c98f6acab27881c85e59f3e43afd5725738",
   "ark_relay/features/daygoals.py": "6a5a0f9e67e6e5c59a0a50022172b3c33c7025b1cc112bdefe3f9fead02b34ae",
-  "ark_relay/features/echofarm.py": "7d6ea16fabfeea91633e5f8142018861f373a98ff1580e93abf97dde9fd35e2e",
+  "ark_relay/features/echofarm.py": "d37e2038502efcf1887c77975ce8d261aa9a8596554d148bca3d9ffed3b30533",
   "ark_relay/features/efstart.py": "0f90b5667ffe8f19d07df31e3609c5662b6f964230ff9bf86ed1b5f106899cf2",
   "ark_relay/features/endfield.py": "150dc4631cb6e5b0d99e0527c8e0d3889ad877472e2abbd8b87696d508b676cb",
   "ark_relay/features/errwatch.py": "1126352fc02fea3b0268efdcc236a4ca95c469b2fa93cdaf743744237af04358",
