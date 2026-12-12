@@ -62,6 +62,8 @@ if [ -f "$ARK_PC_LIB" ]; then
 fi
 
 pkg_ssh() { ssh "${SSH_OPTS[@]}" "$USER_AT" "$@" 2>&1 | LC_ALL=C tr -d '\r'; }
+# 大文件 tar 流独立走非复用单连接：不拖死全局 ControlMaster，放宽 ServerAlive 防晚高峰跨境抖动断流，且关 SSH 重复压缩
+BULK_SSH_OPTS=(-o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o Compression=no)
 # Commands whose program path has a space go through base64 pwsh (repo rule 3): cmd.exe
 # keeps a quoted program path only when the line holds exactly two quotes (cmd /? on /C),
 # and these need a quoted argument as well. pkg_py <args...> runs the package's Python
@@ -137,7 +139,7 @@ pkg_runtime_prepare() {
     if [ -z "$inc" ]; then
       RUNTIME_WHY="机器上放新运行环境的文件夹没建起来"
     elif ! COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - -C "$dir/rt/runtime" python files.sha1 \
-         | ssh "${SSH_OPTS[@]}" "$USER_AT" "tar xzf - -C \"$inc\""; then
+         | ssh "${SSH_OPTS[@]}" -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o Compression=no "$USER_AT" "tar xzf - -C \"$inc\""; then
       RUNTIME_WHY="新运行环境没推上机器"
     else
       out=$(pkg_py "$PKG_DEPLOY" runtime-check "$APP_WIN" "${RUNTIME_WANT[@]}" || true)
@@ -170,15 +172,39 @@ if [ -z "$INC" ]; then
   echo "  ✋ 新版本文件夹没建起来，什么都没改" >&2
   exit 5
 fi
-# All files, not only the changed ones: the new folder starts empty. One tar stream
-# (2026-09-08: 71 files in 2 s, against 119 s one scp each); no ._ files (see step 3 above).
-# shellcheck disable=SC2086  # FILES is a word list on purpose
-if ! COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - manifest.json $FILES \
+# 增量复用：先传 manifest.json，由游戏机把 current 版本里 sha1+sha256 均未变的文件直接本地拷入 .incoming，
+# Mac 只回传改动/新增文件；若增量步骤异常则自动回退全量 tar 推送。step 4 仍会逐文件双哈希验全量。
+SEEDED_INFO=""
+NEED_FILES=""
+if COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - manifest.json \
      | ssh "${SSH_OPTS[@]}" "$USER_AT" "tar xzf - -C \"$INC\""; then
-  echo "  ✋ 推送失败，什么都没切换（正在用的还是 ${PREV}）" >&2
-  exit 5
+  SEED_OUT=$(pkg_py "$PKG_DEPLOY" seed "$APP_WIN" || true)
+  SEEDED_INFO=$(sed -n 's/^SEEDED //p' <<<"$SEED_OUT" | tail -1)
+  NEED_FILES=$(sed -n 's/^NEED //p' <<<"$SEED_OUT")
 fi
-echo "    推了 $(($(wc -w <<<"$FILES") + 1)) 个文件到 $INC"
+if [ -n "$SEEDED_INFO" ]; then
+  if [ -n "$NEED_FILES" ]; then
+    # shellcheck disable=SC2086  # NEED_FILES is a word list of changed relative paths
+    if ! COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - $NEED_FILES \
+         | ssh "${SSH_OPTS[@]}" "${BULK_SSH_OPTS[@]}" "$USER_AT" "tar xzf - -C \"$INC\""; then
+      echo "  ✋ 增量推送失败，什么都没切换（正在用的还是 ${PREV}）" >&2
+      exit 5
+    fi
+    echo "    已复用上一版 ${SEEDED_INFO} 个未变文件，增量推送 $(wc -w <<<"$NEED_FILES" | tr -d ' ') 个改动文件到 ${INC}"
+  else
+    echo "    已复用上一版 ${SEEDED_INFO} 个未变文件（0 个文件改动），写入 ${INC}"
+  fi
+else
+  # All files, not only the changed ones: the new folder starts empty. One tar stream
+  # (2026-09-08: 71 files in 2 s, against 119 s one scp each); no ._ files (see step 3 above).
+  # shellcheck disable=SC2086  # FILES is a word list on purpose
+  if ! COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - manifest.json $FILES \
+       | ssh "${SSH_OPTS[@]}" "${BULK_SSH_OPTS[@]}" "$USER_AT" "tar xzf - -C \"$INC\""; then
+    echo "  ✋ 推送失败，什么都没切换（正在用的还是 ${PREV}）" >&2
+    exit 5
+  fi
+  echo "    推了 $(($(wc -w <<<"$FILES") + 1)) 个文件到 ${INC}"
+fi
 
 lap
 echo "▶ 4/5 逐文件核对哈希，核对过了才切到新文件夹"

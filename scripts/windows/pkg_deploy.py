@@ -10,6 +10,8 @@ own Python ({app}\\runtime\\python\\python.exe), the one the relay runs on.
                                              CONSOLE=  WATCHDOG_SHA=  SHA <rel> <sha1> each
                                              RUNTIME_PY=<version>  RUNTIME_PKG <name>==<v> each
     pkg_deploy.py stage   <app>              INCOMING=<empty folder to extract into>
+    pkg_deploy.py seed    <app>              copy unchanged (sha1+sha256 match) files from CUR
+                                             into INCOMING; NEED <rel> each missing/changed, SEEDED n/m
     pkg_deploy.py commit  <app>              hashes, then INCOMING -> versions\\<n>, current.txt
                                              -> it; NAME=<n> PREV=<old>; or MISMATCH ...
     pkg_deploy.py back    <app> <folder>     current.txt -> <folder>; CURRENT=<folder>
@@ -350,6 +352,37 @@ def stage(app: Path) -> int:
             return 1
     inc.mkdir(parents=True)
     print(f"INCOMING={inc}")
+    return 0
+
+
+def seed(app: Path) -> int:
+    """将当前版本里 sha1+sha256 均与新 manifest 一致的文件直接拷进 .incoming，输出仍需上传的文件。"""
+    inc = app / "versions" / INCOMING
+    manifest = json.loads((inc / "manifest.json").read_text(encoding="utf-8"))
+    sha1s, sha256s = manifest.get("files") or {}, manifest.get("sha256") or {}
+    cur_file = app / "current.txt"
+    prev = cur_file.read_text(encoding="ascii").strip() if cur_file.is_file() else ""
+    prev_dir = (app / "versions" / prev) if prev else None
+    all_rels = sorted(set(sha1s) | set(sha256s))
+    copied = 0
+    for rel in all_rels:
+        parts = Path(rel).parts
+        if not parts or Path(rel).is_absolute() or ".." in parts:
+            print(f"NEED {rel}")
+            continue
+        w1, w2 = sha1s.get(rel), sha256s.get(rel)
+        src = (prev_dir / rel) if (prev_dir and prev_dir.is_dir()) else None
+        data = src.read_bytes() if (src and src.is_file()) else None
+        if (data is not None and w1 and w2
+                and hashlib.sha1(data).hexdigest() == w1
+                and hashlib.sha256(data).hexdigest() == w2):
+            dst = inc / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied += 1
+        else:
+            print(f"NEED {rel}")
+    print(f"SEEDED {copied}/{len(all_rels)}")
     return 0
 
 
@@ -929,6 +962,7 @@ def main(argv: list[str]) -> int:
         "appfiles": lambda: appfiles(app, argv[3:]),
         "appfiles-back": lambda: appfiles_back(app),
         "stage": lambda: stage(app),
+        "seed": lambda: seed(app),
         "commit": lambda: commit(app),
         "back": lambda: back(app, argv[3]),
         "watchdog": lambda: update_watchdog(app, argv[3], Path(argv[4]), WinService(app)),

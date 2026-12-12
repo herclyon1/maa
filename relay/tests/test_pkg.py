@@ -2189,6 +2189,38 @@ def _part_wave2_pkg_return_codes():
     rc, out = _quiet(pd.commit, app)
     check("no sha256 for a file: MISMATCH", (rc, any("no sha256" in x for x in out)), (1, True))
 
+    print("[pkg_deploy.seed: copies unchanged dual-hash files from current, asks NEED for changed/new]")
+    sapp = tmpdir() / "SeedApp"
+    prev_dir = sapp / "versions" / "100"
+    (prev_dir / "pkg").mkdir(parents=True)
+    (sapp / "current.txt").write_text("100\n", encoding="ascii")
+    same_b, old_b, new_b = b"same-content\n", b"old-content\n", b"new-content\n"
+    (prev_dir / "pkg" / "keep.py").write_bytes(same_b)
+    (prev_dir / "changed.py").write_bytes(old_b)
+    sinc = sapp / "versions" / pd.INCOMING
+    sinc.mkdir(parents=True)
+    smanifest = {
+        "version": 101,
+        "files": {
+            "pkg/keep.py": hashlib.sha1(same_b).hexdigest(),
+            "changed.py": hashlib.sha1(new_b).hexdigest(),
+            "added.py": hashlib.sha1(new_b).hexdigest(),
+        },
+        "sha256": {
+            "pkg/keep.py": hashlib.sha256(same_b).hexdigest(),
+            "changed.py": hashlib.sha256(new_b).hexdigest(),
+            "added.py": hashlib.sha256(new_b).hexdigest(),
+        },
+    }
+    (sinc / "manifest.json").write_text(json.dumps(smanifest), encoding="utf-8")
+    rc, out = _quiet(pd.seed, sapp)
+    check("seed copies keep.py and lists NEED changed.py & added.py",
+          (rc, sorted(x for x in out if x.startswith("NEED ")),
+           [x for x in out if x.startswith("SEEDED ")],
+           (sinc / "pkg" / "keep.py").read_bytes(),
+           (sinc / "changed.py").exists()),
+          (0, ["NEED added.py", "NEED changed.py"], ["SEEDED 1/3"], same_b, False))
+
     print("[pkg_deploy.commit: evicts stale .incoming sys.modules after os.replace]")
     td = tmpdir()
     app = td / "ArkRelay"
