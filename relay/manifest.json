@@ -1,8 +1,8 @@
 {
- "version": 20261211015723,
- "ref": "relay-20261211015723",
+ "version": 20261212010315,
+ "ref": "relay-20261212010315",
  "files": {
-  "RELEASE-NOTES.md": "0388cd96a7eccd059b11a16c8c5307472bb68bbb",
+  "RELEASE-NOTES.md": "ad0b67a946804b76fefb8151a33165434964f58a",
   "app_main.py": "f8786389af23bc8891a4a828fee28a5937607df5",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -71,7 +71,7 @@
   "ark_relay/features/phone_parts/__init__.py": "b7806bea05745d6e6161a9a18654af0c4b1219e4",
   "ark_relay/features/phone_parts/channel.py": "66e14a2a7d4ec719500cc2de99096f46040722a2",
   "ark_relay/features/phone_parts/wire.py": "49e571a652e85706b371253aadfa802fadbc489b",
-  "ark_relay/features/preupdate.py": "c7b11e688723cce0c28e7f089f328e96368f5d3d",
+  "ark_relay/features/preupdate.py": "0dc1916fdd3ebdd7e72f03cf18f91eb4ad8c4493",
   "ark_relay/features/procwatch.py": "b1ce739eb8d184f7775cf95a80ed5c00658f4780",
   "ark_relay/features/queues.py": "e925ccf06706afafc885161557be99a562761730",
   "ark_relay/features/redbutton.py": "0af98e6dd0fa9001c556d163b7d2434389bbfe61",
@@ -94,7 +94,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "abbfccebdfb2fd0de136aeebb201269eebbe30d3695950afe4024ff4c3f4b16b",
+  "RELEASE-NOTES.md": "e007a84c60e8f46ca180b6b1eb8b3d45952ecddac330a377c49d408e83f83ce8",
   "app_main.py": "79f69407231a33e1eae4d22d2751a2a69f54524661a60987e7a49dcba69cca37",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -163,7 +163,7 @@
   "ark_relay/features/phone_parts/__init__.py": "af8dd5a61d0378708c125fa5ee5c252307c4b1d95e0431ffd55b77bd085f46b5",
   "ark_relay/features/phone_parts/channel.py": "debf3a22c1ef7a7d0ac5930a7164df0c0cc535a6a2ed348a63e226a5d19811ae",
   "ark_relay/features/phone_parts/wire.py": "b753457c3977ec58b353d586a38d3e5f3acbae4ceb2761510797ff81ab23f4aa",
-  "ark_relay/features/preupdate.py": "056d453fcbe166e6431bcb53b9881794e960810c1b96705f7ee1c00275ced387",
+  "ark_relay/features/preupdate.py": "22259cfe8d3a3b318bc72324ddb523eeb4f8ede409f4ab8890b0501869945e16",
   "ark_relay/features/procwatch.py": "0fbcc3c017ee18d7e3b28dddc81b8003c44e5deb95b3213d84dc67b9be4879dd",
   "ark_relay/features/queues.py": "318aaf3a5c31f0d4832269d18ec85fde207f447dab4c1c3b83fde27dbdca3f49",
   "ark_relay/features/redbutton.py": "53105acffc6102665641d37f8a701c89dbd22684fe197702fb6f54cefeef5ff1",
