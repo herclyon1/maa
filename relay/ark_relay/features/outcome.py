@@ -1538,6 +1538,8 @@ _OKWW_TASK_ZH = {
     "ForgeryTask": "凝素领域", "SimulationTask": "模拟领域",
     "FarmWorldBossTask": "世界 Boss", "CombatCheck": "战斗", "BaseCombatTask": "战斗",
     "TaskExecutor": "任务执行", "AutoCombatTask": "战斗",
+    "RedeemCodeTask": "兑换码", "CultivationTask": "培养目标",
+    "MultiAccountDailyTask": "多账号日常", "AutoLoginTask": "自动登录", "FastTravelTask": "传送",
 }
 _OKWW_EXC_ZH = {
     "WaitFailedException": "等一个画面没等到", "CannotFindException": "画面上找不到要点的东西",
@@ -1556,6 +1558,8 @@ _OKWW_MSG_ZH = (
     ("can't find boss_proceed", "图鉴里找不到「前往」按钮"),
     ("Please start in game world and in team",
      "开跑时游戏不在大世界、或者没有出战队伍，OK-WW 不肯开工"),
+    ("Redemption code dialog did not open", "点完兑换按钮没等到输入框弹出来"),
+    ("Code redemption failed", "兑换码领取失败"),
 )
 _OKWW_WRAPPER = "Daily Task exception stopped"
 _OKWW_WAIT_SEC = re.compile(r"wait_until timeout .*? (\d+(?:\.\d+)?) seconds")
@@ -1648,7 +1652,7 @@ def _okww_error(text: str) -> str:
     # 提取本段 Traceback 末行异常正文（如 Exception: <err> / RuntimeError: <err>），
     # 供 farm 4c error 直接采用，以及 Daily Task exception stopped 缺少 info_set 错误时兜底拆壳。
     tb_msg = excs[-1][1].lstrip(": ").strip() if excs else ""
-    if "farm 4c error" in msg:
+    if ("farm 4c error" in msg or "Code redemption failed" in msg) and tb_msg:
         # The catch-all sentence (see _OKWW_MSG_ZH): the reason is the exception
         # printed under it, e.g. 「RuntimeError: Teleport to boss failed」.
         msg = tb_msg
@@ -1699,7 +1703,7 @@ def _last_event(text: str, heads: list) -> list:
 _OKWW_TASK_BY_STEP = {
     "garden_start_game": "GardenTask", "garden": "GardenTask",
     "check": "GardenTask", "claim": "DailyTask", "farm": "FarmEchoTask",
-    "tacet": "TacetTask", "nest": "NightmareNestTask",
+    "tacet": "TacetTask", "nest": "NightmareNestTask", "redeem": "RedeemCodeTask",
 }
 
 

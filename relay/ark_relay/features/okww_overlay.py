@@ -59,6 +59,7 @@ _TARGET_CN: dict[str, str] = {
     "NightmareNestTask._travel_to_nest_or_skip": "梦魇巢穴传送跳过",
     "NightmareNestTask.run": "梦魇巢穴主流程",
     "NightmareNestTask.run_capture_mode": "梦魇巢穴捕获模式",
+    "RedeemCodeTask.redeem": "兑换码弹窗关闭与重试",
 }
 
 

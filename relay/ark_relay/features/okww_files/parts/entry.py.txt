@@ -214,6 +214,107 @@ def _install_hotfix_restart_guard():
                 _applied.append(login_label)
 
 
+# -- 兑换码弹窗收尾核验与重试（防第 1 个码成功后确认框未关完或错位导致第 2 个码漏领） --
+_REDEEM_FALLBACK_Y = 0.7130  # 1920x1080 实测「兑换码」行按钮中心 y=770/1080（上游硬编码 0.7407=800px 落在按钮下方）
+
+
+def _dismiss_redeem_dialog(task):
+    """确保兑换码输入框或结果确认弹窗彻底关闭后再点下一条兑换码。"""
+    for attempt in range(4):
+        cancel, confirm = task.dialog_buttons()
+        if not cancel and not confirm:
+            return True
+        clicked = False
+        try:
+            boxes = task.ocr(0.25, 0.57, 0.75, 0.68)
+            w, h = getattr(task, "width", 0), getattr(task, "height", 0)
+            if w and h and boxes:
+                target = next(
+                    (b for b in boxes if (b.center()[0] < w * 0.45 if cancel else b.center()[0] > w * 0.55)),
+                    None,
+                )
+                if target is not None:
+                    cx, cy = target.center()
+                    task.click(cx / w, cy / h, after_sleep=0.8)
+                    clicked = True
+        except Exception as exc:  # noqa: BLE001
+            if _is_stop_exc(exc):
+                raise
+        if not clicked or attempt >= 2:
+            task.send_key("esc", after_sleep=0.8)
+    cancel, confirm = task.dialog_buttons()
+    return not cancel and not confirm
+
+
+def _wait_redeem_row(task):
+    """等设置页「兑换码」行重新可读，避免弹窗淡出期 OCR 落空退回错位兜底坐标。"""
+    for _ in range(5):
+        if task.find_redeem_row() is not None:
+            return True
+        task.sleep(0.5)
+    return False
+
+
+def _install_redeem_code_guard():
+    try:
+        from src.task.RedeemCodeTask import RedeemCodeTask
+    except Exception:  # noqa: BLE001
+        return          # 旧版或后续移除兑换码任务时不报跳过
+    label = "RedeemCodeTask.redeem"
+    upstream = getattr(RedeemCodeTask, "redeem", None)
+    if upstream is None or not callable(upstream):
+        _skipped.append({"what": label, "why": "上游没有这个方法了（改名或删了）"})
+        return
+    if not all(callable(getattr(RedeemCodeTask, n, None)) for n in ("dialog_buttons", "find_redeem_row")):
+        _skipped.append({"what": label, "why": "上游缺少必调支撑方法"})
+        return
+
+    def redeem(self, code):
+        sentinel = object()
+        inst_dict = getattr(self, "__dict__", None)
+        old_find_y = inst_dict.get("find_redeem_button_y", sentinel) if isinstance(inst_dict, dict) else sentinel
+
+        def _safe_find_y():
+            row = self.find_redeem_row()
+            return row.center()[1] / self.height if row else _REDEEM_FALLBACK_Y
+
+        if isinstance(inst_dict, dict):
+            self.find_redeem_button_y = _safe_find_y
+        try:
+            _dismiss_redeem_dialog(self)
+            _wait_redeem_row(self)
+            try:
+                res = upstream(self, code)
+            except Exception as exc:  # noqa: BLE001
+                if _is_stop_exc(exc):
+                    raise
+                msg = str(exc)
+                not_open = (
+                    "Redemption code dialog did not open" in msg
+                    or (callable(getattr(self, "tr", None)) and self.tr("Redemption code dialog did not open") in msg)
+                )
+                if not not_open:
+                    raise
+                self.log_info(f"ark: 兑换码 {code} 首次未弹出输入框，清理残留弹窗后重试一次")
+                _dismiss_redeem_dialog(self)
+                _wait_redeem_row(self)
+                res = upstream(self, code)
+            _dismiss_redeem_dialog(self)
+            return res
+        finally:
+            if isinstance(inst_dict, dict):
+                if old_find_y is sentinel:
+                    inst_dict.pop("find_redeem_button_y", None)
+                else:
+                    inst_dict["find_redeem_button_y"] = old_find_y
+
+    if why := _sig_mismatch(upstream, redeem):
+        _skipped.append({"what": label, "why": why})
+        return
+    RedeemCodeTask.redeem = redeem
+    _applied.append(label)
+
+
 def _current_overlay_sha() -> str:
     """计算当前生效 ark_overrides.py 文件字节的 SHA-256 前 16 位，供中继校验报告新鲜度（#208）。"""
     src_file = globals().get("__file__")
@@ -296,6 +397,14 @@ except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
     _skipped.append({
         "what": "BaseWWTask.wait_login",
         "why": "安装热更新重启防误退挂钩时发生异常",
+        "detail": traceback.format_exc()[-300:],
+    })
+try:
+    _install_redeem_code_guard()
+except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
+    _skipped.append({
+        "what": "RedeemCodeTask.redeem",
+        "why": "安装兑换码弹窗重试挂钩时发生异常",
         "detail": traceback.format_exc()[-300:],
     })
 try:

@@ -527,6 +527,80 @@ def _part_errors_and_exit_parsing():
         "选了等级后没等到「开启挑战」" in co._okww_error(NO_BTN + STACK[:5500] + "\n2026-09-21 10:20:58,644 ERROR TaskExecutor FarmEchoTask:farm 4c error Traceback (most recent call last):\n" + TAIL),
         "选了等级后没等到「开启挑战」" in co._okww_error(NO_BTN.replace("10:20:58,624", "10:19:50,000") + "2026-09-21 10:20:58,644 ERROR TaskExecutor FarmEchoTask:farm 4c error Traceback (most recent call last):\n" + TAIL),
     ), (True, ["TaskExecutor"], "10", "", True, False))
+    REDEEM_LOG = (
+        "2026-12-12 09:21:18,141 INFO TaskExecutor TaskExecutor:wait_until timeout <function RedeemCodeTask.redeem> 5 seconds\n"
+        "2026-12-12 09:21:18,180 ERROR TaskExecutor RedeemCodeTask:Code redemption failed Traceback (most recent call last):\n"
+        "  File \"src/task/RedeemCodeTask.py\", line 119, in redeem\n"
+        "    raise Exception(self.tr('Redemption code dialog did not open'))\n"
+        "Exception: Redemption code dialog did not open\n"
+    )
+    co._OKWW_UNTRANSLATED.clear()
+    class _WarnGrab(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.WARNING)
+            self.msgs = []
+        def emit(self, r):
+            self.msgs.append(r.getMessage())
+    redeem_warns = _WarnGrab()
+    co._log_collector_okww.addHandler(redeem_warns)
+    try:
+        redeem_zh = co._okww_error(REDEEM_LOG)
+    finally:
+        co._log_collector_okww.removeHandler(redeem_warns)
+    check("RedeemCodeTask translated with 0 collector warnings", (
+        redeem_zh, texts.plain(redeem_zh), redeem_warns.msgs,
+    ), ("兑换码：点完兑换按钮没等到输入框弹出来（等了 5 秒）", [], []))
+
+    # RedeemCodeTask.redeem overlay guard: dismiss lingering popup via OCR, fallback y=0.7130, retry dialog_not_open once
+    ns_rd = _overlay_ns({"__name__": "ark_overrides_redeem_test"})
+    class _Box:
+        def __init__(self, x, y):
+            self._p = (x, y)
+        def center(self):
+            return self._p
+    class _FakeRedeemTask:
+        width, height = 1920, 1080
+        def __init__(self):
+            self.dlg, self.row, self.clicks, self.keys, self.logs, self.calls, self.ys = (
+                [(False, True), (False, False), (False, False), (False, False), (False, True), (False, False)],
+                [None, None, None, None, None, None], [], [], [], 0, [],
+            )
+        def tr(self, s): return s
+        def log_info(self, s): self.logs.append(s)
+        def sleep(self, s): pass
+        def send_key(self, k, **kw): self.keys.append(k)
+        def click(self, x, y, **kw): self.clicks.append((round(x, 4), round(y, 4)))
+        def ocr(self, *a, **kw): return [_Box(1248, 678)]
+        def dialog_buttons(self): return self.dlg.pop(0) if self.dlg else (False, False)
+        def find_redeem_row(self): return self.row.pop(0) if self.row else None
+        def find_redeem_button_y(self): return 0.7407
+        def redeem(self, code):
+            self.calls += 1
+            self.ys.append(round(self.find_redeem_button_y(), 4))
+            if self.calls == 1:
+                raise Exception("Redemption code dialog did not open")
+            return "success"
+    fake_mod = types.ModuleType("src.task.RedeemCodeTask")
+    fake_mod.RedeemCodeTask = _FakeRedeemTask
+    fake_src, fake_task = types.ModuleType("src"), types.ModuleType("src.task")
+    fake_src.task, fake_task.RedeemCodeTask = fake_task, fake_mod
+    saved_mods = {k: sys.modules.get(k) for k in ("src", "src.task", "src.task.RedeemCodeTask")}
+    sys.modules.update({"src": fake_src, "src.task": fake_task, "src.task.RedeemCodeTask": fake_mod})
+    try:
+        ns_rd["_applied"].clear(); ns_rd["_skipped"].clear()
+        ns_rd["_install_redeem_code_guard"]()
+        ft = _FakeRedeemTask()
+        got_rd = ft.redeem("CHAPTEROFTHEYEAR")
+    finally:
+        for k, v in saved_mods.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    check("RedeemCodeTask overlay dismiss, fallback y=0.7130 & retry", (
+        "RedeemCodeTask.redeem" in ns_rd["_applied"], ns_rd["_skipped"], got_rd, ft.calls, ft.ys,
+        (0.65, 0.6278) in ft.clicks, "find_redeem_button_y" not in ft.__dict__,
+    ), (True, [], "success", 2, [0.713, 0.713], True, True))
 
     # --- unreachable vs mid-run, ArkStopped, battle pass, screen dump stripping ---
     d = tmpdir("err-")
