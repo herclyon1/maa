@@ -11,10 +11,12 @@ import json
 import re
 import urllib.request
 import contextvars
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
 import time
 import urllib.error
+from urllib.parse import urlsplit as _urlsplit
 from datetime import datetime
 from ark_relay.core import notify as netretry
 from ark_relay.core.config import SERVER_TZ
@@ -126,6 +128,9 @@ TODAY_BUDGET = 60
 _sleep = time.sleep
 # When the running today() call's budget ends (time.monotonic()); None outside one.
 _UNTIL: "contextvars.ContextVar[float | None]" = contextvars.ContextVar("maintenance_until", default=None)
+# Per-today() host -> healthy failover edge IP cache (shared across concurrent games in the same call).
+_RUN_PIN_IPS: "contextvars.ContextVar[dict[str, str] | None]" = contextvars.ContextVar("maintenance_pin_ips", default=None)
+_PIN_LOCK = threading.Lock()
 
 
 def _limit(timeout: float) -> float:
@@ -206,7 +211,13 @@ def _try(req, limit: float, *, pin_ip: str = "", peer_box: "list[str] | None" = 
 def _get(url: str, timeout: "float | None" = None) -> str:
     timeout = timeout or GET_TIMEOUT
     req = urllib.request.Request(url, headers={"User-Agent": _UA})
-    first, tried_ips, pin_ip, i = "", set(), "", 0
+    host = (_urlsplit(url).hostname or "").lower().rstrip(".")
+    pin_map = _RUN_PIN_IPS.get()
+    cached_pin = ""
+    if pin_map is not None and host and netretry.is_real_urlopen(urllib.request.urlopen):
+        with _PIN_LOCK:
+            cached_pin = pin_map.get(host, "")
+    first, tried_ips, pin_ip, i = "", set(), cached_pin, 0
     while True:
         peer_box = [""]
         try:
@@ -215,6 +226,10 @@ def _get(url: str, timeout: "float | None" = None) -> str:
             tape.answer("web", url, error=exc)
             raise
         except Exception as exc:  # timeout, reset, DNS, or transient gateway 502/503/504
+            if pin_map is not None and host and pin_ip:
+                with _PIN_LOCK:
+                    if pin_map.get(host) == pin_ip:
+                        pin_map.pop(host, None)
             is_http = isinstance(exc, urllib.error.HTTPError)
             # The site's answer is not tried again; a gateway's 502 / 503 / 504 is the
             # network in front of it and is (netretry.transient; dispatch relay-opt-round3-1108 O-03).
@@ -235,6 +250,9 @@ def _get(url: str, timeout: "float | None" = None) -> str:
             _sleep(GET_PAUSE)
             i += 1
             continue
+        if pin_map is not None and host and pin_ip and i > 0:
+            with _PIN_LOCK:
+                pin_map[host] = pin_ip
         if i:
             # 维护公告官网瞬态重试成功：记 info（绝不进日报）；全部重试失败时向上抛异常并由 today() 直推企微群。
             log.info("停服维护公告的官网第一次没响应，%.0f 秒后再取一次，取到了\n%s 第一次：%s",
@@ -407,25 +425,46 @@ def today(now: datetime | None = None, sources=None,
     """
     now = now or datetime.now(tz=SERVER_TZ)
     out: dict[str, Window] = {}
-    budget = _UNTIL.set(time.monotonic() + TODAY_BUDGET)
-    try:
-        for game, fn in (sources if sources is not None else SOURCES).items():
-            try:
-                w = fn(now) if sources is not None else _read(game, fn, now)
-            except _Cached:
-                log.info("维护公告：%s 官方公告刚才取不到，%d 分钟内不再去取", game, FAIL_TTL // 60)
-                if failed is not None:
-                    failed.append(game)
-                continue
-            except Exception as exc:
-                log.warning("维护公告：%s 官方公告取不到（%s%s），这次不知道它有没有停服维护",
-                            game, _SITE.get(game, "官网"), f"：{exc}" if str(exc) else "",
-                            exc_info=True)
-                if failed is not None:
-                    failed.append(game)
-                continue
-            if w and w[0].date() <= now.date() <= w[1].date():
-                out[game] = w
-    finally:
-        _UNTIL.reset(budget)
+    items = list((sources if sources is not None else SOURCES).items())
+    deadline = time.monotonic() + TODAY_BUDGET
+    pin_map: dict[str, str] = {}
+    use_uncached = sources is not None
+
+    def _fetch_one(game: str, fn):
+        t_budget = _UNTIL.set(deadline)
+        t_pin = _RUN_PIN_IPS.set(pin_map)
+        try:
+            w = fn(now) if use_uncached else _read(game, fn, now)
+            return ("ok", w, None)
+        except _Cached:
+            return ("cached", None, None)
+        except Exception as exc:  # noqa: BLE001
+            return ("err", None, exc)
+        finally:
+            _RUN_PIN_IPS.reset(t_pin)
+            _UNTIL.reset(t_budget)
+
+    # 三家官网彼此独立，并发拉取：单家 CDN 抖动不再耗光串行 TODAY_BUDGET 把排在后面的鸣潮饿死（#259 根治）。
+    if len(items) > 1:
+        with ThreadPoolExecutor(max_workers=len(items), thread_name_prefix="maint") as pool:
+            futs = [(game, pool.submit(_fetch_one, game, fn)) for game, fn in items]
+            results = [(game, fut.result()) for game, fut in futs]
+    else:
+        results = [(game, _fetch_one(game, fn)) for game, fn in items]
+
+    for game, (status, w, exc) in results:
+        if status == "cached":
+            log.info("维护公告：%s 官方公告刚才取不到，%d 分钟内不再去取", game, FAIL_TTL // 60)
+            if failed is not None:
+                failed.append(game)
+            continue
+        if status == "err":
+            log.warning("维护公告：%s 官方公告取不到（%s%s），这次不知道它有没有停服维护",
+                        game, _SITE.get(game, "官网"), f"：{exc}" if str(exc) else "",
+                        exc_info=(type(exc), exc, exc.__traceback__))
+            if failed is not None:
+                failed.append(game)
+            continue
+        if w and w[0].date() <= now.date() <= w[1].date():
+            out[game] = w
     return out

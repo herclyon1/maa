@@ -417,7 +417,11 @@ def open_domestic_url(
     cur_content = req.data if is_req else None
     pin_host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
 
-    client = httpx.Client(follow_redirects=False, trust_env=True, timeout=httpx.Timeout(timeout))
+    client = httpx.Client(
+        follow_redirects=False,
+        trust_env=True,
+        timeout=httpx.Timeout(timeout, connect=min(float(timeout), 8.0)),
+    )
     if (pin_ip and pin_host) or peer_out is not None:
         import httpcore  # noqa: PLC0415
 

@@ -173,6 +173,23 @@ def _part_maintenance_deadline():
     M.today(NOW, failed=failed)
     check("read, nothing failed", (failed, len(hits)), ([], 1))
 
+    print("[4c. #259 回归：前两家慢阻滞不再串行饿死第三家鸣潮]")
+    reset()
+    M.TODAY_BUDGET = 0.9
+    M.GET_TIMEOUT = 0.5
+    M.GET_ATTEMPTS = 1
+    ww_ok: list[int] = []
+    M.SOURCES = {
+        "明日方舟": lambda now: (M._get(BASE + "/dribble"), None)[1],
+        "终末地": lambda now: (M._get(BASE + "/dribble"), None)[1],
+        "鸣潮": lambda now: (ww_ok.append(len(M._get(BASE + "/big"))), None)[1],
+    }
+    failed = []
+    t0 = time.monotonic()
+    M.today(NOW, failed=failed)
+    took = time.monotonic() - t0
+    check("前两家超时后鸣潮并发零饿死仍成功", (failed, ww_ok, took < 0.85), (["明日方舟", "终末地"], [len(BIG.decode("utf-8"))], True))
+
     print("[5. normal answers read whole]")
     M.GET_TIMEOUT = 20
     check("a 200 KB body, byte for byte", M._get(BASE + "/big") == BIG.decode("utf-8"))
@@ -694,6 +711,14 @@ def _part_cdn_ip_rotation():
         got3 = M._get(url)
         check("3-IP rotation succeeded on 3rd IP", '"healthy"' in got3, True)
         check("tried bad1 -> bad2 -> good", targets, ["cdn-test.ak.hypergryph.com", "203.0.113.2", "203.0.113.9"])
+
+        print("[3b. #259 回归：同一轮 today() 内同域名命中坏节点切换后，后续请求直接复用健康 IP 不再踩坑]")
+        targets.clear()
+        M.today(
+            datetime(2026, 11, 26, 9, 0, tzinfo=SERVER_TZ),
+            sources={"明日方舟": lambda _n: (M._get(url), M._get(url), None)[2]},
+        )
+        check("第二次同域名直连 203.0.113.9 零重复重试", targets, ["cdn-test.ak.hypergryph.com", "203.0.113.2", "203.0.113.9", "203.0.113.9"])
 
         print("[4. GET_ATTEMPTS=1 still stops after 1 try even on multi-IP host]")
         M.GET_ATTEMPTS = 1
