@@ -1,8 +1,8 @@
 {
- "version": 20261212150032,
- "ref": "relay-20261212150032",
+ "version": 20261212151943,
+ "ref": "relay-20261212151943",
  "files": {
-  "RELEASE-NOTES.md": "604b4c37b9a2e8e05fb2eadec5776e5d371db0dc",
+  "RELEASE-NOTES.md": "f95a88bd0980690a30929b5453682ff244976fd8",
   "app_main.py": "f8786389af23bc8891a4a828fee28a5937607df5",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -70,7 +70,7 @@
   "ark_relay/features/phone.py": "d8ea021e3230229d2f9952e805dc30892593104a",
   "ark_relay/features/phone_parts/__init__.py": "b7806bea05745d6e6161a9a18654af0c4b1219e4",
   "ark_relay/features/phone_parts/channel.py": "66e14a2a7d4ec719500cc2de99096f46040722a2",
-  "ark_relay/features/phone_parts/wire.py": "49e571a652e85706b371253aadfa802fadbc489b",
+  "ark_relay/features/phone_parts/wire.py": "e444d3cafb239f03726a6578bc8fcdf77ad91620",
   "ark_relay/features/preupdate.py": "0dc1916fdd3ebdd7e72f03cf18f91eb4ad8c4493",
   "ark_relay/features/procwatch.py": "b1ce739eb8d184f7775cf95a80ed5c00658f4780",
   "ark_relay/features/queues.py": "e925ccf06706afafc885161557be99a562761730",
@@ -94,7 +94,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "9a58f31b160dac69ab4c4c2290db2c04370cc93ad8d667b9d1dc425679130c00",
+  "RELEASE-NOTES.md": "25452707be11c996c5f8d077b28cef6012c119ad77aeb10649a9bc28dcd467ab",
   "app_main.py": "79f69407231a33e1eae4d22d2751a2a69f54524661a60987e7a49dcba69cca37",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -162,7 +162,7 @@
   "ark_relay/features/phone.py": "f706d3272818757db98eb82e549f06bb621fd03ad3d8f8efae08e29a1bdd2f73",
   "ark_relay/features/phone_parts/__init__.py": "af8dd5a61d0378708c125fa5ee5c252307c4b1d95e0431ffd55b77bd085f46b5",
   "ark_relay/features/phone_parts/channel.py": "debf3a22c1ef7a7d0ac5930a7164df0c0cc535a6a2ed348a63e226a5d19811ae",
-  "ark_relay/features/phone_parts/wire.py": "b753457c3977ec58b353d586a38d3e5f3acbae4ceb2761510797ff81ab23f4aa",
+  "ark_relay/features/phone_parts/wire.py": "1e5091722c6c8a1e8c35a84390e6e556c4efbfe09aa6227c0455ccb4d0bd3235",
   "ark_relay/features/preupdate.py": "22259cfe8d3a3b318bc72324ddb523eeb4f8ede409f4ab8890b0501869945e16",
   "ark_relay/features/procwatch.py": "0fbcc3c017ee18d7e3b28dddc81b8003c44e5deb95b3213d84dc67b9be4879dd",
   "ark_relay/features/queues.py": "318aaf3a5c31f0d4832269d18ec85fde207f447dab4c1c3b83fde27dbdca3f49",
