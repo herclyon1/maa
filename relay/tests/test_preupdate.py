@@ -754,6 +754,8 @@ def _part_preupdate_okww_and_deps():
 
     d_dl = make(root / "dl", exe=True)
     app(d_dl, "v3.7.3", "downloading", ["v3.7.4", "v3.7.3"])
+    dl_rows = _capture(m.log, Rows())
+    m.log.propagate = False
     now = [0.0]
     out_dl = fast(now)(d_dl, 240, "v3.7.3", ("v3.7.3",), m._okww_stamp(d_dl))
     t_dl = now[0]
@@ -763,16 +765,17 @@ def _part_preupdate_okww_and_deps():
     m._okww_report(pr_dl, 240, "v3.7.3", ("v3.7.4",), "", True, "", "downloading", Path("shot.png"))
     m._okww_report(pr_ok, 240, "v3.7.3", ("v3.7.3",), "", True, "", "", None)
     m._okww_report(pr_un, 240, "v3.7.3", (), "", False, "", "", None)
+    dl_warns = [lv for lv, _ in dl_rows.rows if lv != "INFO"]
     os.environ["ARK_STATE_DIR"] = str(root / "state")
     shot = m._okww_timeout_shot(lambda o: taken.append(o) or True)
     os.environ.pop("ARK_STATE_DIR", None)
     check("await/report downloading, idle, unchecked & timeout shot", (
-        out_dl, t_dl >= 240, out_id, now[0] >= m.OKWW_MIN_WAIT_SECONDS,
+        out_dl, t_dl >= 240, out_id, now[0] >= m.OKWW_MIN_WAIT_SECONDS, dl_warns,
         len(pr_dl) == 1 and all(s in pr_dl[0] for s in ("还在「downloading」", "没更新完", "不是「无需更新」", "shot.png")),
         pr_ok, len(pr_un) == 1 and "无法确认是否检查过更新" in pr_un[0],
         shot is not None and shot.parent == root / "state" / "preupdate" and taken == [shot],
         m._okww_timeout_shot(lambda o: False), m._okww_timeout_shot(lambda o: 1 / 0),
-    ), (("", True, "", "downloading", ("v3.7.4", "v3.7.3")), True, ("", True, "", "", ()), True,
+    ), (("", True, "", "downloading", ("v3.7.4", "v3.7.3")), True, ("", True, "", "", ()), True, [],
         True, [], True, True, None, None))
 
     # 2. run_okww ordering, exception cleanup, restore-fail WARNING, baseline unknown & newer listed
@@ -895,9 +898,9 @@ def _part_preupdate_okww_and_deps():
     pins = m._okww_pins(mk_deps(REAL_REQ).joinpath(*m._OKWW_WORKING))
     for lbl, sub, w_out, w_pips, w_pr, w_lv in (
         ("all ok", _Sub(""), "", [], None, []),
-        ("packaging", _Sub("MODULE packaging\n", ""), "OK-WW 缺的 Python 包已补装：packaging", [FLG + ["packaging"]], None, ["WARNING"]),
+        ("packaging", _Sub("MODULE packaging\n", ""), "OK-WW 缺的 Python 包已补装：packaging", [FLG + ["packaging"]], None, []),
         ("req dists", _Sub("DIST opencv-python\nDIST pywin32\nDIST onnxocr-ppocrv5\nMODULE cv2\n", ""), "opencv-python",
-         [FLG + ["opencv-python==4.12.0.88", "pywin32==311", "onnxocr-ppocrv5>=0.0.20"]], None, ["WARNING"]),
+         [FLG + ["opencv-python==4.12.0.88", "pywin32==311", "onnxocr-ppocrv5>=0.0.20"]], None, []),
         ("unmapped yaml", _Sub("MODULE yaml\n"), "", [], "依赖清单里没有", []),
         ("pip fail", _Sub("MODULE packaging\n", "MODULE packaging\n", rc=1), "", [FLG + ["packaging"]], "自动补装没成", []),
         ("timeout", _Sub(err=subprocess.TimeoutExpired("python", m.PWSH_GUARD_S)), "", [], "没能核对", []),
@@ -907,7 +910,9 @@ def _part_preupdate_okww_and_deps():
         od = m.ensure_okww_deps(mk_deps(REQ), pr_d, run=sub)
         check(f"deps {lbl}", (w_out in od if w_out else od == "", sub.pips(),
                               any(w_pr in x for x in pr_d) if w_pr else pr_d == [],
-                              [lv for lv, _ in rows.rows if lv != "INFO"]), (True, w_pips, True, w_lv))
+                              [lv for lv, _ in rows.rows if lv != "INFO"],
+                              (any("已自动补装" in msg for lv, msg in rows.rows if lv == "INFO") if w_out else True)),
+              (True, w_pips, True, w_lv, True))
 
     w = _write_files(tmpdir(), {
         "requirements.txt": "ark-fake-dist>=1\nno-such-dist-for-ark-test==1.0\n",

@@ -1249,7 +1249,7 @@ def _okww_await_update(root: Path, budget_s: float, before_version: str,
         if avail:
             latest = avail
         if err:
-            log.warning("预更新：OK-WW 更新报错 %s", err[:200])
+            log.info("预更新：OK-WW 更新报错 %s", err[:200])
             failed = err[:200]
             break
         if avail and avail != before_avail:
@@ -1271,8 +1271,9 @@ def _okww_await_update(root: Path, budget_s: float, before_version: str,
     else:
         if state not in ("idle", ""):
             # Out of time while app.json still says it is downloading or installing.
-            log.warning("预更新：OK-WW %.0f 秒到了还在「%s」，没更新完；app.json 最后读到 "
-                        "版本 %s，可用版本 %s", budget_s, state, version or "未知", list(avail[:3]))
+            # _okww_report appends to problems so _once_more retries and _stage_preupdate alerts only if retry also fails.
+            log.info("预更新：OK-WW %.0f 秒到了还在「%s」，没更新完；app.json 最后读到 "
+                     "版本 %s，可用版本 %s", budget_s, state, version or "未知", list(avail[:3]))
             return settled, checked, failed, state, latest
     return settled, checked, failed, "", latest
 
@@ -1297,8 +1298,8 @@ def _okww_report(problems: list[str] | None, budget_s: float,
               f"OK-WW 预更新：{budget_s:.0f} 秒到了还在「{stuck}」，**没更新完**（不是「无需更新」，"
               f"当前 {before_version or '版本未知'}）" + (f"，截图 {shot}" if shot else "，截图没拿到"))
     elif not checked:
-        log.warning("预更新：OK-WW %.0f 秒内没有任何检查迹象（版本列表没刷新）",
-                    budget_s)
+        log.info("预更新：OK-WW %.0f 秒内没有任何检查迹象（版本列表没刷新）",
+                 budget_s)
         _note(problems,
               f"OK-WW 预更新：{budget_s:.0f} 秒内没有任何检查迹象，"
               f"**无法确认是否检查过更新**（当前 {before_version or '版本未知'}）")
@@ -1582,8 +1583,8 @@ def ensure_okww_deps(okww_dir: Path, problems: "list[str] | None" = None, *, run
                         "OK-WW 一启动就会崩")
     if not fixed:
         return ""
-    # OK-WW 更新后自带 Python 缺包触发自动补装：属于真实上游环境异常，直推企微群知情，绝不压出群或进日报。
-    log.warning("OK-WW 更新后自带的 Python 缺包 %s，已自动补装、再导入核对过", "、".join(fixed))
+    # 缺包已自动补装并通过二次导入核对属已完成自愈，仅记 INFO 不触发 errwatch/故障留机锁（未修好项走 problems 推群）。
+    log.info("OK-WW 更新后自带的 Python 缺包 %s，已自动补装、再导入核对过", "、".join(fixed))
     return f"OK-WW 缺的 Python 包已补装：{'、'.join(fixed)}"
 
 
