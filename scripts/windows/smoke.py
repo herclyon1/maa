@@ -279,7 +279,8 @@ def main(argv: "list[str] | None" = None) -> None:
     start_idx = max((i for i, ln in enumerate(lines) if "服务模式启动" in ln), default=None)
     after = lines[start_idx:] if start_idx is not None else lines[-60:]
     hits = [ln for ln in after
-            if re.search(r"\bERROR\b|Traceback|这一段出错|贴不上|叠了|写不进", ln)]
+            if "中继已更新" not in ln
+            and re.search(r"\bERROR\b|Traceback|这一段出错|贴不上|叠了|写不进", ln)]
     if hits:
         bad += ["启动后日志里有报错：" + h.strip()[:160] for h in hits[:5]]
     print(f"SMOKE 启动后日志 {len(after)} 行，报错 {len(hits)} 行")

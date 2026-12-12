@@ -1153,6 +1153,14 @@ def _part_smoke_boot_lines():
     out = run("\n".join(ln for ln in lines if "服务模式启动" not in ln) + "\n")
     check("60 lines read", "SMOKE 启动后日志 60 行" in out, True)
 
+    print("\n[release note announcement line mentioning error words does not false-fail smoke]")
+    clean_log = (
+        "2026-12-12 23:13:57 INFO    ark.service  服务模式启动\n"
+        "2026-12-12 23:13:58 INFO    ark.notify  不推送（日报或手机页已有）：🔄 中继已更新 ｜ 修复写不进与 Traceback 误判\n"
+    )
+    out = run(clean_log)
+    check("release note line ignored by smoke log scan", "SMOKE 启动后日志 2 行，报错 0 行" in out, True)
+
 
 def _part_update_announce_main():
     """Cover the "tell me the moment an update takes effect" path."""
