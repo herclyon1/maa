@@ -28,8 +28,8 @@ log = logging.getLogger("ark.echofarm")
 
 TASK_NAME = "ark-okww-farm"
 BAT = programdata_path("ark-okww-farm.bat")
-# FarmEchoTask is one-time task 2 in OK-WW's own list (okww-task.sh --list).
-OKWW_TASK_INDEX = 2
+# 按类名启动 FarmEchoTask（ok-script 原生支持 -t <类名>），避免 OK-WW 新增/移除一次性任务导致数字下标漂移。
+OKWW_TASK_INDEX = "FarmEchoTask"
 # High enough that the clock always ends the run, low enough to be a real number.
 BIG_COUNT = 100000
 # While this file exists the claim patch in FarmEchoTask refuses to claim the boss
