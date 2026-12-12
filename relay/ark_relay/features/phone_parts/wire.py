@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import http.client
 import json
 import logging
 import re
@@ -1060,8 +1061,11 @@ class Heartbeat:
                 first_fail = self._ntfy_ok
                 self._ntfy_ok = False
             if not self.quota.full() and first_fail:
-                log.debug("发心跳到手机信箱没成功：%s", exc)
-                log.info("发心跳到手机信箱没成功，稍后再试", exc_info=True)
+                if isinstance(exc, (OSError, http.client.HTTPException)):
+                    log.info("发心跳到手机信箱没成功，稍后再试（原因：%s）", exc or type(exc).__name__)
+                    log.debug("发心跳到手机信箱没成功", exc_info=True)
+                else:
+                    log.info("发心跳到手机信箱没成功，稍后再试", exc_info=True)
             else:
                 log.debug("心跳没发出去", exc_info=True)
             return False
@@ -1080,8 +1084,11 @@ class Heartbeat:
                 log.info("📱 已发下线心跳（bye）")
             except Exception as exc:
                 if not self.quota.full():
-                    log.debug("关机前下线心跳没发到手机信箱：%s", exc)
-                    log.info("关机前下线心跳没发到手机信箱", exc_info=True)
+                    if isinstance(exc, (OSError, http.client.HTTPException)):
+                        log.info("关机前下线心跳没发到手机信箱（原因：%s）", exc or type(exc).__name__)
+                        log.debug("关机前下线心跳没发到手机信箱", exc_info=True)
+                    else:
+                        log.info("关机前下线心跳没发到手机信箱", exc_info=True)
                 else:
                     log.debug("下线心跳没发出去", exc_info=True)
         self.cos_beat(bye=True)

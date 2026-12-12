@@ -826,6 +826,35 @@ def _part_heartbeat_suite():
     check("纯ntfy心跳循环与bye", (f_hb, no_dup, kicked, cnt, iv0, iv1, th.is_alive(), sent[-1], bad.beat(), direct),
           (["hb"], [], ["hb"], 2, phone.HEARTBEAT_SEC, phone.HB_SLOW_SEC, False, "bye", False, ["hb", "bye"]))
 
+    # 回归：ntfy 心跳/下线遇到网络超时（OSError/TimeoutError）时 INFO 只写原因不打 Traceback（避免误触部署冒烟退回），
+    # 非网络编程异常仍打完整 Traceback 供冒烟捕获。
+    fmt = logging.Formatter("%(levelname)s %(message)s")
+    recs: list[str] = []
+    class _FmtCap(logging.Handler):
+        def emit(self, r):
+            if r.levelno >= logging.INFO:
+                recs.append(fmt.format(r))
+    cap = _FmtCap()
+    old_lvl = phone.log.level
+    phone.log.setLevel(logging.INFO)
+    phone.log.addHandler(cap)
+    try:
+        hb_to = phone.Heartbeat("t", tmpdir(), post=lambda *_: (_ for _ in ()).throw(TimeoutError("The read operation timed out")))
+        hb_to.beat(); hb_to.bye()
+        net_logs = list(recs)
+        recs.clear()
+        hb_bug = phone.Heartbeat("t", tmpdir(), post=lambda *_: (_ for _ in ()).throw(RuntimeError("boom")))
+        hb_bug.beat()
+        bug_logs = list(recs)
+    finally:
+        phone.log.removeHandler(cap)
+        phone.log.setLevel(old_lvl)
+    check("ntfy心跳超时INFO无Traceback且保留原因，非网络异常仍留Traceback",
+          (len(net_logs), any("Traceback" in s for s in net_logs),
+           all("The read operation timed out" in s for s in net_logs),
+           any("Traceback" in s and "RuntimeError: boom" in s for s in bug_logs)),
+          (2, False, True, True))
+
     COS, net = Cos("AKIDtest", "secret", "ark-evidence-1", "ap-shanghai"), _Net(); fake_u = _use_net(net)
     def bodies(): return [json.loads(b) for _, _, b, _ in net.sent]
     def beater(post=None):
