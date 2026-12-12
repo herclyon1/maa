@@ -472,7 +472,11 @@ def _part_shutdown_fsm_16_priority_truth_table():
         eng = types.SimpleNamespace(
             cfg=cfg,
             state=st,
-            notifier=types.SimpleNamespace(sent=[], send=lambda title, body="", alert=False, **k: eng.notifier.sent.append((title, body, alert)) or []),
+            notifier=types.SimpleNamespace(
+                sent=[],
+                send=lambda title, body="", alert=False, **k: eng.notifier.sent.append((title, body, alert)) or [],
+                send_group=lambda title, body="", **k: eng.notifier.sent.append((title, body, False)) or [],
+            ),
             _shutdown_issued=False,
             _shutdown_issued_at=None,
             _started_at=b_at,
@@ -1130,7 +1134,9 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
         statestore._LAST_GOOD.pop(str(db_p), None)
         sent: list[tuple[str, str, bool]] = []
         eng, poweroffs = _engine(st, cfg, boot_at, types.SimpleNamespace(
-            sent=sent, send=lambda title, body="", alert=False, **k: sent.append((title, body, alert)) or []),
+            sent=sent,
+            send=lambda title, body="", alert=False, **k: sent.append((title, body, alert)) or [],
+            send_group=lambda title, body="", **k: sent.append((title, body, False)) or []),
             pending_restored=pending_restored)
         return eng, sd, sent, poweroffs
 
@@ -1202,9 +1208,9 @@ def _part_corrupt_db_engine_shutdown_lifecycle():
     )
     with mock.patch.object(shutdown, "shutdown_event_xml", lambda *_a, **_k: [xml_1075]):
         did_1075 = shutdown.execute_tick(eng3, t_1000)
-    check("损坏 state.db 下 1075 取消关机照常进群推 1 句且重置 _shutdown_issued（0 崩溃）",
-          (did_1075, eng3._shutdown_issued, len(sent3), sent3[0][0] if sent3 else ""),
-          (False, False, 1, texts.SHUTDOWN_CANCELLED))
+    check("损坏 state.db 下 1075 取消关机照常进群推 1 句非报警通报且重置 _shutdown_issued（0 崩溃）",
+          (did_1075, eng3._shutdown_issued, len(sent3), sent3[0][0] if sent3 else "", sent3[0][2] if sent3 else None),
+          (False, False, 1, texts.SHUTDOWN_CANCELLED, False))
     check("1075 推群标题与正文全部过 texts.plain()",
           (texts.plain(sent3[0][0]), texts.plain(sent3[0][1])), ([], []))
 

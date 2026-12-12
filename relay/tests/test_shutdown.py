@@ -42,11 +42,13 @@ def _engine(notifier):
 class _Quiet:
     def __init__(self, ret=None): self.ret = [] if ret is None else ret
     def send(self, title, body="", **kw): return self.ret
+    def send_group(self, title, body="", **kw): return self.ret
 
 
 class _RecNotes:
     def __init__(self): self.sent = []
     def send(self, title, body="", *, alert=False, daily=False, **kw): self.sent.append((title, body, alert)); return []
+    def send_group(self, title, body="", **kw): self.sent.append((title, body, False)); return []
 
 
 class _LedgerEng:
@@ -600,7 +602,8 @@ def _part_notice_1075_poweroff_and_guards():
         get, set, pop = (lambda self, ns, k: dict.get(self, (ns, k))), (lambda self, ns, k, v: self.__setitem__((ns, k), v)), (lambda self, ns, k: dict.pop(self, (ns, k), None))
     def mk_eng(cutoff, issued_at=None):
         sent = []; e = SimpleNamespace(state=SimpleNamespace(store=_S(), dir=tmpdir(), read_ledger=lambda d: []),
-                                       notifier=SimpleNamespace(send=lambda t, b, alert=False: sent.append((t, b, alert)) or []),
+                                       notifier=SimpleNamespace(send=lambda t, b, alert=False: sent.append((t, b, alert)) or [],
+                                                                send_group=lambda t, b, **_k: sent.append((t, b, False)) or []),
                                        _report_cutoff=lambda n: cutoff, sent=sent, cfg=SimpleNamespace(shutdown_after_run=True),
                                        _shutdown_issued=issued_at is not None, _shutdown_key=lambda n: f"{n:%Y-%m-%d}:3")
         if issued_at is not None: e._shutdown_issued_at = issued_at
@@ -631,7 +634,7 @@ def _part_notice_1075_poweroff_and_guards():
         for xmls, when in ((REAL_1001, datetime(2026, 10, 1, 21, 48, 52, tzinfo=SERVER_TZ)), (REAL_1002, datetime(2026, 10, 2, 21, 49, 1, tzinfo=SERVER_TZ))):
             e_, v_, at_ = run_ev(xmls, when); shutdown._say_if_moment_passed(e_, at_ + timedelta(minutes=5), shutdown.decide(e_, at_ + timedelta(minutes=5)))
             c_res.append((v_.code, f"{when:%H:%M}" in v_.reason and "被取消了" in v_.reason, "Administrator" in v_.reason or "键鼠" in v_.reason,
-                          [(t, b) for t, b, _ in e_.sent] == [(texts.SHUTDOWN_CANCELLED, f"关机被取消（{v_.reason.split('，')[1][:5]}）")], cancels(e_)))
+                          e_.sent == [(texts.SHUTDOWN_CANCELLED, f"关机被取消（{v_.reason.split('，')[1][:5]}）", False)], cancels(e_)))
         iss = datetime(2026, 10, 1, 21, 48, 52, tzinfo=SERVER_TZ)
         nd_codes = [run_ev(x, iss)[1].code for x in ([ev1074("2026-10-01T13:55:00Z")] + REAL_1001, [ev1074("2026-10-01T13:48:52Z")], None)]
         check("1075 real fixtures, window, not-down, cancel_event",

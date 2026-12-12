@@ -1051,12 +1051,22 @@ def _say_if_moment_passed(eng, now: datetime, v) -> None:
     # one fault, one push: one per power-off command
     if getattr(eng, "_cancel_noted", None) == at:
         return
-    log.info("关机被取消，进群：%s（%s）", v.say, v.reason)
-    try:
-        errs = eng.notifier.send(texts.SHUTDOWN_CANCELLED, v.say, alert=True)
-    except Exception:
-        log.info("「关机被取消」这条没推出去，下轮再试", exc_info=True)
-        return
+    if v.code == "cancelled":
+        # 12-12 22:59 用户铁令：系统事件 1075 人工取消关机不是报警（朋友/本人用电脑取消），
+        # 仅走 send_group 发企微群 1 句通报，不记 alarm、不抄 COS、不推 Mac 建账本、不唤醒 AI。
+        log.info("人工取消关机（1075），仅进群通报（不算报警）：%s（%s）", v.say, v.reason)
+        try:
+            errs = eng.notifier.send_group(texts.SHUTDOWN_CANCELLED, v.say)
+        except Exception:
+            log.info("「关机被取消」这条没推出去，下轮再试", exc_info=True)
+            return
+    else:
+        log.info("关机未下去，进群报警：%s（%s）", v.say, v.reason)
+        try:
+            errs = eng.notifier.send(texts.SHUTDOWN_CANCELLED, v.say, alert=True)
+        except Exception:
+            log.info("「关机被取消」这条没推出去，下轮再试", exc_info=True)
+            return
     if errs:
         log.error("「关机被取消」推送失败，下轮再试：%s", "；".join(map(str, errs)))
         return

@@ -176,7 +176,7 @@ def _part_shutdown_233_and_go_cut():
             return ["wecom timeout"]
         return []
 
-    ceng2.notifier = types.SimpleNamespace(send=lambda title, body, **_k: _send_group(title, body))
+    ceng2.notifier = types.SimpleNamespace(send_group=lambda title, body, **_k: _send_group(title, body))
     ceng2._shutdown_issued_at = now - timedelta(minutes=12)
     verdict_1075 = shutdown.Verdict(False, "cancelled", "1075", "关机被取消（22:40）")
     shutdown._say_if_moment_passed(ceng2, now, verdict_1075)
