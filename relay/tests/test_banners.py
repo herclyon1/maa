@@ -875,10 +875,20 @@ def _part_wuwa_live_and_calendar():
         _Line("全新武器", 490, 3555, 220, 60),
     ]
     p38_lines = [
-        _Line("全新角色", 459, 251, 281, 76), _Line("莉莉", 935, 665, 100, 55),
-        _Line("角色活动唤取预告", 320, 1635, 560, 75), _Line("第一期", 535, 1775, 130, 46),
-        _Line("盛放于昨日梦土的花朵", 75, 2527, 331, 49), _Line("符文闪烁之刻", 520, 2530, 165, 41),
-        _Line("第二期", 535, 2646, 130, 45), _Line("牵翎祈万声", 170, 3406, 140, 35),
+        _Line("全新角色", 413, 201, 254, 112), _Line("莉莉", 839, 594, 85, 55),
+        _Line("角色活动唤取预告", 291, 1473, 497, 57), _Line("“·第一期艹", 410, 1597, 260, 33),
+        _Line("盛放于昨日梦土的花朵", 102, 2282, 230, 22), _Line("符文烁醒之刻", 474, 2282, 137, 22), _Line("倦客不知身近远", 785, 2282, 162, 22),
+        _Line("“第二期艹", 410, 2381, 260, 33), _Line("牵翎祈万声", 160, 3066, 114, 22), _Line("全新武器", 417, 3310, 246, 57),
+    ]
+    # 实机 Windows.Media.Ocr 真实样本：含装饰笔触误识「二、」「4刀」「4丿」与「顸告」错字
+    p40_winocr = [
+        _Line("4刀", 308, 166, 49, 33), _Line("全新角色", 446, 193, 189, 45), _Line("二、", 624, 289, 40, 25),
+        _Line("安娜", 275, 1228, 46, 22), _Line("露希尔", 747, 1228, 70, 22),
+        _Line("4，0丿角色活动唤取顸告", 201, 1344, 531, 143), _Line("第一阶段", 474, 1622, 130, 56),
+        _Line("飞星自春天启航", 454, 2256, 170, 56), _Line("沉溺猩红夜色", 137, 2259, 146, 51),
+        _Line("第二阶段", 474, 2379, 130, 56), _Line("纵使星光于无穷远", 771, 2254, 194, 62),
+        _Line("沙与泪的晨曲", 140, 3031, 141, 22), _Line("4丿", 308, 3177, 76, 41),
+        _Line("仙风玉影水天清", 456, 3031, 167, 22), _Line("全新武器", 446, 3204, 189, 45), _Line("予明日以谎言", 798, 3031, 142, 22),
     ]
     cat40 = {"code": 200, "data": {"results": {"records": [
         {"name": "安娜", "content": {"showTeaserIcon": True, "showTeaserIconNum": 2, "teaserDateRange": ["2026-12-01 00:00:00", "2026-12-30 00:00:00"]}},
@@ -895,15 +905,19 @@ def _part_wuwa_live_and_calendar():
     notes40_noimg, tr40_noimg = {}, Trace.new()
     with patched(_b, _json=js40, _text=lambda u, *a, **k: "[]" if u == _b._WW_SITE_ARTICLES else offline(u), parse_wuwa=lambda h, f: []):
         _, nxt40_noimg = _b._wuwa(now40, notes=notes40_noimg, trace=tr40_noimg, read_image=None, kuro_get=kuro40)
-    check("wuwa_version_preview + poster OCR (4.0/3.8 + guards + Dec->Jan + _wuwa/render/notice_item)",
+    check("wuwa_version_preview + poster OCR (4.0/3.8 + winocr noise + guards + Dec->Jan + _wuwa/render/notice_item)",
           (p40[:2] if p40 else None, p_same, p_past, p_ny[:2] if p_ny else None,
            _b.parse_wuwa_preview_poster(p40_lines, teased=["安娜", "露希尔"]),
+           _b.parse_wuwa_preview_poster(p40_winocr, teased=["安娜", "露希尔"]),
+           _b.parse_wuwa_preview_poster(p40_winocr, teased=None),
            _b.parse_wuwa_preview_poster(p38_lines, teased=["莉莉"]),
            nxt40, tr40.withheld,
            "· 下期：沉溺猩红夜色 · 安娜 · 12-22 开始（官方 4.0 版本前瞻 · 第二期：沙与泪的晨曲 · 露希尔）" in out40,
            ni40["pool"] if ni40 else "", ni40["up"] if ni40 else [], ni40["start_has_clock"] if ni40 else True,
            nxt40_noimg),
           (("4.0", D(2026, 12, 22)), None, None, ("4.1", D(2027, 1, 15)),
+           [("安娜", "沉溺猩红夜色"), ("露希尔", "沙与泪的晨曲")],
+           [("安娜", "沉溺猩红夜色"), ("露希尔", "沙与泪的晨曲")],
            [("安娜", "沉溺猩红夜色"), ("露希尔", "沙与泪的晨曲")],
            [("莉莉", "盛放于昨日梦土的花朵")],
            (D(2026, 12, 22), "安娜「沉溺猩红夜色」"), [], True,

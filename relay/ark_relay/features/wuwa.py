@@ -315,9 +315,10 @@ _CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
 
 
 def _clean_preview_label(text: str, *, allow_one: bool = False) -> str:
-    s = re.sub(r"[\s·・•‧\-\u3000]+", lambda m: "·" if "·" in m.group(0) or "・" in m.group(0) else "", str(text or "")).strip("·")
-    cjk = len(_CJK_CHAR.findall(s))
-    if cjk < (1 if allow_one else 2) or cjk * 2 < len(s) or len(s) > 16:
+    s = re.sub(r"[\s·・•‧\-\u3000]+", lambda m: "·" if any(c in m.group(0) for c in "·・•‧") else "", str(text or ""))
+    s = s.strip("·、，。！？：；“”‘’\"'()（）[]【】<>《》/\\|_+=~`")
+    body = s.replace("·", "")
+    if not body or len(_CJK_CHAR.findall(body)) != len(body) or len(body) < (1 if allow_one else 2) or len(s) > 16:
         return ""
     return _one_dot(s)
 
@@ -342,7 +343,7 @@ def _merge_card_lines(lines: list) -> list:
 
 def parse_wuwa_preview_poster(lines: list, teased: "list[str] | tuple[str, ...] | None" = None) -> "list[tuple[str, str]]":
     """从库街区官方「版本前瞻」长图 OCR 提取 [(新五星角色名, 卡池名)]（按第一/第二阶段顺序）。
-    每阶段最左侧卡片为新角色首发池，其余为复刻池；有预告角标列表时对单字 OCR 误识自动纠偏（如 驚希尔→露希尔）。
+    每阶段最左侧卡片为新角色首发池，其余为复刻池；有预告角标列表时优先精确/纠偏匹配并屏蔽立绘区装饰误识（如 二、/4刀）。
     """
     cards = _merge_card_lines(lines or [])
     y_new = next((y for _, y, _, _, t in cards if "全新角色" in t), None)
@@ -358,20 +359,23 @@ def parse_wuwa_preview_poster(lines: list, teased: "list[str] | tuple[str, ...] 
     y_end = next((y for _, y, _, _, t in cards if y > (y_p2 or y_p1) and _WW_PREV_STOP.search(t)), 10**9)
 
     teased_clean = [_one_dot(str(x).strip()) for x in (teased or ()) if str(x or "").strip()]
-    new_chars: list[str] = []
+    allow_one = any(len(t) == 1 for t in teased_clean)
+    matched, fallback = [], []
     for _, _, _, _, raw in sorted((c for c in cards if y_new < c[1] < y_gacha), key=lambda c: (c[1] // 120, c[0])):
-        nm = _clean_preview_label(raw, allow_one=bool(teased_clean))
+        nm = _clean_preview_label(raw, allow_one=allow_one)
         if not nm:
             continue
         if teased_clean:
             hit = next((t for t in teased_clean if t == nm), None) or next(
-                (t for t in teased_clean if len(t) >= 2 and (_fuzzy_name_in(t, nm, 1) or _fuzzy_name_in(nm, t, 1))), None)
+                (t for t in teased_clean if len(t) >= 2 and abs(len(t) - len(nm)) <= 1
+                 and (_fuzzy_name_in(t, nm, 1) or _fuzzy_name_in(nm, t, 1))), None)
             if hit:
-                nm = hit
-            elif len(nm) == 1:
+                if hit not in matched:
+                    matched.append(hit)
                 continue
-        if nm not in new_chars:
-            new_chars.append(nm)
+        if len(nm) >= 2 and nm not in fallback:
+            fallback.append(nm)
+    new_chars = matched or fallback
     if not new_chars:
         return []
 
