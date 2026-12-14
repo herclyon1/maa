@@ -1329,6 +1329,50 @@ def _part_gameupdate_endfield_and_boot():
         [("unknown", "unknown", True), ("broken", "broken", True), ("", "", True)], (False, True),
         (True, [], [True], [[]]), (True, [], []), (False, True, True, []), [1500.0, 2400.0], [900.0], ["终末地：15 分钟内没等到下载完"]))
 
+    # 6. heal_essence_scaling_race (#265): exact buggy shape patched atomically, idempotent, safe on upstream fix / DirectHit target / unreadable
+    es_root = tmpdir("es-race-")
+    es_nodes = es_root / "resource" / "pipeline" / "nodes.json"
+    buggy_doc = {
+        "AutoEssenceChooseScalingPre": {"next": ["AutoEssenceChooseScaling1", "AutoEssenceAfterChooseScaling"], "pre_wait_freezes": 1000},
+        "AutoEssenceChooseScaling1": {"recognition": {"type": "TemplateMatch", "param": {"template": "x1.png"}}, "action": {"type": "Click"}},
+        "AutoEssenceAfterChooseScaling": {"next": ["[JumpBack]AutoEssenceChooseOverrideOff", "[JumpBack]AutoEssenceChooseOverrideOn", "AutoEssenceConfirmObtain"]},
+        "AutoEssenceChooseOverrideOff": {"recognition": {"type": "And", "param": {"all_of": ["A"]}}, "action": {"type": "Click"}},
+        "AutoEssenceChooseOverrideOn": {"recognition": {"type": "And", "param": {"all_of": ["B"]}}, "action": {"type": "Click"}},
+        "AutoEssenceConfirmObtain": {"recognition": {"type": "TemplateMatch", "param": {"template": "ok.png"}}, "action": {"type": "Click"}},
+        "OtherNode": {"desc": "untouched"},
+    }
+    _write_files(es_root, {"resource/pipeline/nodes.json": json.dumps(buggy_doc, ensure_ascii=False, indent=4)})
+    h1_ok, h1_note = gu.heal_essence_scaling_race(es_root)
+    after_doc = json.loads(es_nodes.read_text(encoding="utf-8"))
+    mt_after = es_nodes.stat().st_mtime_ns
+    h2_ok, h2_note = gu.heal_essence_scaling_race(es_root)
+    mt_second = es_nodes.stat().st_mtime_ns
+    # 上游若给 AutoEssenceAfterChooseScaling 补了 recognition 或目标节点缺少 recognition，一律不动
+    up_fixed = copy.deepcopy(buggy_doc)
+    up_fixed["AutoEssenceAfterChooseScaling"]["recognition"] = {"type": "OCR", "param": {"expected": ["确认"]}}
+    es_nodes.write_text(json.dumps(up_fixed), encoding="utf-8")
+    h_up = gu.heal_essence_scaling_race(es_root)[0]
+    bad_tgt = copy.deepcopy(buggy_doc)
+    bad_tgt["AutoEssenceChooseOverrideOff"].pop("recognition")
+    es_nodes.write_text(json.dumps(bad_tgt), encoding="utf-8")
+    h_bad = gu.heal_essence_scaling_race(es_root)[0]
+    es_nodes.write_text("{broken json", encoding="utf-8")
+    h_corrupt = gu.heal_essence_scaling_race(es_root)[0]
+    check("heal_essence_scaling_race patch/idempotent/guards", (
+        h1_ok, bool(h1_note), texts.plain(h1_note),
+        after_doc["AutoEssenceChooseScalingPre"]["next"],
+        after_doc["AutoEssenceChooseScalingPre"]["pre_wait_freezes"],
+        after_doc["OtherNode"],
+        h2_ok, h2_note, mt_after == mt_second,
+        h_up, h_bad, h_corrupt, gu.heal_essence_scaling_race(None)[0],
+    ), (
+        True, True, [],
+        ["AutoEssenceChooseScaling1", "[JumpBack]AutoEssenceChooseOverrideOff", "[JumpBack]AutoEssenceChooseOverrideOn", "AutoEssenceConfirmObtain"],
+        1000, {"desc": "untouched"},
+        False, "", True,
+        False, False, False, False,
+    ))
+
 
 # ------------------------------------------------------------ 5. gameupdate: open wait, midnight & skip restoration
 

@@ -771,6 +771,13 @@ def _prepare_maaend(eng, rec, ent: dict, now: datetime) -> tuple[bool, dict]:
     (False, ent marked gave_up) when the master cannot be found, or an earlier
     temporary change to it cannot be put back."""
     cfg = eng.cfg
+    try:
+        from ark_relay.features import gameupdate as _gu_mk  # noqa: PLC0415
+        healed, h_note = _gu_mk.heal_essence_scaling_race(getattr(cfg, "maaend_dir", None))
+        if healed:
+            log.info("补跑：%s", h_note)
+    except Exception:
+        log.debug("补跑前核对终末地基质选倍数抢跑出错", exc_info=True)
     if _master_file(cfg) is None:
         ent.update(result=GAVE_UP, tasks=[WHOLE_MAAEND], note="找不到终末地的母本")
         return False, ent

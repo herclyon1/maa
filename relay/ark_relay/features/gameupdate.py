@@ -16,7 +16,7 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from ark_relay.core import texts
-from ark_relay.core.config import SERVER_TZ
+from ark_relay.core.config import SERVER_TZ, atomic_write_text
 from ark_relay.core.desktop import Desktop, acquire_desktop_lock, kill
 from ark_relay.core.ledger import manual_stop
 from ark_relay.features.needtable import open_domestic_url
@@ -129,6 +129,65 @@ def spmed_check(cfg) -> str:
     # relay WARNING to the group as well.
     log.info("开机：应急理智加强剂那段认不出（%s），报群", shape)
     return shape
+
+
+_ESSENCE_SCALING_PRE = "AutoEssenceChooseScalingPre"
+_ESSENCE_SCALING_1 = "AutoEssenceChooseScaling1"
+_ESSENCE_AFTER_SCALING = "AutoEssenceAfterChooseScaling"
+_ESSENCE_CONFIRM = "AutoEssenceConfirmObtain"
+_NODE_PREFIX_RE = re.compile(r"^(?:\[(?:JumpBack|Anchor)\])+")
+
+
+def _has_recognition(node: object) -> bool:
+    """节点是否带有非空识别条件（区别于无 recognition 的 DirectHit 节点）。"""
+    return isinstance(node, dict) and isinstance(node.get("recognition"), dict) and bool(node["recognition"])
+
+
+def heal_essence_scaling_race(maaend_dir) -> tuple[bool, str]:
+    """修补 MaaEnd `resource/pipeline/nodes.json` 中基质选倍数抢跑缺陷（#265）。
+
+    上游 `AutoEssenceChooseScalingPre` 的 `next` 含无条件 `DirectHit` 节点
+    `AutoEssenceAfterChooseScaling`：点完「领取奖励」后若「选择领取方式」弹窗渲染超过
+    1 秒冻结等待，首帧未见单倍按钮便立刻落入后置节点，卡在「未选择」直到 20 秒超时。
+    仅当结构与该缺陷严格一致且展开目标全部带真实识别条件时，原地展开 `next` 并回读核对；
+    已修补、上游已修复或结构不符时零改动。
+    """
+    if not maaend_dir:
+        return False, ""
+    f = Path(maaend_dir) / "resource" / "pipeline" / "nodes.json"
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, ""
+    if not isinstance(doc, dict):
+        return False, ""
+    pre, after = doc.get(_ESSENCE_SCALING_PRE), doc.get(_ESSENCE_AFTER_SCALING)
+    if not isinstance(pre, dict) or not isinstance(after, dict):
+        return False, ""
+    if pre.get("next") != [_ESSENCE_SCALING_1, _ESSENCE_AFTER_SCALING]:
+        return False, ""
+    if _has_recognition(after):
+        return False, ""
+    after_next = after.get("next")
+    if (not isinstance(after_next, list) or not after_next
+            or not all(isinstance(x, str) and x for x in after_next)
+            or _ESSENCE_CONFIRM not in after_next):
+        return False, ""
+    # 展开后的每个后续节点都必须带真实识别条件，避免引入新的无条件跳过。
+    for item in after_next:
+        target = _NODE_PREFIX_RE.sub("", item)
+        if not _has_recognition(doc.get(target)):
+            return False, ""
+    new_next = [_ESSENCE_SCALING_1, *after_next]
+    pre["next"] = new_next
+    try:
+        atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=4))
+        back = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, ""
+    if (back.get(_ESSENCE_SCALING_PRE) or {}).get("next") != new_next:
+        return False, ""
+    return True, "终末地基质选倍数抢跑已修补（去掉选倍数前的无条件跳过，等领奖界面出来再选）"
 
 
 # Public names of gameupdate_games and gameupdate_maaend are re-exported; the
@@ -1377,4 +1436,4 @@ def _store(state_dir):
     return StateStore(state_dir)
 
 
-__all__ = ['READY_WORDS', 'SPMED_NODE', 'SPMED_NODES', 'SPMED_NODE_V232', 'boot_check', 'clear_pending', 'endfield_paths', 'in_maintenance', 'last_run_ok', 'log', 'mark_pending', 'mark_run', 'needs_rerun', 'off', 'pending', 'rerun_verdict', 'restore_queue_skips_new_day', 'restore_skips', 'run_deferred', 'save_windows', 'should_run', 'skips', 'spmed_check', 'spmed_shape', 'stopped_today', 'update_endfield', 'windows']
+__all__ = ['READY_WORDS', 'SPMED_NODE', 'SPMED_NODES', 'SPMED_NODE_V232', 'boot_check', 'clear_pending', 'endfield_paths', 'heal_essence_scaling_race', 'in_maintenance', 'last_run_ok', 'log', 'mark_pending', 'mark_run', 'needs_rerun', 'off', 'pending', 'rerun_verdict', 'restore_queue_skips_new_day', 'restore_skips', 'run_deferred', 'save_windows', 'should_run', 'skips', 'spmed_check', 'spmed_shape', 'stopped_today', 'update_endfield', 'windows']

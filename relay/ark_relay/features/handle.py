@@ -760,6 +760,14 @@ def _restore_after_maaend(eng) -> None:
         # the same; restore does not tell whether it sent one, so this
         # line is not held back on a guess.
         log.warning("临时改过的终末地母本没能改回（%s）", err)
+    # MaaEnd 刚结束或刚自更新完新装了资源包时，趁空闲复查并修补基质选倍数抢跑。
+    try:
+        from ark_relay.features import gameupdate as _gu_es  # noqa: PLC0415
+        healed, h_note = _gu_es.heal_essence_scaling_race(getattr(eng.cfg, "maaend_dir", None))
+        if healed:
+            log.info("🔁 %s", h_note)
+    except Exception:
+        log.debug("核对终末地基质选倍数抢跑出错", exc_info=True)
 
 
 def _confirm_unreachable(eng, rec: RunRecord) -> None:
