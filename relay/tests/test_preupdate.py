@@ -1040,6 +1040,75 @@ def _part_gameupdate_endfield_and_boot():
         ("按「系统提示」的位置", [("Games", "确认")], [("Games", "确认"), ("Games", "pt:1069,606")]),
         (None, "1.7.2", ""), (0, False, True)))
 
+    # 1b. Hypergryph Launcher self-update precheck, modal click (UIA/OCR/anchor), boot_check & handle recovery (#263)
+    (ef_dir / "1.6.0").mkdir()
+    k_lu, s_lu = [], []
+    with patched(gu, kill=lambda *n: k_lu.extend(n) or True, _spawn=lambda e, cwd=None: s_lu.append(e) or True):
+        # Game version matches (1.7.2 == 1.7.2), but Launcher 1.6.0 -> 1.7.3 MUST trigger self-update (no Endfield.exe warmup!)
+        pr_lu, pr_lu_both = [], []
+        d_lu = FakeDesk([
+            Screen([Line("系统提示", 929, 416, 64, 16), Line("检测到启动器版本更新，请您前往更新", 748, 485, 220, 16)]),
+            Screen([], focus_missing=True),
+            Screen([Line("开始游戏", 1380, 790, 90, 20)]),
+        ], uia_ok=False, ocr_fail=("更新",))
+        o_lu = gu.update_endfield(
+            d_lu, gexe, lexe, poll_s=0, problems=pr_lu, sleep=nosleep,
+            fetch_latest=lambda: "1.7.2", fetch_launcher_latest=lambda: "1.7.3",
+        )
+        # Launcher self-update followed by a game update on the same run
+        d_lu_both = FakeDesk([
+            Screen([Line("系统提示", 929, 416, 64, 16), Line("检测到启动器版本更新，请您前往更新", 748, 485, 220, 16)]),
+            Screen([Line("更新游戏", 1380, 790, 90, 20)]),
+            Screen([Line("开始游戏", 1380, 790, 90, 20)]),
+            Screen([Line("点击任意位置继续", 500, 800, 200, 30)]),
+        ], uia_ok=True)
+        o_lu_both = gu.update_endfield(
+            d_lu_both, gexe, lexe, poll_s=0, problems=pr_lu_both, sleep=nosleep,
+            fetch_latest=lambda: "1.7.2", fetch_launcher_latest=lambda: "1.7.3",
+        )
+        # boot_check with budget>=180 self-updates launcher right at boot; budget<180 registers pending
+        st_lu = tmpdir("lu-boot-")
+        cfg_lu = types.SimpleNamespace(state_dir=st_lu, automas_dir=None, maaend_dir=ef_dir)
+        d_boot_lu = FakeDesk([
+            Screen([Line("系统提示", 929, 416, 64, 16), Line("检测到启动器版本更新，请您前往更新", 748, 485, 220, 16)]),
+            Screen([Line("开始游戏", 1380, 790, 90, 20)]),
+        ], uia_ok=True)
+        with patched(gu, endfield_paths=lambda _m: (gexe, lexe), fetch_endfield_latest_version=lambda: "1.7.2"):
+            n_blu, p_blu = gu.boot_check(
+                cfg_lu, budget_s=600, now=T(14, 8, 47), maint_sources={}, hint=lambda _: "",
+                launcher_check=lambda _: (True, "1.6.0", "1.7.3"), desk=d_boot_lu, sleep=nosleep,
+            )
+            pend_after_ok = gu.pending(st_lu)
+            n_blu_low, p_blu_low = gu.boot_check(
+                cfg_lu, budget_s=60, now=T(14, 8, 59), maint_sources={}, hint=lambda _: "",
+                launcher_check=lambda _: (True, "1.6.0", "1.7.3"), sleep=nosleep,
+            )
+            pend_after_low = gu.pending(st_lu)
+    from ark_relay.core.config import RunRecord
+    from ark_relay.features import handle as _h
+    eng_lu = types.SimpleNamespace(cfg=types.SimpleNamespace(state_dir=st_lu, maaend_dir=ef_dir))
+    r_lf_outdated = RunRecord("2026-12-14/endfield/MaaEnd-06-32-38", "MaaEnd", "endfield", T(14, 10, 32), T(14, 10, 33), False, ["游戏启动失败"], {})
+    r_lf_fresh = RunRecord("2026-12-14/endfield/MaaEnd-06-35-00", "MaaEnd", "endfield", T(14, 10, 35), T(14, 10, 36), False, ["游戏启动失败"], {})
+    with patched(gu, endfield_paths=lambda _m: (gexe, lexe), in_maintenance=lambda *_a: ""), \
+         patched(_h.efstatus, update_hint=lambda *_a, **_kw: ""):
+        with patched(gu, endfield_launcher_needs_update=lambda _l: (True, "1.6.0", "1.7.3")):
+            _h._confirm_unreachable(eng_lu, r_lf_outdated)
+        with patched(gu, endfield_launcher_needs_update=lambda _l: (False, "1.7.3", "1.7.3")):
+            _h._confirm_unreachable(eng_lu, r_lf_fresh)
+    check("Hypergryph Launcher self-update precheck / modal / boot / handle (#263)", (
+        gu.read_endfield_launcher_version(lexe),
+        gu.fetch_endfield_launcher_latest(get=lambda _u: '{"action":1,"version":"1.7.3"}'),
+        gu.endfield_needs_update(gexe, lexe, fetch_latest=lambda: "1.7.2", fetch_launcher_latest=lambda: "1.7.3"),
+        (o_lu, pr_lu, ("Games", "pt:1069,606") in d_lu.ocr_clicks, "Endfield.exe" in k_lu),
+        (o_lu_both, pr_lu_both, d_lu_both.uia_clicks),
+        (len(n_blu), p_blu, pend_after_ok, "终末地" in pend_after_low, p_blu_low),
+        (bool(r_lf_outdated.raw.get("maaend_unreachable")), "1.6.0" in str(r_lf_outdated.raw.get("maaend_unreachable_why")), bool(r_lf_fresh.raw.get("maaend_unreachable"))),
+    ), ("1.6.0", "1.7.3", (True, "启动器 1.6.0", "启动器 1.7.3"),
+        ("终末地 鹰角启动器已自更新", [], True, True),
+        ("终末地 客户端已通过启动器更新", [], [("Games", "更新"), ("Games", "更新游戏"), ("Games", "开始游戏")]),
+        (1, [], {}, True, []),
+        (True, True, False)))
+
     # 2. Pending CRUD, boot_check, run_deferred policy (Endfield, gameupdate_off, WuWa)
     st, cfg, _ = _endfield_cfg()
     now, dispatched = datetime(2026, 9, 2, 8, 46), []

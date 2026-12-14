@@ -776,7 +776,15 @@ def _confirm_unreachable(eng, rec: RunRecord) -> None:
     """
     raw = rec.raw   # RunRecord.raw defaults to a dict
     shape = raw.pop("maaend_unreachable", None) or raw.get("maaend_unreachable_shape")
-    if rec.script != "MaaEnd" or rec.ok or not shape:
+    launch_failed = (
+        not shape
+        and not raw.get("tasks_done")
+        and (
+            any("游戏启动失败" in str(t) for t in (rec.failed_tasks or ()))
+            or "游戏启动失败" in str(raw.get("result") or "")
+        )
+    )
+    if rec.script != "MaaEnd" or rec.ok or not (shape or launch_failed):
         return
     if raw.get("maaend_update_restart"):
         # Every task failing at once is what MaaEnd restarting into its new build
@@ -788,7 +796,8 @@ def _confirm_unreachable(eng, rec: RunRecord) -> None:
         log.info("MaaEnd %s 每个任务秒败，是装新版 %s 后自己重启造成的，不按没进游戏算",
                  rec.run_id, raw["maaend_update_restart"])
         return
-    raw["maaend_unreachable_shape"] = True
+    if shape:
+        raw["maaend_unreachable_shape"] = True
     why = ""
     unread = False
     try:
@@ -803,13 +812,23 @@ def _confirm_unreachable(eng, rec: RunRecord) -> None:
         except Exception:  # the alarm says the notice was not read
             log.info("终末地更新公告没读到，%s 按普通失败处理", rec.run_id, exc_info=True)
             unread = True
-    if unread and not why:
+    if not why and launch_failed:
+        try:
+            from ark_relay.features import gameupdate  # noqa: PLC0415
+            _, ef_launcher = gameupdate.endfield_paths(getattr(eng.cfg, "maaend_dir", None))
+            l_needs, l_local, l_remote = gameupdate.endfield_launcher_needs_update(ef_launcher)
+            if l_needs is True:
+                why = f"鹰角启动器待更新（本机 {l_local} → 官方 {l_remote}）"
+        except Exception:  # noqa: BLE001
+            log.info("查不了鹰角启动器版本，%s 按普通失败处理", rec.run_id, exc_info=True)
+    if unread and not why and shape:
         raw["maaend_unreachable_unread"] = True
     if why:
+        raw["maaend_unreachable_shape"] = True
         raw["maaend_unreachable"] = True
         raw["maaend_unreachable_why"] = why
-        log.info("⏸ MaaEnd %s 每个任务秒败、零完成，且有官方依据（%s）：按进不了游戏处理", rec.run_id, why)
-    else:
+        log.info("⏸ MaaEnd %s 没能进游戏，且有官方依据（%s）：按客户端待更新处理", rec.run_id, why)
+    elif shape:
         log.info("❌ MaaEnd %s 每个任务秒败、零完成，像没进游戏，但没有官方维护或更新公告："
                  "按普通失败处理（报警、补跑）", rec.run_id)
 
