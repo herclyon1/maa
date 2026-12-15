@@ -1346,6 +1346,11 @@ def update_endfield(desk: Desktop, game: Path, launcher: Path, *,
     if needs is True:
         log.info("游戏更新：终末地官方版本预检发现新版本（本机 %s → 官方 %s），拉起启动器更新",
                  local_ver, remote_ver)
+    target_lver = (
+        remote_ver.removeprefix("启动器 ").strip()
+        if needs is True and local_ver.startswith("启动器 ") and remote_ver.startswith("启动器 ")
+        else ""
+    )
     kill("Endfield.exe")
     if not _spawn(launcher):
         _note(problems, "终末地：启动器没能在桌面会话里起来")
@@ -1359,6 +1364,30 @@ def update_endfield(desk: Desktop, game: Path, launcher: Path, *,
         where = "没找到启动器窗口（Games）" if bool(getattr(scr, "focus_missing", False)) else f"启动器画面没读成（{why}）"
         _note(problems, f"终末地：{where}，画面读不到，没判断是否要更新，启动器没关（截图 {scr.shot}）")
         return ""
+    # 鹰角启动器静默后台自更新（如 1.7.3→1.7.4）：无弹窗，Updater.exe 后台下载解压新版并停在「开始游戏」；
+    # 若此时新版目录已在磁盘就绪（或静候片刻内就绪），直接关旧版 Games.exe 即完成切换，绝不误报未更新或半路强杀下载。
+    if target_lver and scr.has("开始游戏"):
+        cur_lver = read_endfield_launcher_version(launcher)
+        if cur_lver != target_lver:
+            wait_cap = min(120.0, max(0.0, budget_s))
+            step_s = min(10.0, poll_s) if poll_s > 0 else 0.0
+            waited = 0.0
+            while waited < wait_cap and cur_lver != target_lver:
+                sleep(step_s)
+                waited += step_s if step_s > 0 else 10.0
+                cur_lver = read_endfield_launcher_version(launcher)
+                if cur_lver == target_lver:
+                    sleep(3)
+                    break
+                next_scr = _read_quiet(desk, "Games")
+                if not _unread(next_scr) and (_is_launcher_update_dialog(next_scr) or next_scr.has("更新游戏")):
+                    scr = next_scr
+                    break
+        if cur_lver == target_lver:
+            log.info("游戏更新：鹰角启动器已在后台静默完成自更新（%s → %s），关闭旧版启动器使其下次生效",
+                     local_ver, cur_lver)
+            kill("Games.exe")
+            return "终末地 鹰角启动器已自更新"
     busy = next((w for w in _EF_BUSY if scr.has(w)), "")
     confirms = 0
     launcher_upd = False

@@ -265,7 +265,11 @@ def _winrt_ocr_lines(path: Path) -> list[dict]:
     return asyncio.run(_winrt_ocr_lines_async(path))
 
 
-_CONTRAST_LUT = [min(255, max(0, int(v * 3.0 - 255))) for v in range(256)]
+# 聚焦窗口增强 OCR 长边上限：实测 Windows.Media.Ocr（zh-Hans-CN）在 1920x1080 下把 1312x754 的鹰角启动器
+# 盲目放大 2x 到 2624x1508 会静默丢失右侧「开始游戏」黄底黑字按钮；将增强长边封顶 1640px（1312→1640 约 1.25x，
+# 小窗 ≤820px 仍保持 2x）并只保留亮底区域（黄/白按钮与弹窗）的原始抗锯齿灰度、暗背景置纯白，实测 186ms 稳定全中。
+_OCR_ENHANCE_MAX_DIM = 1640.0
+_BRIGHT_SURFACE_LUT = [255 if v >= 180 else 0 for v in range(256)]
 
 
 def _focus_window(focus: str) -> "tuple[bool, tuple[int, int, int, int] | None, str]":
@@ -326,22 +330,36 @@ def _in_win(entry: dict, win: "tuple[int, int, int, int] | None") -> bool:
 
 def _ocr_window_2x(shot_path: Path, win: "tuple[int, int, int, int] | None",
                    ocr_fn=None) -> list[dict]:
-    """第二遍识别：裁出聚焦窗口做灰度高对比（黄底变白、黑字清晰）+ 2 倍放大后再 OCR，坐标映回屏幕。"""
+    """第二遍识别：裁出聚焦窗口，分离亮底按钮/弹窗（暗背景置纯白、保黑字抗锯齿）并按上限缩放后 OCR，坐标映回屏幕。"""
     if not win or win[2] <= win[0] or win[3] <= win[1]:
         return []
-    from PIL import Image  # noqa: PLC0415
+    from PIL import Image, ImageFilter  # noqa: PLC0415
     ocr = ocr_fn or _winrt_ocr_lines
     out_path = shot_path.with_name(shot_path.stem + "-x2.png")
     with Image.open(shot_path) as src:
         box = (max(0, win[0]), max(0, win[1]), min(src.width, win[2]), min(src.height, win[3]))
         if box[2] <= box[0] or box[3] <= box[1]:
             return []
-        crop = src.crop(box).convert("L").point(_CONTRAST_LUT)
-        crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.BICUBIC).save(out_path, "PNG")
+        gray = src.crop(box).convert("L")
+        bright = gray.point(_BRIGHT_SURFACE_LUT)
+        if gray.width >= 64 and gray.height >= 64:
+            mask = (bright.resize((max(1, gray.width // 4), max(1, gray.height // 4)), Image.Resampling.NEAREST)
+                    .filter(ImageFilter.MaxFilter(7))
+                    .resize(gray.size, Image.Resampling.NEAREST))
+        else:
+            mask = bright.filter(ImageFilter.MaxFilter(9))
+        isolated = Image.composite(gray, Image.new("L", gray.size, 255), mask)
+        scale = max(1.0, min(2.0, _OCR_ENHANCE_MAX_DIM / max(isolated.width, isolated.height)))
+        if scale > 1.0:
+            isolated = isolated.resize(
+                (max(1, round(isolated.width * scale)), max(1, round(isolated.height * scale))),
+                Image.Resampling.BICUBIC,
+            )
+        isolated.save(out_path, "PNG")
     return [
         {"text": str(ln.get("text") or ""),
-         "x": int(box[0] + int(ln.get("x") or 0) / 2), "y": int(box[1] + int(ln.get("y") or 0) / 2),
-         "w": int(int(ln.get("w") or 0) / 2), "h": int(int(ln.get("h") or 0) / 2)}
+         "x": int(box[0] + int(ln.get("x") or 0) / scale), "y": int(box[1] + int(ln.get("y") or 0) / scale),
+         "w": int(int(ln.get("w") or 0) / scale), "h": int(int(ln.get("h") or 0) / scale)}
         for ln in ocr(out_path)
     ]
 

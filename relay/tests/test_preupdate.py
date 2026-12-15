@@ -1109,6 +1109,45 @@ def _part_gameupdate_endfield_and_boot():
         (1, [], {}, True, []),
         (True, True, False)))
 
+    # 1c. Hypergryph Launcher silent background self-update (#266: 1.7.3 -> 1.7.4 installs silently with no modal popup,
+    # staying on 「开始游戏」 while creating 1.7.4/ on disk).
+    ef_s = _write_files(tmpdir("lu-silent-"), {
+        "games/Endfield Game/Endfield.exe": b"", "Launcher.exe": b"",
+        "games/Endfield Game/config.ini": "[General]\ngame_version=1.7.2\n",
+    })
+    (ef_s / "1.7.3").mkdir()
+    gs_exe, ls_exe = ef_s / "games" / "Endfield Game" / "Endfield.exe", ef_s / "Launcher.exe"
+    ks_sil, sleeps_sil = [], []
+    def _spawn_sil(e, cwd=None):
+        (ef_s / "1.7.4").mkdir(exist_ok=True)
+        return True
+    with patched(gu, kill=lambda *n: ks_sil.extend(n) or True, _spawn=_spawn_sil):
+        pr_sil = []
+        d_sil = FakeDesk([Screen([Line("@开始游戏", 1324, 782, 115, 26)])])
+        o_sil = gu.update_endfield(
+            d_sil, gs_exe, ls_exe, poll_s=0, problems=pr_sil, sleep=lambda s: sleeps_sil.append(s),
+            fetch_latest=lambda: "1.7.2", fetch_launcher_latest=lambda: "1.7.4",
+        )
+    # Delayed silent install: 1.7.5/ appears only on the second silent poll
+    ks_del = []
+    poll_n = [0]
+    def _sleep_del(s):
+        poll_n[0] += 1
+        if poll_n[0] == 2:
+            (ef_s / "1.7.5").mkdir(exist_ok=True)
+    with patched(gu, kill=lambda *n: ks_del.extend(n) or True, _spawn=lambda e, cwd=None: True):
+        pr_del = []
+        d_del = FakeDesk([Screen([Line("开始游戏", 1324, 782, 115, 26)]),
+                          Screen([Line("开始游戏", 1324, 782, 115, 26)])])
+        o_del = gu.update_endfield(
+            d_del, gs_exe, ls_exe, poll_s=5, problems=pr_del, sleep=_sleep_del,
+            fetch_latest=lambda: "1.7.2", fetch_launcher_latest=lambda: "1.7.5",
+        )
+    check("Hypergryph Launcher silent background self-update (#266)", (
+        (o_sil, pr_sil, "Games.exe" in ks_sil),
+        (o_del, pr_del, "Games.exe" in ks_del),
+    ), (("终末地 鹰角启动器已自更新", [], True), ("终末地 鹰角启动器已自更新", [], True)))
+
     # 2. Pending CRUD, boot_check, run_deferred policy (Endfield, gameupdate_off, WuWa)
     st, cfg, _ = _endfield_cfg()
     now, dispatched = datetime(2026, 9, 2, 8, 46), []

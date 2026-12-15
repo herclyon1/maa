@@ -188,6 +188,24 @@ write the result JSON the way agent.ps1 does.
           (ok_res["ok"], clicked_pts, any("屏幕上没有「更新」" in x for x in ok_res["log"]),
            any("点了「确认」" in x for x in ok_res["log"])),
           (True, [(125, 112)], True, True))
+    # #266 回归：大窗（1312x754，鹰角启动器真实尺寸）增强 OCR 必须把长边封顶 <=1640（避免 2x 变 2624px 触发 WinRT 静默丢按钮），
+    # 暗背景置纯白且坐标按实际缩放比例精确映回屏幕。
+    big_shot = tmpdir() / "launcher-big.png"
+    big_im = Image.new("RGB", (1920, 1080), (12, 10, 18))
+    from PIL import ImageDraw
+    ImageDraw.Draw(big_im).rectangle((1308, 767, 1535, 822), fill=(255, 232, 0))
+    big_im.save(big_shot, "PNG")
+    seen_big = {}
+    def _ocr_big(p: Path):
+        with Image.open(p) as im:
+            seen_big["size"] = im.size
+            seen_big["dark_bg_pixel"] = im.getpixel((10, 10))
+        return [{"text": "开始游戏", "x": 1275, "y": 779, "w": 144, "h": 32}]
+    mapped_big = dk._ocr_window_2x(big_shot, (304, 159, 1616, 913), ocr_fn=_ocr_big)
+    check("大窗增强 OCR（#266）：长边封顶 1640px、暗背景置白、坐标按 1.25x 准确回映",
+          (seen_big.get("size"), seen_big.get("dark_bg_pixel"), mapped_big[0]["text"],
+           abs(mapped_big[0]["x"] - 1324) <= 2, abs(mapped_big[0]["y"] - 782) <= 2),
+          ((1640, 942), 255, "开始游戏", True, True))
     check("已彻底移除内嵌 AGENT_PS 与 OCR_HELPER_PY", (hasattr(dk, "AGENT_PS"), hasattr(dk, "OCR_HELPER_PY")), (False, False))
 
     print("\n[等待窗口时 warn_missing=False：照样返回 focus_missing 和 trace，但不刷 WARNING]")
