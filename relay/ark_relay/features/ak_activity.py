@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from ark_relay.core import config, plan, texts
+from ark_relay.core import config, texts
 from ark_relay.core.config import SERVER_TZ
 
 log = logging.getLogger("ark.ak_activity")
@@ -160,7 +160,13 @@ def _load_activity_json(automas_dir: Path | None, maa_dir: Path | None, cache_pa
                         *, warn_once: bool = False) -> Any:
     """`cache_path`, else MAA's `cache/gui/StageActivityV2.json` (MAA's folder from `maa_dir`
     or AUTO-MAS's MAA script); None when MAA's folder is unknown or unreadable."""
-    base = None if cache_path is not None else (maa_dir or plan.script_dir(automas_dir, "MAA"))
+    if cache_path is not None:
+        base = None
+    elif maa_dir:
+        base = maa_dir
+    else:
+        from ark_relay.core import plan  # noqa: PLC0415
+        base = plan.script_dir(automas_dir, "MAA")
     path = cache_path if cache_path is not None else (Path(base) / "cache" / "gui" / "StageActivityV2.json" if base else None)
     if path is None:
         return None
@@ -429,10 +435,10 @@ def _as_bj(dt: datetime | None) -> datetime:
 
 
 def is_open_or_opening_today(act: AkActivity, now: datetime) -> bool:
-    """True if `act` opens today or is currently running at `now` (Beijing clock)."""
+    """True if `act` opens tomorrow, opens today, or is currently running at `now` (Beijing clock)."""
     now_bj, start_bj = _as_bj(now), _as_bj(act.start)
     end_bj = _as_bj(act.end) if act.end is not None else start_bj + timedelta(days=DEFAULT_ACTIVITY_SPAN_DAYS)
-    return start_bj.date() <= now_bj.date() and now_bj < end_bj
+    return (start_bj.date() - now_bj.date()).days <= 1 and now_bj < end_bj
 
 
 def _recorded_ids(store) -> set[str]:
@@ -468,10 +474,12 @@ def mark_notified(store, act: AkActivity, now: datetime) -> None:
 def format_notice(act: AkActivity, now: datetime) -> tuple[str, str]:
     """Unified plain-Chinese (title, body) for both WeCom group and friend WeChat."""
     now_bj, start_bj = _as_bj(now), _as_bj(act.start)
+    day_diff = (start_bj.date() - now_bj.date()).days
     body = texts.ak_activity_open_body(
         act.name, act.kind, f"{start_bj:%m-%d %H:%M}（北京时间）",
         end_txt=f"{_as_bj(act.end):%m-%d %H:%M}（北京时间）" if act.end else "",
-        rerun=act.rerun, opening_today=start_bj > now_bj,
+        rerun=act.rerun, opening_today=(day_diff == 0 and start_bj > now_bj),
+        opening_tomorrow=(day_diff == 1),
     )
     return texts.AK_ACTIVITY_OPEN, body
 

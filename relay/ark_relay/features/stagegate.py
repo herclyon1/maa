@@ -104,6 +104,7 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -142,6 +143,8 @@ _FMT = "%Y-%m-%d %H:%M"
 
 _cache: dict = {"sig": None, "keys": None}
 _stages_cache: dict = {"sig": None, "codes": None}
+_official_acts_cache: dict = {"at": 0.0, "acts": ()}
+_OFFICIAL_CACHE_TTL_S = 900.0
 _STAGE_ACT_ENDPOINTS = (
     ("https://api.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json", "StageActivityV2.json"),
     ("https://api2.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json", "StageActivityV2.json.api2"),
@@ -272,7 +275,57 @@ def load_keys(maa_dir) -> tuple[frozenset | None, str]:
     return _cache["keys"], ""
 
 
-def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = None, sync_remote: bool = False) -> tuple[bool, str]:
+def _open_ocr_texts(maa_dir, prefix: str) -> tuple[str, ...]:
+    """从 MAA 任务表读取 `<PREFIX>-OpenOcr` 的活动名 OCR 词条（用于与官网公告精确对号）。"""
+    key, texts_out = f"{prefix}-OpenOcr", []
+    for f in _task_files(maa_dir):
+        if f.name == _CUSTOM_STAGE_FILE:
+            continue
+        try:
+            data = json.loads(f.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        node = data.get(key) if isinstance(data, dict) else None
+        raw = node.get("text") if isinstance(node, dict) else None
+        if isinstance(raw, list):
+            texts_out.extend(str(t).strip() for t in raw if isinstance(t, str) and str(t).strip())
+    return tuple(dict.fromkeys(texts_out))
+
+
+def _official_active_activity(maa_dir, prefix: str, cur: datetime, *, official_acts=None):
+    """上游 StageActivityV2 尚未收录某活动组时，按官网公告与 `<PREFIX>-OpenOcr` 对号找进行中的活动。"""
+    ocr_norms = tuple(n for t in _open_ocr_texts(maa_dir, prefix) if (n := ak_activity._norm_name(t)))
+    if not ocr_norms:
+        return None
+    if official_acts is not None:
+        acts = tuple(official_acts)
+    else:
+        if os.environ.get("ARK_AK_ACTIVITY_NO_NET") == "1":
+            return None
+        now_m = time.monotonic()
+        if _official_acts_cache["at"] and now_m - _official_acts_cache["at"] < _OFFICIAL_CACHE_TTL_S:
+            acts = _official_acts_cache["acts"]
+        else:
+            try:
+                acts = tuple(ak_activity.fetch_official_activities())
+            except Exception as exc:  # noqa: BLE001 - 联网失败时不阻断关卡门
+                log.info("关卡门：拉方舟官网公告补活动表失败（%s: %s），本轮不合成活动组", type(exc).__name__, exc)
+                return None
+            _official_acts_cache.update(at=now_m, acts=acts)
+    for act in acts:
+        if act.end is None:
+            continue
+        start_bj, end_bj = act.start.astimezone(SERVER_TZ), act.end.astimezone(SERVER_TZ)
+        if not (start_bj.date() <= cur.date() and cur < end_bj):
+            continue
+        an = ak_activity._norm_name(act.name)
+        if an and any(an == o or (len(an) >= 2 and an in o) or (len(o) >= 2 and o in an) for o in ocr_norms):
+            return act
+    return None
+
+
+def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = None, sync_remote: bool = False,
+                                official_acts=None) -> tuple[bool, str]:
     """Ensure missing `<PREFIX>-N` SideStory navigation tasks and active StageActivityV2 entry exist.
 
     MAA's hot-update `DS.json` / `StageActivityV2.json` often only ships the last 3 farming
@@ -375,21 +428,40 @@ def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = N
         side = side.get("sideStoryStage") if isinstance(side, dict) else None
         if not isinstance(side, dict):
             continue
-        file_changed = False
+        file_changed, matched_recent, has_active, synth_name = False, False, False, ""
         for grp_key, grp in side.items():
             stages = grp.get("Stages") if isinstance(grp, dict) else None
             if not isinstance(stages, list):
                 continue
             existing_s = {str(s.get("Value") or s.get("Display") or "").strip().upper() for s in stages if isinstance(s, dict)}
             # The group is the event's: keyed by its prefix, or holding its SSReopen / another <prefix>-N.
-            if code in existing_s or not (str(grp_key).strip().upper() == prefix or ak_activity._entry_matches_stage(code, existing_s)):
+            if not (str(grp_key).strip().upper() == prefix or ak_activity._entry_matches_stage(code, existing_s)):
                 continue
             act = grp.get("Activity")
             if isinstance(act, dict) and (raw_exp := str(act.get("UtcExpireTime") or "").strip()):
                 if (exp_dt := ak_activity._parse_maa_time(raw_exp, act.get("TimeZone", 8))) is not None and cur >= exp_dt:
+                    if cur - exp_dt < timedelta(days=ak_activity._STAGE_CACHE_KEEP_DAYS):
+                        matched_recent = True
                     continue
+            has_active = True
+            if code in existing_s:
+                continue
             stages.append({"Display": code, "Value": code})
             file_changed = True
+        if not has_active and not matched_recent and (sync_remote or official_acts is not None):
+            if (off := _official_active_activity(maa_dir, prefix, cur, official_acts=official_acts)) is not None:
+                tip = f"SideStory「{off.name}」复刻" if off.rerun else f"SideStory「{off.name}」"
+                side[prefix] = {
+                    "Activity": {
+                        "Tip": tip,
+                        "StageName": off.name,
+                        "UtcStartTime": off.start.astimezone(SERVER_TZ).strftime("%Y/%m/%d %H:%M:%S"),
+                        "UtcExpireTime": off.end.astimezone(SERVER_TZ).strftime("%Y/%m/%d %H:%M:%S"),
+                        "TimeZone": 8,
+                    },
+                    "Stages": [{"Display": code, "Value": code}],
+                }
+                file_changed, synth_name = True, off.name
         if not file_changed:
             continue
         try:
@@ -399,7 +471,10 @@ def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = N
             log.warning("关卡门：更新活动表写不进去（%s）", code, exc_info=True)
             continue
         act_written = act_written or str(p)
-        log.info("关卡门：已将活动关 %s 补进活动表（MAA GUI 识别开放）→ %s", code, p)
+        if synth_name:
+            log.info("关卡门：MAA 上游活动表尚未收录「%s」，已按官网公告自动补齐 %s 活动组 → %s", synth_name, code, p)
+        else:
+            log.info("关卡门：已将活动关 %s 补进活动表（MAA GUI 识别开放）→ %s", code, p)
     return bool(nav_written or act_written), (nav_written or act_written)
 
 

@@ -294,6 +294,26 @@ def _part_r14_replay_snow_mountain():
     got_early = ak_activity.step(eng, now=datetime(2027, 1, 13, 10, 0, tzinfo=SERVER_TZ),
                                  friend_post=_capture, friend_sync=True)
     check("开服前两天不提前刷屏", len(got_early), 0)
+    # Opening day (1-day advance test on separate event: 12-15 21:30 triggers 「明日开启」, 12-14 stays quiet, 12-16 dedupes).
+    ur_act = ak_activity.AkActivity(
+        activity_id="cid=4912", name="未许之地", kind="支线活动", rerun=True,
+        start=datetime(2026, 12, 16, 4, 0, tzinfo=SERVER_TZ),
+        end=datetime(2026, 12, 26, 3, 59, tzinfo=SERVER_TZ),
+        source="方舟官网公告", aliases=("cid=4912", "name:未许之地@2026-12-16"),
+    )
+    with mock.patch.object(ak_activity, "fetch_official_activities", return_value=[ur_act]):
+        got_ur_2d = ak_activity.step(eng, now=datetime(2026, 12, 14, 21, 30, tzinfo=SERVER_TZ),
+                                     get=lambda _u: "", force_news=True, friend_post=_capture, friend_sync=True)
+        check("开服前两天（12-14 晚班）不提前刷屏", len(got_ur_2d), 0)
+        got_ur_1d = ak_activity.step(eng, now=datetime(2026, 12, 15, 21, 30, tzinfo=SERVER_TZ),
+                                     get=lambda _u: "", force_news=True, friend_post=_capture, friend_sync=True)
+        check("开服前一天（12-15 晚班）提前触发明日开启预告",
+              (len(got_ur_1d), "明日开启" in notifier.group_msgs[-1][1], "未许之地" in notifier.group_msgs[-1][1]),
+              (1, True, True))
+        got_ur_0d = ak_activity.step(eng, now=datetime(2026, 12, 16, 4, 5, tzinfo=SERVER_TZ),
+                                     get=lambda _u: "", force_news=True, friend_post=_capture, friend_sync=True)
+        check("次日开服（12-16 04:05）已去重不重复推", len(got_ur_0d), 0)
+
     # Morning of opening day (before 16:00): must notify 「今日开启」.
     got_day = ak_activity.step(eng, now=datetime(2027, 1, 15, 9, 0, tzinfo=SERVER_TZ),
                                friend_post=_capture, friend_sync=True)
@@ -1404,9 +1424,58 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
     Path(target_str).unlink()
     stagegate._cache.update(sig=None, keys=None)
     ok_ds1, msg_ds1 = commands.apply_for_cfg(eng.cfg, {"action": "set_stage", "value": "DS-1", "confirmed": True})
-    check("commands set_stage DS-1 auto-generates task and updates stage",
-          (ok_ds1, user_state["Stage"]["Stage"], Path(target_str).exists(), "DS-1" in msg_ds1),
-          (True, "DS-1", True, True))
+    check("commands set_stage DS-1 auto-generates task and updates stage + default MedicineNumb=999",
+          (ok_ds1, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"], Path(target_str).exists(), "DS-1" in msg_ds1),
+          (True, "DS-1", 999, True, True))
+    ok_17, _ = commands.apply_for_cfg(eng.cfg, {"action": "set_stage", "value": "1-7", "confirmed": True})
+    check("commands set_stage 1-7 resets default MedicineNumb=0",
+          (ok_17, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"]),
+          (True, "1-7", 0))
+
+    # 3b. Missing upstream UR group in StageActivityV2 is synthesized from official bulletin (prevents selected null)
+    (maa_dir / "resource" / "tasks" / "Stages" / "UR.json").write_text(json.dumps({
+        "UR-5": {"algorithm": "JustReturn", "sub": ["UR-5@UR-OpenOpt"], "next": ["UR-5@SideStoryStage"]},
+        "UR-OpenOpt": {"algorithm": "JustReturn", "next": ["UR-OpenOcr"]},
+        "UR-OpenOcr": {"baseTask": "SS-OpenOcr", "text": ["未许之地", "天空生活展会"]},
+    }, ensure_ascii=False), encoding="utf-8")
+    cur_stages = json.loads((maa_dir / "resource" / "stages.json").read_text(encoding="utf-8"))
+    cur_stages.append({"code": "UR-5", "stageId": "act47side_05"})
+    (maa_dir / "resource" / "stages.json").write_text(json.dumps(cur_stages, ensure_ascii=False), encoding="utf-8")
+    sa_path.write_text(json.dumps(stage_act, ensure_ascii=False), encoding="utf-8")  # only expired DS, no UR
+    stagegate._cache.update(sig=None, keys=None)
+    stagegate._stages_cache.update(sig=None, codes=None)
+    ur_official = ak_activity.AkActivity(
+        activity_id="cid=4912", name="未许之地", kind="支线活动", rerun=True,
+        start=datetime(2026, 12, 16, 4, 0, tzinfo=SERVER_TZ),
+        end=datetime(2026, 12, 26, 3, 59, tzinfo=SERVER_TZ),
+        source="方舟官网公告",
+    )
+    ok_ur, _ = stagegate.ensure_sidestory_stage_task(
+        "UR-5", maa_dir, now=datetime(2026, 12, 16, 8, 55, tzinfo=SERVER_TZ), official_acts=[ur_official],
+    )
+    sa_after_ur = json.loads(sa_path.read_text(encoding="utf-8"))["Official"]["sideStoryStage"]
+    check("missing upstream UR group synthesized from official bulletin for UR-5",
+          (ok_ur, "UR" in sa_after_ur, sa_after_ur.get("UR", {}).get("Activity", {}).get("StageName"),
+           [s.get("Value") for s in sa_after_ur.get("UR", {}).get("Stages", [])]),
+          (True, True, "未许之地", ["UR-5"]))
+    # Recently expired DS group is NOT revived even if official_acts has a later shop end date
+    ds_shop_act = ak_activity.AkActivity(
+        activity_id="cid=4913", name="星星不愿入睡", kind="支线活动", rerun=False,
+        start=datetime(2026, 12, 2, 12, 0, tzinfo=SERVER_TZ),
+        end=datetime(2026, 12, 23, 3, 59, tzinfo=SERVER_TZ),
+        source="方舟官网公告",
+    )
+    ok_ds_no, _ = stagegate.ensure_sidestory_stage_task(
+        "DS-2", maa_dir, now=datetime(2026, 12, 16, 4, 5, tzinfo=SERVER_TZ), official_acts=[ds_shop_act],
+    )
+    sa_after_ds = json.loads(sa_path.read_text(encoding="utf-8"))["Official"]["sideStoryStage"]["DS"]
+    check("recently expired DS group is never revived by official shop end date",
+          (sa_after_ds["Activity"]["UtcExpireTime"], "DS-2" in [s.get("Value") for s in sa_after_ds["Stages"]]),
+          ("2026/12/16 03:59:59", False))
+    # Restore clean stage_act for step 4 expiry checks below
+    sa_path.write_text(json.dumps(stage_act, ensure_ascii=False), encoding="utf-8")
+    stagegate._cache.update(sig=None, keys=None)
+    user_state["Stage"]["MedicineNumb"] = 999
 
     # Remove generated file and verify stagegate.step self-heals DS-2 before due verdict
     user_state["Stage"]["Stage"] = "DS-2"

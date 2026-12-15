@@ -240,6 +240,29 @@ def _stage_refusal(stage: str) -> str:
     return ""
 
 
+def _default_medicine_for_stage(stage: str) -> int | None:
+    """切活动关默认无限吃理智药（999），切 1-7 默认不吃（0），其余常规关不改。"""
+    from ark_relay.features import ak_activity  # noqa: PLC0415
+    code = str(stage or "").strip().upper()
+    if code == "1-7":
+        return 0
+    if ak_activity.is_candidate_event_stage(code):
+        return 999
+    return None
+
+
+def _apply_set_stage(cmd: dict) -> tuple[bool, str]:
+    ok, msg = _set_stage(cmd.get("value", ""))
+    if not ok or cmd.get("keep_medicine"):
+        return ok, msg
+    if (med := _default_medicine_for_stage(cmd.get("value", ""))) is None:
+        return ok, msg
+    m_ok, m_msg = _set_medicine(med)
+    if m_ok:
+        return True, f"{msg}；{m_msg}"
+    return True, f"{msg}（默认理智药改 {med} 失败：{m_msg}）"
+
+
 def _set_stage(value: str) -> tuple[bool, str]:
     stage = str(value).strip().upper()
     if not _STAGE_RE.match(stage):
@@ -811,7 +834,7 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
         return False, f"「{texts.action_name(action)}」需要人工确认，未确认前不执行"
     try:
         simple = {
-            "set_stage": lambda: _set_stage(cmd.get("value", "")),
+            "set_stage": lambda: _apply_set_stage(cmd),
             "set_medicine": lambda: _set_medicine(cmd.get("value")),
             "set_wait_time": lambda: _set_wait_time(cmd.get("value")),
             "run_now": lambda: _run_now(str(cmd.get("queue") or names.MORNING), shutdown_after=bool(cmd.get("shutdown_after"))),

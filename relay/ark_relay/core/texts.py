@@ -235,10 +235,11 @@ BANNER_NOT_READ = "· 卡池：没取到"
 
 def ak_activity_open_body(name: str, kind_zh: str, start_txt: str,
                           end_txt: str = "", rerun: bool = False,
-                          opening_today: bool = False) -> str:
+                          opening_today: bool = False,
+                          opening_tomorrow: bool = False) -> str:
     """Unified 「明日方舟活动开启」 body used by both WeCom group and friend WeChat."""
     tag = f"{kind_zh}（复刻）" if rerun else kind_zh
-    verb = "今日开启" if opening_today else "已开启"
+    verb = "明日开启" if opening_tomorrow else ("今日开启" if opening_today else "已开启")
     who = f"「{name}」" if name else "（活动名未取到）"
     lines = [
         f"{tag}{who}{verb}。",

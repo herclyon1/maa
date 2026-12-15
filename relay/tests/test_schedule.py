@@ -333,7 +333,7 @@ def _part_stagegate():
         (ok_af, w_af), (ok_fc, ph in msg_fc and "读不了" in msg_fc, wr)),
         ((False, True, [(texts.CONFIG_FAILED, True, True)]), [(False, True, [])] * 3,
          (True, [("MAA", "Info.Stage", "1-7")], True, ("MAA", "Info.MedicineNumb", 3), True, ("MAA", "Info.Stage_1", "-"), False),
-         (False, True), (True, True), (False, True, True), (True, [("MAA", "Stage.Stage", "YW-4")]), (False, True, [])))
+         (False, True), (True, True), (False, True, True), (True, [("MAA", "Stage.Stage", "YW-4"), ("MAA", "Stage.MedicineNumb", 999)]), (False, True, [])))
 
     amh = fx.automas_dir(tmpdir()); _relay_env(amh, ARK_MAA_DIR=str(m)); nh = _Notes()
     eh = _engine(nh, _boot_time=lambda nw: at(10, 8, 40), _started_at=at(10, 8, 41), _scripts_running=lambda: False, _script_running=lambda k: False)
