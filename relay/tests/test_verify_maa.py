@@ -874,6 +874,7 @@ def _part_gamelog_errors():
         "MaaEnd": [
             "[2026-10-21 09:55:08.002] " + ME + "[navigation_state_machine.cpp][L2696][mapnavigator::NavigationStateMachine::FailNavigation] Off-route with no route progress past the wedge timeout; terminating so the pipeline can retry.",
             "[2026-12-03 09:54:27.776] " + ME + "[navigation_state_machine.cpp][L346][mapnavigator::FailNavigation] Dynamic recovery timeout reached and navigation was terminated.",
+            "[2026-12-15 09:51:52.339] " + ME + "[navigation_state_machine.cpp][L362][mapnavigator::FailNavigation] Interact prompt not recognized on the point. [current_distance=0.299666] [yaw_error=0.000000] [stalled_ms=0]",
             ME + "[TemplateMatcher.cpp][L54][MaaNS::VisionNS::TemplateMatcher::template_match] __CancelButtonType1Icon templ size is too large [image=[258,20,16]] [templ=[29,29,16]]",
             ME + "[Vision/VisionUtils.hpp][L349][MaaNS::VisionNS::correct_roi] roi is out of range [image.size()=[1280,720]] [res=[67,722,143,40]]",
             ME + "[RuntimeCache.cpp][L66][MaaNS::RuntimeCache::set_reco_detail] uid is invalid ",
