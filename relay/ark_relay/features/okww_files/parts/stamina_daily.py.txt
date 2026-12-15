@@ -556,7 +556,14 @@ def _install_hooks():
         except TaskDisabledException:
             raise
         except Exception as exc:
+            name = None
             self.log_info(f"周本名称读取失败（{exc!r}）")
+        want_boss = _norm_zh(_weekly_target().get("name"))
+        if want_boss and name:
+            got_boss = _norm_zh(" ".join(str(getattr(b, "name", b)) for b in name))
+            if got_boss and want_boss not in got_boss:
+                _stop(self, "weekly_wrong_boss",
+                      f"周本目标核对不符：计划打「{want_boss}」，进本前读到 {name}，停下绝不花波片乱打")
         return pick_level(self)
 
     # -- 周本单人挑战：拦截「无法获取奖励」弹窗，绝不勾选不再提示或白打 -----------

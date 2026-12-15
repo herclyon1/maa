@@ -91,7 +91,7 @@ log = logging.getLogger("ark.commands")
 # Actions that only change what happens next, and undo themselves.
 # `monthcard` only writes the relay's own record of the user's monthly-card purchases
 # (monthcard.py), no script config, so it needs no confirmation either.
-REVERSIBLE = {"skip_today", "unskip_today", "debug_mode", "alarm_hold", "skip_shutdown", "weekly_boss",
+REVERSIBLE = {"skip_today", "unskip_today", "debug_mode", "alarm_hold", "skip_shutdown", "weekly_boss", "weekly_boss_plan",
               "echo_farm_stop", "echo_farm_until", "tacet_shots", "monthcard"}
 
 # Actions that change configuration (AUTO-MAS through its API while the backend
@@ -879,6 +879,20 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
                 if gate.last_error:
                     gate.restore_index(before)
                     return False, f"周本序号没改成：OK-WW 的设置文件写不进去或读回来不对（{gate.last_error}），还是原来的第 {before or 1} 个"
+            return ok, msg
+        if action == "weekly_boss_plan":
+            from ark_relay.features.weeklyboss import WeeklyBossGate  # noqa: PLC0415
+            gate = WeeklyBossGate(_state_dir(), _automas_dir())
+            if cmd.get("clear"):
+                ok, msg = gate.clear_plan()
+            else:
+                ok, msg = gate.set_plan(
+                    cmd.get("steps"),
+                    return_to=cmd.get("return_to"),
+                    start_next_week=bool(cmd.get("start_next_week", False)),
+                )
+            if ok:
+                gate.enforce()
             return ok, msg
         if action in ("echo_farm", "echo_farm_until", "echo_farm_stop"):
             from ark_relay.features import echofarm  # noqa: PLC0415

@@ -407,8 +407,70 @@ def _after_confirm(task):
     raise RuntimeError("限时提前开放确认后画面认不出，停下")
 
 
+WEEKLY_TARGET_FILE = r"C:\ProgramData\ark-relay\state\weekly-boss-target.json"
+_WEEKLY_BOOK_SCAN_BOX = (0.32, 0.20, 0.72, 0.87)
+_WEEKLY_BOOK_SCROLL_STEPS = 6
+
+
+def _norm_zh(text):
+    """提取字符串里的全部汉字，用于周本副本名/Boss 名的抗标点容错比对。"""
+    return re.sub(r"[^\u4e00-\u9fff]", "", str(text or ""))
+
+
+def _weekly_target():
+    """读取中继写下的周本目标核对文件（{index, name, domain}）；缺失或损坏返回空字典。"""
+    path = os.environ.get("ARK_WEEKLY_TARGET_FILE") or WEEKLY_TARGET_FILE
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _click_weekly_by_domain(task, domain):
+    """在「战歌重奏」列表里按副本中文名 OCR 定位目标行并点击同排「直接挑战」，
+    彻底规避版本新增周本或地区分组标题导致的滚动条下标偏移；未找到返回 None 并滚回顶部。"""
+    want = _norm_zh(domain)
+    if not want:
+        return None
+    short = want[:4] if len(want) >= 4 else want
+    scroll_fn = getattr(task, "scroll_relative", None)
+    scrolled = False
+    for step in range(_WEEKLY_BOOK_SCROLL_STEPS + 1):
+        if step > 0:
+            if not callable(scroll_fn):
+                break
+            scroll_fn(0.60, 0.55, -3)
+            scrolled = True
+            task.sleep(0.8)
+        found = task.ocr(box=task.box_of_screen(*_WEEKLY_BOOK_SCAN_BOX)) or []
+        hits = [b for b in found if want in _norm_zh(getattr(b, "name", b)) or short in _norm_zh(getattr(b, "name", b))]
+        if not hits:
+            continue
+        buttons = task._book_proceed_buttons() or []
+        if not buttons:
+            continue
+        hit = hits[0]
+        hit_cy = hit.y + hit.height / 2
+        best = min(buttons, key=lambda b: abs((b.y + b.height / 2) - hit_cy))
+        if abs((best.y + best.height / 2) - hit_cy) > task.height * 0.09:
+            continue
+        task.log_info(f"周本定位：按副本名「{domain}」命中目标行（滚轮 {step} 次），点击同排前往")
+        task.draw_boxes(boxes=best, color="red")
+        task.click(best, after_sleep=1)
+        feature = task.wait_feature(_BOOK_SCREENS, time_out=10, settle_time=0.5, raise_if_not_found=True)
+        return feature.name == "team_close"
+    if scrolled and callable(scroll_fn):
+        scroll_fn(0.60, 0.55, _WEEKLY_BOOK_SCROLL_STEPS * 4)
+        task.sleep(0.8)
+    task.log_info(f"周本定位：扫描战歌重奏未找到副本名「{domain}」，回退上游序号定位")
+    return None
+
+
 def _install_teleport():
-    """挂载图鉴传送钩子：识别限时提前开放剧情提示框、多等 15 秒传送界面、透传主动跳过信号。"""
+    """挂载图鉴传送钩子：周本按副本名定位防偏移、识别限时提前开放提示框、多等 15 秒传送界面、透传主动跳过信号。"""
     from ok import TaskDisabledException
     from src.task.BaseWWTask import BaseWWTask
     from src.task.FarmEchoTask import FarmEchoTask
@@ -418,6 +480,12 @@ def _install_teleport():
     @override(BaseWWTask, "click_on_book_target")
     def click_on_book_target(self, serial_number, total_number, structure=None):
         try:
+            if _weekly(self) and not farming_echoes():
+                domain = str(_weekly_target().get("domain") or "").strip()
+                if domain:
+                    by_name = _click_weekly_by_domain(self, domain)
+                    if by_name is not None:
+                        return by_name
             return inner(self, serial_number, total_number, structure)
         except TaskDisabledException:
             raise

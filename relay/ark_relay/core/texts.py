@@ -740,6 +740,7 @@ _ACTION_ZH = {
     "set_config": "改设置",
     "set_master": "改设置",
     "weekly_boss": "改打第几个周本",
+    "weekly_boss_plan": "设置周本轮换计划",
     "skip_shutdown": "下次跑完不关机",
     "echo_farm": "开始刷声骸",
     "echo_farm_until": "改刷声骸的收工时刻",

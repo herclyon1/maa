@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core.config import SERVER_TZ, atomic_write_text, backup_file, okww_root, read_json_loud
@@ -30,6 +30,8 @@ FARM = "FarmEchoTask.json"
 WEEKLY = "Weekly Challenge"                 # 「战歌重奏」
 # 周本数量现役兜底值；运行期由 weekly_boss_count() 优先从本机 OK-WW FarmEchoTask.py 动态读取。
 WEEKLY_BOSSES = 9
+# 写给 OK-WW 覆盖层读的目标周本名/副本名（供按副本名定位并防版本增新周本导致下标漂移打错）。
+TARGET_FILE = "weekly-boss-target.json"
 
 
 _file = master_file
@@ -167,8 +169,80 @@ def name_from_log(text: "str | None" = None, since: "datetime | None" = None) ->
     return re.sub(r"_[\d.]+$", "", first).strip()
 
 
+def _sync_target_file(state_dir: "Path | None", s: dict) -> None:
+    """把当前周本的副本名与 Boss 名同步给 OK-WW 覆盖层；无显式目标名时清掉旧文件免误拦。"""
+    if state_dir is None:
+        return
+    p = Path(state_dir) / TARGET_FILE
+    domain = str(s.get("domain") or "").strip()
+    expected = str(s.get("expected_name") or "").strip()
+    if not domain and not expected:
+        try:
+            if p.is_file():
+                p.unlink()
+        except OSError:
+            log.debug("清理旧周本目标文件 %s 失败", p, exc_info=True)
+        return
+    payload = {"index": _to_pos_int(s.get("index")) or 1, "name": expected, "domain": domain}
+    raw = json.dumps(payload, ensure_ascii=False)
+    try:
+        if p.is_file() and p.read_text(encoding="utf-8") == raw:
+            return
+        atomic_write_text(p, raw)
+    except OSError:
+        log.warning("写入周本目标核对文件 %s 失败", p, exc_info=True)
+
+
+def _plan_summary(plan: dict) -> str:
+    """把多周轮换计划压缩成一行可读进度，供手机端和日志展示。"""
+    if not isinstance(plan, dict):
+        return ""
+    steps = plan.get("steps") or []
+    parts = []
+    for st in steps:
+        lbl = str(st.get("name") or f"第{st.get('index')}个")
+        parts.append(f"{lbl}({int(st.get('done_weeks') or 0)}/{int(st.get('weeks') or 1)}周)")
+    ret = plan.get("return_to") or {}
+    if ret:
+        ret_lbl = ret.get("name") or f"第{ret.get('index', 1)}个"
+        parts.append(f"回{ret_lbl}")
+    prefix = f"[{plan['start_week']}起] " if plan.get("start_week") else ""
+    return prefix + " → ".join(parts)
+
+
+def _sync_plan(s: dict, week: str) -> bool:
+    """按当前游戏周把到期的轮换计划同步到 index/name/domain/expected_name；无变更返回 False。"""
+    plan = s.get("plan")
+    if not isinstance(plan, dict):
+        return False
+    start_week = str(plan.get("start_week") or "")
+    if start_week and week < start_week:
+        return False
+    steps = plan.get("steps") or []
+    cur = next((st for st in steps if int(st.get("done_weeks") or 0) < int(st.get("weeks") or 1)), None)
+    if cur is not None:
+        want = {
+            "index": _to_pos_int(cur.get("index")) or 1,
+            "name": str(cur.get("name") or ""),
+            "expected_name": str(cur.get("name") or ""),
+            "domain": str(cur.get("domain") or ""),
+        }
+        changed = any(s.get(k) != v for k, v in want.items())
+        if changed:
+            s.update(want)
+        return changed
+    # 全部计划周数已跑满：切回原来的周本并移除计划。
+    ret = plan.get("return_to") or {}
+    s["index"] = _to_pos_int(ret.get("index")) or 1
+    s["name"] = str(ret.get("name") or "")
+    s["expected_name"] = str(ret.get("name") or "")
+    s["domain"] = str(ret.get("domain") or "")
+    s.pop("plan", None)
+    return True
+
+
 class WeeklyBossGate(WeekGate):
-    """记录本周周本 3 次是否已领满的状态门：weekly.boss = {'done_week', 'name', 'index'}。"""
+    """记录本周周本 3 次是否已领满的状态门：weekly.boss = {'done_week', 'name', 'index', 'plan'?}。"""
 
     NAME = "鸣潮 · 周本"
     STATE_KEY = "boss"
@@ -198,15 +272,36 @@ class WeeklyBossGate(WeekGate):
             s["index"] = idx
         self._save(s)
 
+    def maybe_reopen(self, now: "datetime | None" = None) -> str:
+        """新一周启动时清理上周完结记账，并在计划到周时自动切换本周目标周本。"""
+        ref = now or datetime.now(tz=SERVER_TZ)
+        state = self._load()
+        done = state.get("done_week")
+        week = week_key(ref)
+        if not done or done == week:
+            return ""
+        state.pop("done_week", None)
+        _sync_plan(state, week)
+        self._save(state)
+        _sync_target_file(self.state_dir, state)
+        self._log.info(self.REOPENED, done)
+        return self.week_line(ref)
+
     def settings(self, now: "datetime | None" = None) -> dict:
         """返回给手机页与日报读取的当前周本设置。"""
+        ref = now or datetime.now(tz=SERVER_TZ)
         s = self._load()
-        week = week_key(now or datetime.now(tz=SERVER_TZ))
-        return {"名字": str(s.get("name") or ""),
-                "第几个周本": _to_pos_int(s.get("index")) or 1,
-                "打几次": COUNT,
-                "难度等级": max_boss_level(automas_dir=self.automas_dir),
-                "本周已打": s.get("done_week") == week}
+        week = week_key(ref)
+        if _sync_plan(s, week):
+            self._save(s)
+        out = {"名字": str(s.get("name") or ""),
+               "第几个周本": _to_pos_int(s.get("index")) or 1,
+               "打几次": COUNT,
+               "难度等级": max_boss_level(automas_dir=self.automas_dir),
+               "本周已打": s.get("done_week") == week}
+        if isinstance(s.get("plan"), dict):
+            out["轮换计划"] = _plan_summary(s["plan"])
+        return out
 
     def configure(self, *, index: "int | None" = None) -> tuple[bool, str]:
         s = self._load()
@@ -217,22 +312,89 @@ class WeeklyBossGate(WeekGate):
                 return False, f"周本序号 {index!r} 不像话（应在 1~{limit}）"
             if not 1 <= parsed <= limit:
                 return False, f"周本序号 {index} 不像话（应在 1~{limit}）"
+            if s.get("index") != parsed:
+                s["name"] = ""
             s["index"] = parsed
+            # 手动改目标优先，清掉自动轮换计划与旧目标核对名避免冲突。
+            s.pop("plan", None)
+            s.pop("domain", None)
+            s.pop("expected_name", None)
         self._save(s)
+        _sync_target_file(self.state_dir, s)
         return True, f"周本：打第 {self.settings()['第几个周本']} 个"
+
+    def set_plan(self, steps: list[dict], *, return_to: "dict | None" = None,
+                 start_next_week: bool = False, now: "datetime | None" = None) -> tuple[bool, str]:
+        """登记多周轮换刷取计划，每完成一整周（领满 3 次）自动计数并推进，刷完自动换回原周本。"""
+        if not isinstance(steps, list) or not steps:
+            return False, "周本轮换计划至少要给 1 个目标"
+        limit = weekly_boss_count(automas_dir=self.automas_dir)
+        norm_steps: list[dict] = []
+        for raw in steps:
+            if not isinstance(raw, dict):
+                return False, "周本轮换计划条目格式不对"
+            idx = _to_pos_int(raw.get("index"))
+            wks = _to_pos_int(raw.get("weeks"))
+            if idx is None or not 1 <= idx <= limit:
+                return False, f"周本序号 {raw.get('index')!r} 超出范围（1~{limit}）"
+            if wks is None or wks < 1:
+                return False, f"周数 {raw.get('weeks')!r} 必须为正整数"
+            norm_steps.append({
+                "index": idx,
+                "name": str(raw.get("name") or "").strip(),
+                "domain": str(raw.get("domain") or "").strip(),
+                "weeks": wks,
+                "done_weeks": 0,
+            })
+        ref = now or datetime.now(tz=SERVER_TZ)
+        week = week_key(ref)
+        s = self._load()
+        if return_to is None:
+            ret = {
+                "index": _to_pos_int(s.get("index")) or 1,
+                "name": str(s.get("name") or "").strip(),
+                "domain": str(s.get("domain") or "").strip(),
+            }
+        else:
+            ridx = _to_pos_int(return_to.get("index"))
+            if ridx is None or not 1 <= ridx <= limit:
+                return False, f"回归周本序号 {return_to.get('index')!r} 超出范围（1~{limit}）"
+            ret = {
+                "index": ridx,
+                "name": str(return_to.get("name") or "").strip(),
+                "domain": str(return_to.get("domain") or "").strip(),
+            }
+        start_week = week_key(ref + timedelta(days=7)) if start_next_week else ""
+        s["plan"] = {"start_week": start_week, "steps": norm_steps, "return_to": ret}
+        _sync_plan(s, week)
+        self._save(s)
+        _sync_target_file(self.state_dir, s)
+        return True, f"周本轮换计划已登记：{_plan_summary(s['plan'])}"
+
+    def clear_plan(self) -> tuple[bool, str]:
+        """取消多周轮换计划（保留当前周本序号）。"""
+        s = self._load()
+        had = s.pop("plan", None) is not None
+        s.pop("domain", None)
+        s.pop("expected_name", None)
+        self._save(s)
+        _sync_target_file(self.state_dir, s)
+        return True, "周本轮换计划已取消" if had else "当前没有周本轮换计划"
 
     def week_line(self, now: "datetime | None" = None) -> str:
         """周一新周通知里的周本状态行。"""
         v = self.settings(now)
         what = v["名字"] or f"第 {v['第几个周本']} 个"
+        tail = f"（{v['轮换计划']}）" if v.get("轮换计划") else ""
         if v["本周已打"]:
-            return f"{self.NAME}：{what} 本周三次已领满，暂停到下周一"
-        return f"{self.NAME}：{what}，本周还没领满"
+            return f"{self.NAME}：{what} 本周三次已领满，暂停到下周一{tail}"
+        return f"{self.NAME}：{what}，本周还没领满{tail}"
 
     def on_success(self, now: "datetime | None" = None, since: "datetime | None" = None) -> str:
-        """仅在日志读取到剩余 0 次时记成「本周已打」；读不到次数宁可不记并记 WARNING。"""
+        """仅在日志读取到剩余 0 次时记成「本周已打」并推进多周计划；读不到次数宁可不记并记 WARNING。"""
+        ref = now or datetime.now(tz=SERVER_TZ)
         s = self._load()
-        week = week_key(now or datetime.now(tz=SERVER_TZ))
+        week = week_key(ref)
         if s.get("done_week") == week:
             return ""
         text = _okww_log_text()
@@ -249,14 +411,48 @@ class WeeklyBossGate(WeekGate):
             log.info("周本：本周还剩 %d 次没领，开关继续挂着", left)
             return f"{self.NAME}：这趟领了，本周还剩 {left} 次没领，下一趟接着打"
         s["done_week"] = week
+        plan_note = ""
+        plan = s.get("plan")
+        if isinstance(plan, dict) and (not plan.get("start_week") or week >= str(plan["start_week"])):
+            steps = plan.get("steps") or []
+            cur = next((st for st in steps if int(st.get("done_weeks") or 0) < int(st.get("weeks") or 1)), None)
+            if cur is not None and cur.get("last_week") != week:
+                cur["done_weeks"] = int(cur.get("done_weeks") or 0) + 1
+                cur["last_week"] = week
+                cur_label = str(cur.get("name") or f"第 {cur.get('index')} 个")
+                if cur["done_weeks"] < int(cur.get("weeks") or 1):
+                    plan_note = f"（{cur_label} {cur['done_weeks']}/{cur['weeks']} 周）"
+                else:
+                    nxt = next((st for st in steps if int(st.get("done_weeks") or 0) < int(st.get("weeks") or 1)), None)
+                    if nxt is not None:
+                        s["index"] = _to_pos_int(nxt.get("index")) or 1
+                        s["name"] = str(nxt.get("name") or "")
+                        s["expected_name"] = str(nxt.get("name") or "")
+                        s["domain"] = str(nxt.get("domain") or "")
+                        nxt_label = str(nxt.get("name") or f"第 {s['index']} 个")
+                        plan_note = f"，{cur_label} {cur['weeks']}/{cur['weeks']} 周已完成，下周自动切换为 {nxt_label}（第 {s['index']} 个）"
+                    else:
+                        ret = plan.get("return_to") or {}
+                        s["index"] = _to_pos_int(ret.get("index")) or 1
+                        s["name"] = str(ret.get("name") or "")
+                        s["expected_name"] = str(ret.get("name") or "")
+                        s["domain"] = str(ret.get("domain") or "")
+                        s.pop("plan", None)
+                        ret_label = str(s["name"] or f"第 {s['index']} 个")
+                        plan_note = f"，轮换计划全部完成，下周自动换回原来的 {ret_label}（第 {s['index']} 个）"
         self._save(s)
-        log.info("本周周本三次已领满，待脚本停下后摘掉（周一 04:00 后恢复）")
-        return f"{self.NAME}：本周三次已领满，暂停到下周一"
+        _sync_target_file(self.state_dir, s)
+        log.info("本周周本三次已领满，待脚本停下后摘掉（周一 04:00 后恢复）%s", plan_note)
+        return f"{self.NAME}：本周三次已领满，暂停到下周一{plan_note}"
 
     def enforce(self, now: "datetime | None" = None) -> bool:
         """幂等对齐母本开关：未领满则写好周本传送目标并挂上附加任务，已领满则摘掉。"""
+        ref = now or datetime.now(tz=SERVER_TZ)
         s = self._load()
-        week = week_key(now or datetime.now(tz=SERVER_TZ))
+        week = week_key(ref)
+        if _sync_plan(s, week):
+            self._save(s)
+        _sync_target_file(self.state_dir, s)
         want_on = s.get("done_week") != week
 
         daily_f = _file(self.automas_dir, DAILY)

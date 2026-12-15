@@ -84,7 +84,7 @@ def _cmd_order_key(body: "dict | None") -> "tuple[str, str] | None":
     if action == "set_config":
         return ("set_config", f"{body.get('script') or ''}:{body.get('path') or ''}")
     if action in ("set_stage", "set_medicine", "set_wait_time",
-                  "weekly_boss", "skip_shutdown", "debug_mode",
+                  "weekly_boss", "weekly_boss_plan", "skip_shutdown", "debug_mode",
                   "tacet_shots", "echo_farm_until"):
         return (action, "")
     if action in ("skip_today", "unskip_today"):
@@ -2247,7 +2247,7 @@ def cmd_scope(body: "dict | None") -> "tuple[str, str]":
         return ("script", "MAA")
     if action == "set_wait_time":
         return ("script", "MaaEnd")
-    if action == "weekly_boss":
+    if action in ("weekly_boss", "weekly_boss_plan"):
         return ("script", "OK-WW")
     if action == "set_master":
         g = config.canon_script(str(body.get("game") or ""))

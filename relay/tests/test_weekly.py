@@ -1943,12 +1943,141 @@ def _part_sanity_plan_write_rollback():
     check("原文件未动", mf4.read_text(encoding="utf-8"), before4)
 
 
+def _part_weeklyboss_plan():
+    """多周周本轮换计划：下周起生效、按周推进 达妮娅→辛吉勒姆→换回天演溯心，并写目标核对文件与覆盖层定位。"""
+    from ark_relay.features import okww_overlay, weeklyboss as W
+    from ark_relay.core.config import SERVER_TZ
+
+    TMP = tmpdir()
+    LOG = TMP / "ok.log"
+    os.environ["ARK_OKWW_LOG"] = str(LOG)
+    STATE = TMP / "state"
+    STATE.mkdir()
+    CFG = _cfgdir(TMP / "automas")
+    DAILY, FARM = CFG / "DailyTask.json", CFG / "FarmEchoTask.json"
+    _wjson(DAILY, {W.KEY: ["Auto Farm all Nightmare Nest"]})
+    _wjson(FARM, {"Teleport to Boss": W.WEEKLY, "Which Weekly Boss to Teleport": 1, "Repeat Farm Count": 3, "Boss Level": "90"})
+
+    g = W.WeeklyBossGate(STATE, TMP / "automas")
+    # 模拟 2026-12-15（2026-W51）本周已打满天演溯心（#1）
+    T_W51 = datetime(2026, 12, 15, 9, 20, tzinfo=SERVER_TZ)
+    g._save({"index": 1, "name": "天演溯心", "done_week": "2026-W51"})
+
+    ok, msg = g.set_plan(
+        [
+            {"index": 3, "name": "达妮娅", "domain": "虚妄诞生之种", "weeks": 3},
+            {"index": 4, "name": "辛吉勒姆", "domain": "星海迷途之扉", "weeks": 3},
+        ],
+        return_to={"index": 1, "name": "天演溯心", "domain": "定序诸理之律"},
+        start_next_week=True,
+        now=T_W51,
+    )
+    check("登记计划成功", ok, True)
+    check("回执含两段目标与回归目标", ("达妮娅(0/3周)" in msg, "辛吉勒姆(0/3周)" in msg, "回天演溯心" in msg), (True, True, True))
+    g.enforce(T_W51)
+    check("本周 W51 仍保持原第 1 个且不挂任务", (g.settings(T_W51)["第几个周本"], W.TASK_NAME in _rjson(DAILY)[W.KEY]), (1, False))
+
+    def finish_week(dt, boss_name):
+        LOG.write_text(f"周本名称原文: [{boss_name}_1.00]\n周本本周剩余次数原文: [本周剩余可收取次数：0/3]\n", encoding="utf-8")
+        return g.on_success(dt)
+
+    # 下周一 2026-12-21（2026-W52）：自动切到 达妮娅 #3
+    W52 = datetime(2026, 12, 21, 9, 0, tzinfo=SERVER_TZ)
+    line = g.maybe_reopen(W52)
+    check("W52 开机新周通知已切达妮娅", "达妮娅" in line, True)
+    g.enforce(W52)
+    check("W52 母本已写第 3 个", _rjson(FARM)["Which Weekly Boss to Teleport"], 3)
+    tf = _rjson(STATE / W.TARGET_FILE)
+    check("W52 目标核对文件写入虚妄诞生之种", (tf["name"], tf["domain"]), ("达妮娅", "虚妄诞生之种"))
+
+    # 连续刷满 3 周达妮娅（W52 / W53 / 2027-W01）
+    m1 = finish_week(W52 + timedelta(hours=1), "达妮娅")
+    check("W52 计 1/3 周", "1/3 周" in m1, True)
+    check("W52 重复调用不重算", finish_week(W52 + timedelta(hours=2), "达妮娅"), "")
+
+    W53 = W52 + timedelta(days=7)
+    g.enforce(W53)
+    m2 = finish_week(W53 + timedelta(hours=1), "达妮娅")
+    check("W53 计 2/3 周", "2/3 周" in m2, True)
+
+    W01 = W53 + timedelta(days=7)
+    g.enforce(W01)
+    m3 = finish_week(W01 + timedelta(hours=1), "达妮娅")
+    check("第 3 周满自动推进到辛吉勒姆", ("3/3 周已完成" in m3, "辛吉勒姆" in m3), (True, True))
+    check("目标核对文件已切星海迷途之扉", _rjson(STATE / W.TARGET_FILE)["domain"], "星海迷途之扉")
+
+    # 连续刷满 3 周辛吉勒姆（W02 / W03 / W04）
+    W02 = W01 + timedelta(days=7)
+    g.enforce(W02)
+    check("W02 母本已写第 4 个", _rjson(FARM)["Which Weekly Boss to Teleport"], 4)
+    finish_week(W02 + timedelta(hours=1), "辛吉勒姆")
+
+    W03 = W02 + timedelta(days=7)
+    g.enforce(W03)
+    finish_week(W03 + timedelta(hours=1), "辛吉勒姆")
+
+    W04 = W03 + timedelta(days=7)
+    g.enforce(W04)
+    m6 = finish_week(W04 + timedelta(hours=1), "辛吉勒姆")
+    check("第 6 周满自动换回天演溯心并清计划", ("全部完成" in m6, "天演溯心" in m6, "plan" not in g._load()), (True, True, True))
+
+    W05 = W04 + timedelta(days=7)
+    g.enforce(W05)
+    check("W05 母本已恢复第 1 个", _rjson(FARM)["Which Weekly Boss to Teleport"], 1)
+    check("W05 目标核对文件已恢复定序诸理之律", _rjson(STATE / W.TARGET_FILE)["domain"], "定序诸理之律")
+
+    # 手动 configure 应清除自动计划与目标核对文件
+    g.set_plan([{"index": 3, "name": "达妮娅", "domain": "虚妄诞生之种", "weeks": 2}], now=W05)
+    g.configure(index=2)
+    check("手动改周本后清掉计划且删目标文件", ("plan" not in g._load(), (STATE / W.TARGET_FILE).exists()), (True, False))
+
+    # 覆盖层按副本名定位回归（含向下滚轮 1 次命中辛吉勒姆同排前往按钮）
+    src = okww_overlay.source_text()
+    ns = {"re": __import__("re"), "os": os, "json": json, "Path": Path}
+    # 仅编译语法校验 + 提取 _click_weekly_by_domain 与 _norm_zh 行为验证
+    compile(src, "ark_overrides.py", "exec")
+    m = __import__("re").search(r"(WEEKLY_TARGET_FILE = .*?def _install_teleport)", src, __import__("re").S)
+    check("覆盖层包含 _click_weekly_by_domain", m is not None, True)
+    exec(m.group(1).rsplit("def _install_teleport", 1)[0], ns)
+    ns["_BOOK_SCREENS"] = ["team_close"]
+
+    class _Box:
+        def __init__(self, name, y, h=40):
+            self.name, self.y, self.height = name, y, h
+
+    class _FakeTask:
+        height = 1080
+        def __init__(self):
+            self.scrolled = 0
+            self.clicked = None
+            self.logs = []
+        def box_of_screen(self, *a): return a
+        def sleep(self, _s): pass
+        def log_info(self, s): self.logs.append(s)
+        def draw_boxes(self, **_kw): pass
+        def scroll_relative(self, _x, _y, d): self.scrolled += d
+        def ocr(self, box=None):
+            if self.scrolled == 0:
+                return [_Box("定序诸理之律", 300), _Box("虚妄诞生之种", 640)]
+            return [_Box("虚妄诞生之种", 400), _Box("星海迷途之扉", 660)]
+        def _book_proceed_buttons(self):
+            if self.scrolled == 0:
+                return [_Box("btn1", 305), _Box("btn3", 645)]
+            return [_Box("btn3", 405), _Box("btn4", 665)]
+        def click(self, btn, **_kw): self.clicked = btn.name
+        def wait_feature(self, *_a, **_kw): return _Box("team_close", 0)
+
+    ft = _FakeTask()
+    res = ns["_click_weekly_by_domain"](ft, "星海迷途之扉")
+    check("覆盖层滚轮后精准点中星海迷途之扉对应按钮", (res, ft.clicked, ft.scrolled < 0), (True, "btn4", True))
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([_part_annihilation_no_progress, _part_annihilation_not_healed_by_routine, _part_annihilation_status,
                         _part_annihilation_unreadable_none, _part_annihilation_skipped_checked_on_skland,
                         _part_annihilation_day_rechecked, _part_sanity_plan_both_on, _part_sanity_plan_master,
                         _part_sanity_plan_reward_names, _part_sanity_plan_weekday, _part_sanity_span,
-                        _part_weeklyboss_count, _part_weeklyboss_cycle, _part_weeklyboss_reopen, _part_garden_gate,
-                        _part_garden_rollover_after_tick, _part_garden_unified, _part_nest_patch_visible,
+                        _part_weeklyboss_count, _part_weeklyboss_cycle, _part_weeklyboss_reopen, _part_weeklyboss_plan,
+                        _part_garden_gate, _part_garden_rollover_after_tick, _part_garden_unified, _part_nest_patch_visible,
                         _part_nest_source_and_strings, _part_wuwa_banners, _part_wuwa_update_close,
                         _part_boss_table_matches, _part_sanity_plan_write_rollback]))

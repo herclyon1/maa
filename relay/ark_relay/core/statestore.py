@@ -298,7 +298,7 @@ FIELDS: dict[str, dict[str, str]] = {
     "weekly": {
         "annihilation": "剿灭：{done_week, restore_to}",
         "garden": "周常乐园：{done_week}",
-        "boss": "周本：{index, name, done_week}",
+        "boss": "周本：{index, name, done_week, domain?, expected_name?, plan?}",
     },
     "marks": {
         "report:*": "某天日报已发（值=时刻）",
