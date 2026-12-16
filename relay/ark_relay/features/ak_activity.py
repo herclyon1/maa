@@ -574,7 +574,7 @@ def step(eng, now: datetime | None = None, *, cache_path: Path | None = None,
         if not is_open_or_opening_today(act, now_bj) or already_notified(eng.state.store, act):
             continue
         title, body = format_notice(act, now_bj)
-        if errs := eng.notifier.send_group(title, body):
+        if errs := eng.notifier.send_group(title, body, kind={"cls": "notice", "hold": False}):
             log.debug("明日方舟活动开启提醒没送到群（%s），下轮重试：%s", "；".join(errs), act.name)
             log.info("明日方舟活动开启提醒没送到群，下轮重试：%s", act.name)
             continue

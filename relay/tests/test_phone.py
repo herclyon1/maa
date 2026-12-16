@@ -932,6 +932,7 @@ def _part_commands_gates():  # noqa: C901
     commands._mas = offline_mas
     minimal = {"set_stage": {"value": ""}, "set_medicine": {"value": None}, "set_wait_time": {"value": None}, "set_config": {}, "set_master": {},
                "run_now": {}, "skip_today": {}, "unskip_today": {}, "debug_mode": {"off": True}, "alarm_hold": {"off": True}, "weekly_boss": {},
+               "weekly_boss_plan": {"clear": True},
                "echo_farm": {"boss": 1, "until": "08:30"}, "echo_farm_stop": {}, "echo_farm_until": {"until": "21:00"},
                "skip_shutdown": {"off": True}, "tacet_shots": {"on": False}, "monthcard": {"game": "明日方舟", "left": 3}}
     mut_ref = []

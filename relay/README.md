@@ -139,6 +139,7 @@ JSON patch.
 | `monthcard` | yes | no - 登记月卡（`game` 为 明日方舟 / 终末地 / 鸣潮，再填 `add:N` 充值了几次或 `left:X` 游戏里还剩几天，二选一；手机带来的 `last` 最后领取日与 `at` 登记时间照用，比已存登记旧的不改）；最后领取日前 5 天起每天一条 Server酱 |
 | `skip_shutdown` | yes | no - arms the one-shot 「下次跑完不关机」 mark (no expiry; `off:true` pulls back a mark not yet spent). It is spent when the next 早班/晚班 run finishes: that shutdown occasion is skipped, the re-checks after it do not power off, and the machine stays on until the run after that, which shuts down as usual. Once spent there is nothing to cancel. Pressed inside the relay's own 60-second countdown it cancels that countdown instead. The desktop `中继关机开关.bat` and the phone switch both send it (see `modes.skip_armed`) |
 | `weekly_boss` | yes | no - 鸣潮周本「打第几个」。次数（3）和难度（90 级）是游戏规则，钉死在中继里不给改 |
+| `weekly_boss_plan` | yes | no - 鸣潮周本跨周轮换计划（`steps` 按周次指定目标序号或秘境名，`return_to` 跑完后切回目标；`clear:true` 清空计划） |
 | `echo_farm` | yes | yes - 鸣潮：盯着 F2「讨伐强敌」里的第几个 boss 刷 4C 声骸，**刷到指定时刻为止**（`until` 写 `08:30` 这种，按机器的钟）。开跑前把 FarmEchoTask 的原配置整份存下来，收工时还原——那份配置和每日的周本共用 |
 | `echo_farm_stop` | yes | no - 提前收工：停掉刷取并把配置还原 |
 | `echo_farm_until` | yes | no - 改正在刷的那趟的收工时刻，提前或延后都行（`until` 写 `21:00` 这种）。只动收工时刻，存下来的原配置、开跑时刻和重开次数都不动 |
