@@ -1432,15 +1432,12 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
           (ok_17, user_state["Stage"]["Stage"], user_state["Stage"]["MedicineNumb"]),
           (True, "1-7", 0))
 
-    # 3b. Missing upstream UR group in StageActivityV2 is synthesized from official bulletin (prevents selected null)
+    # 3b. Missing upstream UR group in StageActivityV2 is synthesized from official bulletin even when UR-5 is absent from stages.json (rerun lag!)
     (maa_dir / "resource" / "tasks" / "Stages" / "UR.json").write_text(json.dumps({
         "UR-5": {"algorithm": "JustReturn", "sub": ["UR-5@UR-OpenOpt"], "next": ["UR-5@SideStoryStage"]},
         "UR-OpenOpt": {"algorithm": "JustReturn", "next": ["UR-OpenOcr"]},
         "UR-OpenOcr": {"baseTask": "SS-OpenOcr", "text": ["未许之地", "天空生活展会"]},
     }, ensure_ascii=False), encoding="utf-8")
-    cur_stages = json.loads((maa_dir / "resource" / "stages.json").read_text(encoding="utf-8"))
-    cur_stages.append({"code": "UR-5", "stageId": "act47side_05"})
-    (maa_dir / "resource" / "stages.json").write_text(json.dumps(cur_stages, ensure_ascii=False), encoding="utf-8")
     sa_path.write_text(json.dumps(stage_act, ensure_ascii=False), encoding="utf-8")  # only expired DS, no UR
     stagegate._cache.update(sig=None, keys=None)
     stagegate._stages_cache.update(sig=None, codes=None)

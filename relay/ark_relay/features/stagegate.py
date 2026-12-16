@@ -360,7 +360,7 @@ def ensure_sidestory_stage_task(stage: str, maa_dir, *, now: datetime | None = N
             return False, ""
         codes = frozenset(str(it.get("code") or "").strip().upper() for it in raw if isinstance(it, dict) and it.get("code"))
         _stages_cache.update(sig=sig, codes=codes)
-    if code not in codes:
+    if code not in keys and code not in codes:
         return False, ""
 
     nav_written, target = "", Path(maa_dir) / "resource" / "tasks" / "Stages" / _CUSTOM_STAGE_FILE
