@@ -42,6 +42,17 @@ def _part_stop_push_slow_network():
     waited: list[float] = []      # the unscaled seconds each faked operation waited, this run
     cos_hangs = [False]
     cos_release = threading.Event()
+    ntfy_ok_on = [0]              # >0 时第 N 次 ntfy 请求返回 200（用于模拟首包 TLS 超时后二次送达）
+
+
+    class _OkResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
 
 
     def scaled_sleep(s: float) -> None:
@@ -71,12 +82,16 @@ def _part_stop_push_slow_network():
 
 
     def urlopen(req, timeout=None, **kw):
-        """ntfy (and anything else on the net) takes the request and never answers: the
-    operation waits out its time-out."""
+        """模拟 ntfy 与外网超时；当 ntfy_ok_on[0] > 0 时，第 N 次 ntfy 返回 200。"""
         url = req.full_url if hasattr(req, "full_url") else str(req)
-        calls["ntfy" if url.startswith(phone.NTFY) else "other"] += 1
+        is_ntfy = url.startswith(phone.NTFY)
+        calls["ntfy" if is_ntfy else "other"] += 1
+        if is_ntfy and ntfy_ok_on[0] and calls["ntfy"] >= ntfy_ok_on[0]:
+            return _OkResp()
         waited.append(timeout or 60)
         time.sleep((timeout or 60) * SCALE)
+        if is_ntfy and ntfy_ok_on[0]:
+            raise socket.timeout("_ssl.c:1064: The handshake operation timed out")
         raise socket.timeout("timed out")
 
 
@@ -149,7 +164,7 @@ def _part_stop_push_slow_network():
     check("no failure line", "状态没能上报到手机" in new, False)
     check("marker left for the relay-side skip", marker, True)
     check("AUTO-MAS not called at all (the backend is gone)", calls["mas"], 0)
-    check("ntfy tried once", calls["ntfy"], 1)
+    check("ntfy tried twice under stop-push limits", calls["ntfy"], app_main.STOP_PUSH_NOTICE_ATTEMPTS)
     check("Skland tried once (no retry under stop-push limits)", calls["other"], 1)
     check("stored on COS once", calls["cos"], 1)
     check("the timing line names COS and the end", ("存腾讯云到" in new and "发完到" in new), True)
@@ -168,13 +183,76 @@ def _part_stop_push_slow_network():
     check("no marker", marker, False)
 
     print("[4. the limits are stop-push's alone]")
-    check("a new Mailbox still has 20 s and two tries",
-          (mailbox.Mailbox("t", "p", DATA / "state").POST_TIMEOUT, mailbox.Mailbox.ATTEMPTS), (20, 2))
+    fresh_mb = mailbox.Mailbox("t", "p", DATA / "state")
+    check("a new Mailbox still has 20 s, two tries, 3.0 s retry",
+          (fresh_mb.POST_TIMEOUT, fresh_mb.ATTEMPTS, fresh_mb.RETRY_AFTER), (20, 2, 3.0))
     check("stop-push's own: sites 4 s one try, Skland 4 s one try",
           (maintenance.GET_TIMEOUT, maintenance.GET_ATTEMPTS, skland._TIMEOUT, skland._ATTEMPTS),
           (app_main.STOP_PUSH_SITE_S, 1, app_main.STOP_PUSH_SKLAND_S, 1))
-    worst = app_main.STOP_PUSH_SKLAND_S + app_main.STOP_PUSH_SITE_S * 3 + mailbox.Mailbox.COS_TIMEOUT + app_main.STOP_PUSH_NOTICE_S
-    check(f"one hung op per step still fits: {worst} s < {app_main.STOP_PUSH_WAIT_S} s", worst < app_main.STOP_PUSH_WAIT_S, True)
+    notice_worst = (app_main.STOP_PUSH_NOTICE_S * app_main.STOP_PUSH_NOTICE_ATTEMPTS
+                    + app_main.STOP_PUSH_NOTICE_RETRY_S * (app_main.STOP_PUSH_NOTICE_ATTEMPTS - 1))
+    worst = app_main.STOP_PUSH_SKLAND_S + app_main.STOP_PUSH_SITE_S * 3 + mailbox.Mailbox.COS_TIMEOUT + notice_worst
+    check(f"one hung op per step still fits: {worst:g} s < {app_main.STOP_PUSH_WAIT_S} s",
+          worst < app_main.STOP_PUSH_WAIT_S, True)
+    check(f"ntfy worst-case {notice_worst:g} s fits inside host stop-push window {app_main._HOST_STOP_PUSH_WAIT_S} s",
+          notice_worst < app_main._HOST_STOP_PUSH_WAIT_S, True)
+
+    print("[5. ntfy 首次跨境 TLS 握手超时、第 2 次成功：零告警正常送达]")
+    ntfy_ok_on[0] = 2
+    try:
+        code, took, new, marker = run(BUDGET + REAL_WORK_S)
+    finally:
+        ntfy_ok_on[0] = 0
+    check("sent on 2nd ntfy try: exit code 0", code, 0)
+    check("ntfy called twice", calls["ntfy"], 2)
+    check("marker left", marker, True)
+    check("success line logged", "📱 已上报状态到手机（停止前；" in new, True)
+    check("retry success info logged", "发到手机信箱第一次没成，1 秒后再发一次，发出去了" in new, True)
+    check("no degraded phone-channel warning", "状态的通知没发到手机信箱" in new, False)
+
+    print("[6. SvcStop 收紧 box 超时并保留重试]")
+    import types
+
+    fake_w32 = types.SimpleNamespace(SetEvent=lambda ev: None)
+    orig_w32 = sys.modules.get("win32event")
+    orig_timer = app_main.threading.Timer
+    sys.modules["win32event"] = fake_w32
+
+    class _NoopTimer:
+        def __init__(self, *a, **k):
+            self.daemon = False
+
+        def start(self):
+            pass
+
+    app_main.threading.Timer = _NoopTimer
+    try:
+        host = object.__new__(app_main.AppHost)
+        host._stop_once = threading.Lock()
+        host._stop_how = "Windows 关机"
+        host._stop_asked = threading.Event()
+        host._stop_pushed = threading.Event()
+        host.stop_event = object()
+        seen_limits = []
+        closed = [False]
+        fake_box = types.SimpleNamespace(
+            POST_TIMEOUT=20, ATTEMPTS=2, RETRY_AFTER=3.0,
+            close=lambda: closed.__setitem__(0, True),
+        )
+        host._mailbox = fake_box
+        host._push_state = lambda why: seen_limits.append(
+            (why, fake_box.POST_TIMEOUT, fake_box.ATTEMPTS, fake_box.RETRY_AFTER)
+        )
+        host.SvcStop()
+        check("SvcStop tightened box before push", seen_limits, [("停止前", 4, 2, 1.0)])
+        check("SvcStop closed box after push", closed[0], True)
+        check("SvcStop set _stop_pushed", host._stop_pushed.is_set(), True)
+    finally:
+        app_main.threading.Timer = orig_timer
+        if orig_w32 is None:
+            sys.modules.pop("win32event", None)
+        else:
+            sys.modules["win32event"] = orig_w32
 
 
 def _part_netretry_budget_overshoot():

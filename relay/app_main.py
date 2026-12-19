@@ -236,6 +236,12 @@ class AppHost:
         killer.start()
         logging.getLogger("ark.service").info("%s（%s）", STOP_NOTICE, self._stop_how)
         win32event.SetEvent(self.stop_event)
+        # 关机窗口仅 10 秒：缩短单次超时并保留 1 次重试（4+1+4=9s），防跨境首包握手卡死吞满窗口
+        box = getattr(self, "_mailbox", None)
+        if box is not None:
+            box.POST_TIMEOUT = STOP_PUSH_NOTICE_S
+            box.ATTEMPTS = STOP_PUSH_NOTICE_ATTEMPTS
+            box.RETRY_AFTER = STOP_PUSH_NOTICE_RETRY_S
         push = getattr(self, "_push_state", None)
         try:
             if push is not None:
@@ -244,7 +250,6 @@ class AppHost:
             logging.getLogger("ark.service").warning("停止前上报状态失败", exc_info=True)
         finally:
             self._stop_pushed.set()
-        box = getattr(self, "_mailbox", None)
         if box is not None:
             box.close()
 
@@ -608,10 +613,12 @@ def _log_line(msg: str) -> None:
 # the one machine check #11 reads (「已上报状态到手机（停止前」 / 「状态没能上报到手机（停止前」).
 STOP_PUSH_START = "Windows 正在关机，中继停止前那份状态没送出去，看门服务代发"
 STOP_PUSH_SKIP = "Windows 正在关机，中继停止前那份状态自己已经送到手机，看门服务不再代发"
-# stop-push's own per-step limits (seconds per socket operation, one try each), set on
-# this process only: the ntfy notice after the state is on COS, each Skland call of the
-# fresh session the state carries, each official-site read for tomorrow's plan.
-STOP_PUSH_NOTICE_S = 5
+# 看门服务代发每步上限：状态已存 COS 后发 ntfy 通知留 2 次机会（4+1+4=9 秒），
+# 防国内跨境 TLS 首包偶发超时直接退化报群；Skland 与官网公告各 4 秒 1 次。
+# 全部卡死最坏 4 + 4*3 + 8 + (4*2 + 1) = 33 秒 < STOP_PUSH_WAIT_S (35 秒)。
+STOP_PUSH_NOTICE_S = 4
+STOP_PUSH_NOTICE_ATTEMPTS = 2
+STOP_PUSH_NOTICE_RETRY_S = 1.0
 STOP_PUSH_SKLAND_S = 4
 STOP_PUSH_SITE_S = 4
 
@@ -696,7 +703,9 @@ def _stop_push_limits(box) -> None:
     from ark_relay.features import maintenance  # noqa: PLC0415
     errwatch.mark_stopping()
     errwatch.mark_os_shutdown()
-    box.POST_TIMEOUT, box.ATTEMPTS = STOP_PUSH_NOTICE_S, 1
+    box.POST_TIMEOUT = STOP_PUSH_NOTICE_S
+    box.ATTEMPTS = STOP_PUSH_NOTICE_ATTEMPTS
+    box.RETRY_AFTER = STOP_PUSH_NOTICE_RETRY_S
     skland._TIMEOUT, skland._ATTEMPTS = STOP_PUSH_SKLAND_S, 1
     maintenance.GET_TIMEOUT, maintenance.GET_ATTEMPTS = STOP_PUSH_SITE_S, 1
 
