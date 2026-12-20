@@ -963,6 +963,26 @@ def _part_spmed_shapes_and_boot():
         [gu.spmed_shape(var(e)) for e in (lambda x: x.update(inverse=False), lambda x: x.update(enabled=True), pm(roi=[860, 465, 390, 120]))]),
         ([[(texts.SPMED_UNRECOGNISED, True)]] * 3, True, "group", [], True, False, ["exception"], [], ("fixed", 0), ("ocr", 0), ("missing", 1),
          [("broken", 1)] * 2, ("fixed", 0), [("unknown", 1)] * 2, ["unknown"] * 24, ["ocr"] * 3))
+    # v3.7.0-beta.1: flat And referencing named OCR confirm-button node
+    ref_nm = "__AutoUseSpMedicationConfirmButtonText"
+    v37_ref = {"desc": "确认按钮", "expected": ["确认", "確定", "(?i)Confirm", "확인"], "recognition": "OCR", "roi": [860, 465, 390, 120]}
+    v37_node = {"action": "Click", "all_of": [ref_nm], "next": ["SceneNoticeRewardsConfirmWithAnchor"], "recognition": "And"}
+    def mk37(nd_ed=None, ref_ed=None, drop_ref=False):
+        n0, r0 = json.loads(json.dumps(v37_node)), json.loads(json.dumps(v37_ref))
+        if nd_ed: nd_ed(n0)
+        if ref_ed: ref_ed(r0)
+        return mkn({nm1: n0} if drop_ref else {nm1: n0, ref_nm: r0})
+    check("spmed v3.7.0-beta.1 named-ref And OCR shape & guards", (
+        sh_al(mk37()),
+        gu.spmed_shape(mk37(drop_ref=True)),
+        gu.spmed_shape(mk37(nd_ed=lambda x: x.update(box_index=1))),
+        gu.spmed_shape(mk37(nd_ed=lambda x: x.update(all_of=[ref_nm, "Other"]))),
+        gu.spmed_shape(mk37(nd_ed=lambda x: x.update(target=[1, 2, 3, 4]))),
+        gu.spmed_shape(mk37(ref_ed=lambda r: r.update(roi=[0, 0, 1280, 720]))),
+        gu.spmed_shape(mk37(ref_ed=lambda r: r["expected"].append("领取"))),
+        gu.spmed_shape(mk37(ref_ed=lambda r: r.update(inverse=True))),
+        gu.spmed_shape(mk37(ref_ed=lambda r: r.update(only_rec=True))),
+    ), (("ocr", 0), "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown"))
 
 
 def _part_essence_filler():

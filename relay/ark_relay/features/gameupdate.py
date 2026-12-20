@@ -60,10 +60,12 @@ def spmed_shape(maaend_dir) -> str:
     if name is None:
         return "missing"
     node = doc[name]
-    if not isinstance(node, dict) or not isinstance(node.get("recognition"), dict):
+    if not isinstance(node, dict):
         return "unknown"
-    if name == SPMED_NODE_V232 and _is_region_ocr_click(node):
+    if name == SPMED_NODE_V232 and _is_region_ocr_click(node, doc):
         return "ocr"
+    if not isinstance(node.get("recognition"), dict):
+        return "unknown"
     # all_of only means something under an "And" recognition (older test fixtures
     # leave the type out); an all_of tucked into an OCR or any other type is not
     # one of the shapes below.
@@ -84,30 +86,48 @@ SPMED_OCR_ROIS = (SPMED_OCR_ROI, [860, 465, 390, 120])
 SPMED_OCR_WORDS = frozenset({"确认", "確定", "(?i)Confirm", "확인"})
 
 
-def _is_region_ocr_click(node: dict) -> bool:
-    """The v2.33.0-rc.1 / v2.36.0 confirm node: action "Click" (plain string, so no
-    click target of its own) on a recognition that is only {"type": "OCR", "param":
-    {"expected", "roi"}}, roi in SPMED_OCR_ROIS, expected only the dialog's
-    confirm words and including the Simplified Chinese one; the node not disabled,
-    not inverted, and with no v1 click target. The roi and the words are what keep
-    the click on the dialog's confirm button and off the rewards screen's claim
-    button behind it (PR #6476, PR #6933), so any
-    other roi or text, a retune included, alarms and a person re-checks it (D210)."""
-    if node.get("action") != "Click" or node.get("inverse") or node.get("enabled") is False:
-        return False
-    if "target" in node or "target_offset" in node:
-        return False
-    reco = node["recognition"]
-    param = reco.get("param")
-    if set(reco) != {"type", "param"} or reco.get("type") != "OCR" or not isinstance(param, dict):
-        return False
-    if set(param) != {"expected", "roi"}:
-        return False
-    expected, roi = param["expected"], param["roi"]
+def _valid_spmed_ocr_param(expected, roi) -> bool:
     return (isinstance(expected, list) and all(isinstance(x, str) for x in expected)
             and "确认" in expected and set(expected) <= SPMED_OCR_WORDS
             and type(roi) is list and len(roi) == 4
             and all(type(x) is int for x in roi) and roi in SPMED_OCR_ROIS)
+
+
+def _is_region_ocr_click(node: dict, doc: dict | None = None) -> bool:
+    """Confirm node shapes that click the dialog's confirm text in a fixed region:
+    1) v2.33.0-rc.1 / v2.36.0 inline v2 OCR: recognition={"type":"OCR","param":{"expected","roi"}};
+    2) v3.7.0-beta.1 named-ref And: recognition="And", all_of=[ref_name], where doc[ref_name]
+       is a flat v1 OCR node with ONLY {"recognition":"OCR","expected","roi"} (plus optional desc).
+    In both shapes: action="Click" (no target/target_offset), not disabled/inverted, roi in
+    SPMED_OCR_ROIS, expected only confirm words including "确认" — any other roi, text, or
+    extra parameter alarms so a person re-checks it (D210)."""
+    if node.get("action") != "Click" or node.get("inverse") or node.get("enabled") is False:
+        return False
+    if "target" in node or "target_offset" in node:
+        return False
+    reco = node.get("recognition")
+    if isinstance(reco, dict):
+        param = reco.get("param")
+        if set(reco) != {"type", "param"} or reco.get("type") != "OCR" or not isinstance(param, dict):
+            return False
+        if set(param) != {"expected", "roi"}:
+            return False
+        return _valid_spmed_ocr_param(param["expected"], param["roi"])
+    # v3.7.0-beta.1: flat MaaFramework v1 "And" referencing one named OCR confirm-button node
+    if reco == "And" and isinstance(doc, dict):
+        all_of = node.get("all_of")
+        if (not isinstance(all_of, list) or len(all_of) != 1 or not isinstance(all_of[0], str)
+                or node.get("box_index", 0) != 0):
+            return False
+        ref = doc.get(all_of[0])
+        if not isinstance(ref, dict) or ref.get("inverse") or ref.get("enabled") is False:
+            return False
+        if ref.get("recognition") != "OCR":
+            return False
+        if set(ref) - {"desc", "enabled", "inverse"} != {"recognition", "expected", "roi"}:
+            return False
+        return _valid_spmed_ocr_param(ref["expected"], ref["roi"])
+    return False
 
 
 def spmed_check(cfg) -> str:
