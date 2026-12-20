@@ -43,7 +43,7 @@ def spmed_shape(maaend_dir) -> str:
     """How the booster's confirm node reads in this MaaEnd install:
     "fixed" (the shape upstream PR #5453 produced), "ocr" (v2.33.0-rc.1 on: the
     v2.32 node clicks the text its own OCR finds in a fixed region; see
-    _is_region_ocr_click), "broken" (inline element without its own recognition block),
+    _spmed_confirm), "broken" (inline element without its own recognition block),
     "unknown" (the node is there in a shape this file does not know), "missing"
     (no node of that name: renamed or removed upstream), "unreadable" (nodes.json
     cannot be read), "" (no MaaEnd directory configured)."""
@@ -52,33 +52,18 @@ def spmed_shape(maaend_dir) -> str:
     f = Path(maaend_dir) / "resource" / "pipeline" / "nodes.json"
     try:
         doc = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return "unreadable"
     if not isinstance(doc, dict):
         return "unreadable"
-    name = next((n for n in SPMED_NODES if n in doc), None)
-    if name is None:
-        return "missing"
-    node = doc[name]
-    if not isinstance(node, dict):
-        return "unknown"
-    if name == SPMED_NODE_V232 and _is_region_ocr_click(node, doc):
-        return "ocr"
-    if not isinstance(node.get("recognition"), dict):
-        return "unknown"
-    # all_of only means something under an "And" recognition (older test fixtures
-    # leave the type out); an all_of tucked into an OCR or any other type is not
-    # one of the shapes below.
-    if node["recognition"].get("type", "And") != "And":
-        return "unknown"
-    all_of = (node["recognition"].get("param") or {}).get("all_of")
-    if not isinstance(all_of, list) or not all_of:
-        return "unknown"
-    # Fixed: every element is a node name, or an inline recognition inside its own
-    # recognition block. Broken: an inline element without that block.
-    if any(not isinstance(x, (str, dict)) for x in all_of):
-        return "unknown"
-    return "fixed" if all(isinstance(x, str) or "recognition" in x for x in all_of) else "broken"
+    # 同时保留新旧入口时，两者都须可确认，旧节点不能遮住坏掉的新节点。
+    shape = "missing"
+    for name in SPMED_NODES:
+        if name in doc:
+            shape = _spmed_confirm(name, doc)
+            if shape not in ("ocr", "fixed"):
+                break
+    return shape
 
 
 SPMED_OCR_ROI = [860, 465, 300, 90]
@@ -93,41 +78,56 @@ def _valid_spmed_ocr_param(expected, roi) -> bool:
             and all(type(x) is int for x in roi) and roi in SPMED_OCR_ROIS)
 
 
-def _is_region_ocr_click(node: dict, doc: dict | None = None) -> bool:
-    """Confirm node shapes that click the dialog's confirm text in a fixed region:
-    1) v2.33.0-rc.1 / v2.36.0 inline v2 OCR: recognition={"type":"OCR","param":{"expected","roi"}};
-    2) v3.7.0-beta.1 named-ref And: recognition="And", all_of=[ref_name], where doc[ref_name]
-       is a flat v1 OCR node with ONLY {"recognition":"OCR","expected","roi"} (plus optional desc).
-    In both shapes: action="Click" (no target/target_offset), not disabled/inverted, roi in
-    SPMED_OCR_ROIS, expected only confirm words including "确认" — any other roi, text, or
-    extra parameter alarms so a person re-checks it (D210)."""
-    if node.get("action") != "Click" or node.get("inverse") or node.get("enabled") is False:
-        return False
-    if "target" in node or "target_offset" in node:
-        return False
-    reco = node.get("recognition")
-    if isinstance(reco, dict):
-        param = reco.get("param")
-        if set(reco) != {"type", "param"} or reco.get("type") != "OCR" or not isinstance(param, dict):
-            return False
-        if set(param) != {"expected", "roi"}:
-            return False
-        return _valid_spmed_ocr_param(param["expected"], param["roi"])
-    # v3.7.0-beta.1: flat MaaFramework v1 "And" referencing one named OCR confirm-button node
-    if reco == "And" and isinstance(doc, dict):
-        all_of = node.get("all_of")
-        if (not isinstance(all_of, list) or len(all_of) != 1 or not isinstance(all_of[0], str)
-                or node.get("box_index", 0) != 0):
-            return False
-        ref = doc.get(all_of[0])
-        if not isinstance(ref, dict) or ref.get("inverse") or ref.get("enabled") is False:
-            return False
-        if ref.get("recognition") != "OCR":
-            return False
-        if set(ref) - {"desc", "enabled", "inverse"} != {"recognition", "expected", "roi"}:
-            return False
-        return _valid_spmed_ocr_param(ref["expected"], ref["roi"])
-    return False
+def _spmed_confirm(name: str, doc: dict) -> str:
+    """只展开唯一的命中框。平铺与嵌套写法同验，缺引用、环、多义或改向都报未知。"""
+    node, seen = doc[name], {name}
+    legacy_filter = False
+    for depth in range(32):
+        if not isinstance(node, dict) or node.get("enabled", True) is not True or node.get("inverse", False) is not False:
+            return "unknown"
+        reco = node.get("recognition")
+        keys = node.keys() - {"desc", "enabled", "inverse", "recognition"}
+        if not depth:
+            keys -= {"action", "anchor", "focus", "next", "post_wait_freezes"}
+        nested = isinstance(reco, dict)
+        if nested:
+            if keys or set(reco) != {"type", "param"} or not isinstance(reco["param"], dict):
+                return "unknown"
+            reco, args = reco["type"], reco["param"]
+        else:
+            args = {key: node[key] for key in keys}
+        children = args.get("all_of")
+        if reco == "And" and isinstance(children, list) and any(isinstance(c, dict) and "recognition" not in c for c in children):
+            return "broken"
+        if not depth and node.get("action") != "Click":
+            return "unknown"
+        if legacy_filter:
+            return ("fixed" if reco == "OCR" and set(args) == {"expected"}
+                    and args["expected"] in ("确认", ["确认"], "使用", ["使用"]) else "unknown")
+        if reco == "OCR":
+            if name == SPMED_NODE_V232 and set(args) == {"roi", "expected"} and _valid_spmed_ocr_param(args["expected"], args["roi"]):
+                return "ocr"
+            return "unknown"
+        index = args.get("box_index", 0)
+        if (reco != "And" or type(index) is not int or index != 0 or args.keys() - {"all_of", "box_index"}
+                or not isinstance(children, list) or not children):
+            return "unknown"
+        # 旧版黄色按钮来自独立资源，实机 2.30/2.32 的 nodes.json 不含该定义。
+        if not depth and nested and children[0] == "YellowConfirmButtonType2" and "YellowConfirmButtonType2" not in doc:
+            if len(children) == 1:
+                return "fixed"
+            if name == SPMED_NODE and len(children) == 2 and isinstance(children[1], dict):
+                node, legacy_filter = children[1], True
+                continue
+        if len(children) != 1:
+            return "unknown"
+        node = children[0]
+        if isinstance(node, str):
+            if not node or node in seen:
+                return "unknown"
+            seen.add(node)
+            node = doc.get(node)
+    return "unknown"
 
 
 def spmed_check(cfg) -> str:
@@ -388,17 +388,7 @@ def off(state_dir: Path) -> bool:
 def boot_check(cfg, *, budget_s: float, now: datetime | None = None,
                hint=None, maint_sources=None,
                skipper=None, launcher_check=None, desk=None, sleep=time.sleep) -> tuple[list[str], list[str]]:
-    """The boot window's checks. Returns (notes, problems).
-
-    Endfield: the notice says there is a version update today -> register; the
-    launcher is not opened.
-    Maintenance bulletins: save today's windows, register the game, and take its
-    script out of queues that fall inside the window.
-    Arknights and Wuthering Waves have no version check here: AUTO-MAS does it
-    before an MAA / OK-WW run.
-    `budget_s` (the boot window left) is accepted for the caller; no check here
-    needs it since the Arknights emulator start went.
-    """
+    """开机核对公告和维护时段，时间充足才就地升级鹰角启动器。其他游戏交给 AUTO-MAS。"""
     now = now or datetime.now(tz=SERVER_TZ)
     notes: list[str] = []
     problems: list[str] = []
@@ -911,7 +901,7 @@ _EF_LAUNCHER_VER_DIR_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
 
 
 def read_endfield_launcher_version(launcher: Path | None) -> str:
-    """从鹰角启动器安装目录读取已装版本号子目录（如 1.7.3）；找不到返回 ''。"""
+    """只认含 Games.exe 的版本目录，下载刚建出的空目录不算装好；找不到返回 ''。"""
     if not launcher:
         return ""
     ldir = Path(launcher).parent
@@ -921,28 +911,31 @@ def read_endfield_launcher_version(launcher: Path | None) -> str:
         vers = [
             (tuple(int(x) for x in p.name.split(".")), p.name)
             for p in ldir.iterdir()
-            if p.is_dir() and _EF_LAUNCHER_VER_DIR_RE.match(p.name)
+            if _EF_LAUNCHER_VER_DIR_RE.match(p.name) and (p / "Games.exe").is_file()
         ]
     except OSError:
         return ""
     return max(vers)[1] if vers else ""
 
 
-def fetch_endfield_launcher_latest(get=None, timeout: float = 8.0) -> str:
-    """请求鹰角官方启动器版本接口（约 0.15s，国内直连），返回最新启动器版本号（如 '1.7.3'）。"""
+def _ef_latest(url, get, timeout, *fields) -> str:
     if get is not None:
-        raw = get(EF_LAUNCHER_LATEST_API)
-        payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+        raw = get(url)
     else:
-        req = urllib.request.Request(EF_LAUNCHER_LATEST_API, headers={"User-Agent": _EF_LATEST_UA})
+        req = urllib.request.Request(url, headers={"User-Agent": _EF_LATEST_UA})
         with open_domestic_url(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
-    if not isinstance(payload, dict):
-        raise ValueError("官方启动器版本查询返回格式不对")
-    box = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    if ver := _norm_ef_version(str(box.get("version") or "")):
-        return ver
-    raise ValueError("官方启动器版本查询结果里没有版本号")
+            raw = resp.read()
+    payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    if isinstance(payload, dict):
+        box = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        for field in fields:
+            if ver := _norm_ef_version(box.get(field)):
+                return ver
+    raise ValueError("鹰角官方版本查询结果里没有版本号")
+
+
+def fetch_endfield_launcher_latest(get=None, timeout: float = 8.0) -> str:
+    return _ef_latest(EF_LAUNCHER_LATEST_API, get, timeout, "version")
 
 
 def endfield_launcher_needs_update(launcher: Path | None, *,
@@ -1008,50 +1001,26 @@ def read_endfield_local_version(game: Path | None, launcher: Path | None = None)
 
 
 def fetch_endfield_latest_version(get=None, timeout: float = 8.0) -> str:
-    """请求鹰角官方 get_latest 地址获取终末地最新版本号（如 '1.7.2'），全程走国内域名防跳转护栏。"""
-    if get is not None:
-        raw = get(EF_LATEST_API)
-        payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
-    else:
-        req = urllib.request.Request(EF_LATEST_API, headers={"User-Agent": _EF_LATEST_UA})
-        with open_domestic_url(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
-    if not isinstance(payload, dict):
-        log.debug("鹰角官方版本查询返回的不是对象：%s", type(payload).__name__)
-        raise ValueError("官方版本查询返回格式不对")
-    box = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    for key in ("version", "client_version"):
-        if ver := _norm_ef_version(str(box.get(key) or "")):
-            return ver
-    log.debug("鹰角官方版本查询结果缺少版本号：%s", str(payload)[:200])
-    raise ValueError("官方版本查询结果里没有版本号")
+    return _ef_latest(EF_LATEST_API, get, timeout, "version", "client_version")
 
 
 def endfield_needs_update(game: Path | None, launcher: Path | None = None, *,
                           fetch_latest=None, fetch_launcher_latest=None) -> tuple[bool | None, str, str]:
-    """用鹰角官方接口做 0.2s 预检（同时核对游戏本体与启动器自身）：返回 (是否需要更新/None不确定, 本机版本, 官方最新版本)。
-
-    - 启动器自身有新版时立刻返回 (True, '启动器 X', '启动器 Y')，即使游戏本体已是最新也绝不跳过；
-    - 本机找不到游戏版本文件时返回 (None, '', '')，回退到启动器判断；
-    - 官方接口超时或异常时返回 (None, local_ver, '')，宁可退回启动器也绝不漏更；
-    - 本机游戏与启动器版本均与官方一致时返回 (False, local_ver, remote_ver)，直接跳过启动器。
-    """
-    l_needs, l_local, l_remote = endfield_launcher_needs_update(launcher, fetch_latest=fetch_launcher_latest)
+    """先保留启动器目标版本；游戏同版不能覆盖启动器查询超时。"""
+    needs, local, remote = endfield_launcher_needs_update(launcher, fetch_latest=fetch_launcher_latest)
+    if needs is True:
+        return True, f"启动器 {local}", f"启动器 {remote}"
     local_ver = read_endfield_local_version(game, launcher)
     if not local_ver:
-        return (True, f"启动器 {l_local}", f"启动器 {l_remote}") if l_needs is True else (None, "", "")
+        return None, "", ""
     try:
         remote_ver = _norm_ef_version((fetch_latest or fetch_endfield_latest_version)())
-    except Exception as exc:  # noqa: BLE001 - 网络预检失败一律回退启动器，绝不静默跳过更新
+    except Exception as exc:  # noqa: BLE001 - 接口异常时仍查实际界面
         log.info("游戏更新：终末地官方版本预检失败（%s: %s），退回拉起启动器检查", type(exc).__name__, exc)
-        return (True, f"启动器 {l_local}", f"启动器 {l_remote}") if l_needs is True else (None, local_ver, "")
-    if not remote_ver:
-        return (True, f"启动器 {l_local}", f"启动器 {l_remote}") if l_needs is True else (None, local_ver, "")
-    if local_ver != remote_ver:
-        return True, local_ver, remote_ver
-    if l_needs is True:
-        return True, f"启动器 {l_local}", f"启动器 {l_remote}"
-    return False, local_ver, remote_ver
+        return None, local_ver, ""
+    if not remote_ver or (needs is None and local and local_ver == remote_ver):
+        return None, local_ver, ""
+    return local_ver != remote_ver, local_ver, remote_ver
 
 
 # ─────────────────────────── common ───────────────────────────
@@ -1195,28 +1164,29 @@ _EF_LAUNCHER_UPD_FROM = (("系统提示", 140, 190), ("检测到启动器版本�
 _EF_CONFIRM_TRIES = 3
 
 
-def _is_launcher_update_dialog(scr) -> bool:
-    return any(scr.has(w) for w in _EF_LAUNCHER_UPD_WORDS)
+def _launcher_state(scr) -> str:
+    """弹窗底下可能仍能读到「开始游戏」。只按前景状态行动，首屏、下载和补点共用。"""
+    if _unread(scr):
+        return "unread"
+    if scr.has(*_EF_LAUNCHER_UPD_WORDS):
+        return "launcher"
+    if scr.has(*_EF_SPACE_WORDS[1:]):
+        return "space"
+    if scr.has(*_EF_BUSY):
+        return "busy"
+    if scr.has("系统提示"):
+        return "unknown"
+    if scr.has("更新游戏"):
+        return "update"
+    return "ready" if scr.has("开始游戏") else "unknown"
 
 
-def _confirm_launcher_update(desk, scr) -> str:
-    """点击鹰角启动器自更新弹窗里的「更新」：优先 UIA/文字点击，未命中再回退「系统提示」锚点偏移。"""
-    ok, how = _click_uia_first(desk, "更新", "Games", warn_missing=False)
+def _confirm_space(desk, scr, launcher=False) -> str:
+    """先按弹窗按钮本身，再用同一弹窗的实测相对位置。"""
+    ok, how = _click_uia_first(desk, "更新" if launcher else "确认", "Games", warn_missing=False)
     if ok:
         return how
-    for word, dx, dy in _EF_LAUNCHER_UPD_FROM:
-        line = scr.find(word)
-        if line is not None and desk.click(line.x + dx, line.y + dy, focus="Games"):
-            return f"按「{word}」的位置"
-    return ""
-
-
-def _confirm_space(desk, scr) -> str:
-    """点击磁盘空间确认框里的「确认」：优先 UIA 控件树，找不到再回退 WinRT OCR 与锚点偏移。"""
-    ok, how = _click_uia_first(desk, "确认", "Games")
-    if ok:
-        return how
-    for word, dx, dy in _EF_CONFIRM_FROM:
+    for word, dx, dy in (_EF_LAUNCHER_UPD_FROM if launcher else _EF_CONFIRM_FROM):
         line = scr.find(word)
         if line is not None and desk.click(line.x + dx, line.y + dy, focus="Games"):
             return f"按「{word}」的位置"
@@ -1244,7 +1214,7 @@ def _wait_endfield_title(desk, launcher: Path, *, poll_s: float,
             missing_runs += 1
             if missing_runs >= 2 and start_retries < _EF_START_RETRIES:
                 lscr = _read_quiet(desk, "Games", wait_at=wait_at, seen_err=seen_err)
-                if not _unread(lscr) and lscr.has("开始游戏"):
+                if _launcher_state(lscr) == "ready":
                     start_retries += 1
                     missing_runs = 0
                     log.info("游戏更新：还没找到终末地窗口，启动器还停在「开始游戏」，补点一次（第 %d 次）",
@@ -1258,9 +1228,11 @@ def _wait_endfield_title(desk, launcher: Path, *, poll_s: float,
                 return False
             sleep(poll_s)
             continue
-        if not _unread(scr):
-            seen_game = True
-            missing_runs = 0
+        if _unread(scr):
+            sleep(poll_s)
+            continue
+        seen_game = True
+        missing_runs = 0
         if scr.has("请重启游戏") and not restarted:
             if not _click_uia_first(desk, "确认", "Endfield")[0]:
                 # The kill below closes the game either way; only say it.
@@ -1288,174 +1260,118 @@ def _wait_endfield_title(desk, launcher: Path, *, poll_s: float,
     return False
 
 
-def _wait_endfield_download(desk: Desktop, launcher: Path, *, budget_s: float, poll_s: float,
-                            confirms: int, problems: list[str] | None,
-                            sleep, launcher_upd: bool = False) -> tuple[bool, object | None, bool, bool]:
-    """Wait up to `budget_s` for 「开始游戏」 on the launcher.
-    Reads quietly so a launcher briefly restarting (including during Launcher self-update)
-    or sitting in the tray does not fire per-poll warnings, and re-spawns it after
-    consecutive missing-window polls.
-    Returns (ready, last_scr, aborted_on_dialog, saw_game_update)."""
-    wait_at = time.monotonic()
-    deadline = wait_at + budget_s
-    missing_runs = 0
-    respawns = 0
-    seen_err: set = set()
-    scr = None
-    saw_game_update = not launcher_upd
-    while time.monotonic() < deadline:
-        sleep(poll_s)
-        scr = _read_quiet(desk, "Games", wait_at=wait_at, seen_err=seen_err)
-        _launcher_note(desk, "终末地", "wait", scr, _EF_BUSY, ("开始游戏",), _EF_SPACE_WORDS)
-        if not _unread(scr) and scr.has("开始游戏"):
-            return True, scr, False, saw_game_update
-        if bool(getattr(scr, "focus_missing", False)):
-            missing_runs += 1
-            if missing_runs >= _EF_MISSING_RESPAWN and respawns < _EF_RESPAWN_TRIES:
-                respawns += 1
-                missing_runs = 0
-                ok = _spawn(launcher)
-                log.info("游戏更新：终末地启动器连续 %d 次没找到窗口，尝试拉回（第 %d 次%s）",
-                         _EF_MISSING_RESPAWN, respawns, "" if ok else "，没拉起来")
-                continue
-        else:
-            missing_runs = 0
-        if not _unread(scr) and _is_launcher_update_dialog(scr):
-            if confirms >= _EF_CONFIRM_TRIES:
-                _note(problems, f"终末地：启动器自更新弹窗点了 {confirms} 次「更新」还在，没开始更新，启动器没关（截图 {scr.shot}）")
-                return False, scr, True, saw_game_update
-            confirms += 1
-            how = _confirm_launcher_update(desk, scr)
-            log.info("游戏更新：鹰角启动器弹版本更新弹窗，%s",
-                     f"已点「更新」（{how}），等它自更新重启" if how else "「更新」没点上，下一轮再点")
-            continue
-        if launcher_upd and not _unread(scr) and scr.has("更新游戏"):
-            if _click_uia_first(desk, "更新游戏", "Games")[0]:
-                log.info("游戏更新：鹰角启动器自更新后发现游戏本体也要更新，已点「更新游戏」")
-                launcher_upd = False
-                saw_game_update = True
-            continue
-        if (not _unread(scr) and scr.has(*_EF_SPACE_WORDS)):
-            if confirms >= _EF_CONFIRM_TRIES:
-                _note(problems, f"终末地：「系统提示」点了 {confirms} 次「确认」还在（{getattr(scr.find("所需空间"), "text", "")}），"
-                                f"没开始下载，启动器没关（截图 {scr.shot}）")
-                return False, scr, True, saw_game_update
-            confirms += 1
-            how = _confirm_space(desk, scr)
-            log.info("游戏更新：终末地启动器弹「系统提示」（%s），%s", getattr(scr.find("所需空间"), "text", ""),
-                     f"已点「确认」（{how}），等它下载" if how else "「确认」没点上，下一轮再点")
-            continue
-        log.info("游戏更新：终末地启动器 %s", _unread(scr) or
-                 (next((ln for w in _EF_BUSY if (ln := scr.find(w))), None)
-                  or f"这一帧没认出下载 / 安装的字（截图 {scr.shot}）"))
-    return False, scr, False, saw_game_update
-
-
 def update_endfield(desk: Desktop, game: Path, launcher: Path, *,
                     budget_s: float = 2400, poll_s: float = 30,
                     problems: list[str] | None = None, sleep=time.sleep,
                     fetch_latest=None, fetch_launcher_latest=None) -> str:
-    """终末地客户端更新：先调鹰角官方接口做 0.2s 版本预检（游戏本体＋启动器自身），均同版直接跳过启动器；
-    有新版本或预检不确定时，再拉起启动器并自动处理启动器自更新弹窗与游戏本体更新。"""
-    needs, local_ver, remote_ver = endfield_needs_update(
-        game, launcher, fetch_latest=fetch_latest, fetch_launcher_latest=fetch_launcher_latest)
-    if needs is False:
-        log.info("游戏更新：终末地官方版本预检已是最新（本机 %s == 官方 %s），跳过拉起启动器",
-                 local_ver, remote_ver)
+    """启动、下载、静默切版和预热共用一次时间预算。未确认时留窗，交原有补跑路径。"""
+    deadline = time.monotonic() + budget_s
+
+    class OutOfTime(Exception):
+        pass
+
+    def pause(seconds):
+        nonlocal budget_s
+        left = min(budget_s, deadline - time.monotonic())
+        if left <= 0:
+            raise OutOfTime
+        if seconds:
+            sleep(min(seconds, left))
+        budget_s -= seconds
+        if budget_s <= 0 or time.monotonic() >= deadline:
+            raise OutOfTime
+
+    try:
+        if budget_s <= 0:
+            raise OutOfTime
+        needs, local, remote = endfield_needs_update(
+            game, launcher, fetch_latest=fetch_latest, fetch_launcher_latest=fetch_launcher_latest)
+        if needs is False:
+            log.info("游戏更新：终末地官方版本预检已是最新（%s），跳过拉起启动器", local)
+            return ""
+        if deadline - time.monotonic() <= 25:
+            raise OutOfTime
+        target = remote.removeprefix("启动器 ") if remote.startswith("启动器 ") else ""
+        return _drive_endfield(desk, launcher, target, poll_s, problems, pause)
+    except OutOfTime:
+        _note(problems, "终末地：本轮时间已用尽，没等到「开始游戏」或标题画面，保留现场下次确认")
         return ""
-    if needs is True:
-        log.info("游戏更新：终末地官方版本预检发现新版本（本机 %s → 官方 %s），拉起启动器更新",
-                 local_ver, remote_ver)
-    target_lver = (
-        remote_ver.removeprefix("启动器 ").strip()
-        if needs is True and local_ver.startswith("启动器 ") and remote_ver.startswith("启动器 ")
-        else ""
-    )
+
+
+def _drive_endfield(desk, launcher, target, poll_s, problems, pause):
+    previous = read_endfield_launcher_version(launcher) if not target else ""
     kill("Endfield.exe")
     if not _spawn(launcher):
         _note(problems, "终末地：启动器没能在桌面会话里起来")
         return ""
-    sleep(25)
-    scr = desk.read(focus="Games")
-    _launcher_note(desk, "终末地", "first", scr, _EF_BUSY, ("开始游戏",), _EF_SPACE_WORDS)
-    if why := _unread(scr):
-        # Not "up to date" and not "no button": nothing of the launcher was read.
-        # Not killed either - a launcher sitting in the tray may be downloading.
-        where = "没找到启动器窗口（Games）" if bool(getattr(scr, "focus_missing", False)) else f"启动器画面没读成（{why}）"
-        _note(problems, f"终末地：{where}，画面读不到，没判断是否要更新，启动器没关（截图 {scr.shot}）")
-        return ""
-    # 鹰角启动器静默后台自更新（如 1.7.3→1.7.4）：无弹窗，Updater.exe 后台下载解压新版并停在「开始游戏」；
-    # 若此时新版目录已在磁盘就绪（或静候片刻内就绪），直接关旧版 Games.exe 即完成切换，绝不误报未更新或半路强杀下载。
-    if target_lver and scr.has("开始游戏"):
-        cur_lver = read_endfield_launcher_version(launcher)
-        if cur_lver != target_lver:
-            wait_cap = min(120.0, max(0.0, budget_s))
-            step_s = min(10.0, poll_s) if poll_s > 0 else 0.0
-            waited = 0.0
-            while waited < wait_cap and cur_lver != target_lver:
-                sleep(step_s)
-                waited += step_s if step_s > 0 else 10.0
-                cur_lver = read_endfield_launcher_version(launcher)
-                if cur_lver == target_lver:
-                    sleep(3)
-                    break
-                next_scr = _read_quiet(desk, "Games")
-                if not _unread(next_scr) and (_is_launcher_update_dialog(next_scr) or next_scr.has("更新游戏")):
-                    scr = next_scr
-                    break
-        if cur_lver == target_lver:
-            log.info("游戏更新：鹰角启动器已在后台静默完成自更新（%s → %s），关闭旧版启动器使其下次生效",
-                     local_ver, cur_lver)
+    wait_at = time.monotonic()
+    delay = 25
+    missing = respawns = unknown = 0
+    confirms = {"launcher": 0, "space": 0}
+    seen_err = set()
+    game_update = launcher_update = False
+    first = True
+    waiting = 0
+    while True:
+        pause(delay)
+        scr = _read_quiet(desk, "Games", wait_at=wait_at, seen_err=seen_err)
+        _launcher_note(desk, "终末地", "first" if first else "wait", scr, _EF_BUSY, ("开始游戏",), _EF_SPACE_WORDS)
+        first = False
+        state = _launcher_state(scr)
+        pause(0)
+        delay = max(0.1, poll_s)
+        missing = missing + 1 if scr.focus_missing else 0
+        if state in ("unread", "unknown"):
+            unknown += 1
+            if not (game_update or launcher_update) and unknown >= 3:
+                why = ("没找到启动器窗口（Games）" if scr.focus_missing else
+                       _unread(scr) or f"启动器画面没读到按钮：{scr.dump(12)}")
+                _note(problems, f"终末地：{why}，启动器没关（截图 {scr.shot}）")
+                return ""
+            if missing >= _EF_MISSING_RESPAWN and respawns < _EF_RESPAWN_TRIES:
+                respawns += 1
+                missing = 0
+                log.info("游戏更新：尝试拉回启动器（第 %d 次，拉起结果 %s）", respawns, _spawn(launcher))
+            delay = min(5, delay) if not (game_update or launcher_update) else delay
+            continue
+        unknown = 0
+        if state in confirms:
+            if confirms[state] >= _EF_CONFIRM_TRIES:
+                label = "启动器自更新弹窗" if state == "launcher" else "系统提示"
+                _note(problems, f"终末地：{label}尝试 {_EF_CONFIRM_TRIES} 次后仍在，启动器没关（截图 {scr.shot}）")
+                return ""
+            confirms[state] += 1
+            how = _confirm_space(desk, scr, launcher=state == "launcher")
+            if state == "space":
+                game_update = True
+            else:
+                launcher_update = True
+            log.info("游戏更新：终末地启动器弹窗 %s，%s", state, how or "未命中，等下一屏")
+        elif state == "busy":
+            game_update = game_update or not (launcher_update or target)
+        elif state == "update":
+            if not game_update:
+                if not _click_uia_first(desk, "更新游戏", "Games")[0]:
+                    _note(problems, f"终末地：点「更新游戏」没点上，启动器没关（截图 {scr.shot}）")
+                    return ""
+                game_update = True
+        if state != "ready":
+            continue
+        if target or launcher_update:
+            # 后台切版仍可能显示旧窗的开始按钮；接口不可用时，至少要看到新版本落地。
+            current = read_endfield_launcher_version(launcher)
+            installed = current == target if target else current and current != previous
+            if not installed:
+                if waiting >= 120:
+                    _note(problems, f"终末地：鹰角启动器未确认装好 {target or '新版'}，启动器没关（截图 {scr.shot}）")
+                    return ""
+                delay = min(10, delay, 120 - waiting)
+                waiting += delay
+                continue
+        if not game_update:
             kill("Games.exe")
-            return "终末地 鹰角启动器已自更新"
-    busy = next((w for w in _EF_BUSY if scr.has(w)), "")
-    confirms = 0
-    launcher_upd = False
-    if busy:
-        log.info("游戏更新：终末地启动器一打开就是「%s」，在接着上次的下载，不点不关，等它装完", busy)
-    elif not _unread(scr) and _is_launcher_update_dialog(scr):
-        confirms += 1
-        launcher_upd = True
-        if not (how := _confirm_launcher_update(desk, scr)):
-            _note(problems, f"终末地：鹰角启动器停在自身版本更新弹窗，「更新」没点上，启动器没关（截图 {scr.shot}）")
-            return ""
-        log.info("游戏更新：鹰角启动器弹出自身版本更新，已点「更新」（%s），等启动器自更新重启", how)
-    elif (not _unread(scr) and scr.has(*_EF_SPACE_WORDS)):
-        # Left over from an earlier round: 「更新游戏」 was clicked, the download waits on it.
-        confirms += 1
-        if not (how := _confirm_space(desk, scr)):
-            _note(problems, f"终末地：启动器停在「系统提示」（{getattr(scr.find("所需空间"), "text", "")}），「确认」没点上，启动器没关（截图 {scr.shot}）")
-            return ""
-        log.info("游戏更新：终末地启动器停在「系统提示」（%s），已点「确认」（%s），等它下载安装", getattr(scr.find("所需空间"), "text", ""), how)
-    elif scr.has("开始游戏"):
-        log.info("游戏更新：终末地启动器已是「开始游戏」，无需更新")
-        kill("Games.exe")
-        return ""
-    elif not scr.has("更新游戏"):
-        # Not killed: a screen not recognised may be a launcher that is downloading
-        # under words not in _EF_BUSY, and killing it throws the download away.
-        _note(problems, f"终末地：启动器画面没读到按钮，启动器没关（截图 {scr.shot}）：{scr.dump(12)}")
-        return ""
-    elif not _click_uia_first(desk, "更新游戏", "Games")[0]:
-        _note(problems, "终末地：点「更新游戏」没点上")
-        kill("Games.exe")
-        return ""
-    else:
-        log.info("游戏更新：终末地已点「更新游戏」，等它下载安装")
-    ready, last_scr, aborted, saw_game_update = _wait_endfield_download(
-        desk, launcher, budget_s=budget_s, poll_s=poll_s,
-        confirms=confirms, problems=problems, sleep=sleep, launcher_upd=launcher_upd)
-    if aborted:
-        return ""
-    if last_scr is not None:
-        scr = last_scr
-    if not ready:
-        _note(problems, f"终末地：{budget_s / 60:.0f} 分钟内没等到「开始游戏」，启动器留在后台继续下，下次开机再确认")
-        return ""
-    if launcher_upd and not saw_game_update:
-        log.info("游戏更新：鹰角启动器自更新完成并回到「开始游戏」，游戏本体无需更新")
-        kill("Games.exe")
-        return "终末地 鹰角启动器已自更新"
+            return "终末地 鹰角启动器已自更新" if target or launcher_update else ""
+        break
     # Installed. Start the game once so 「资源初始化」 and shader compilation are done
     # before the next round.
     if not _click_uia_first(desk, "开始游戏", "Games")[0]:
@@ -1465,8 +1381,8 @@ def update_endfield(desk: Desktop, game: Path, launcher: Path, *,
         log.warning("游戏更新：终末地装完了，但「开始游戏」没点上，没预热（截图 %s）", scr.shot)
         kill("Games.exe")
         return "终末地 客户端已通过启动器更新，但「开始游戏」没点上，没预热，早班第一轮会卡在资源初始化"
-    sleep(90)
-    if not _wait_endfield_title(desk, launcher, poll_s=poll_s, problems=problems, sleep=sleep):
+    pause(90)
+    if not _wait_endfield_title(desk, launcher, poll_s=max(.1, poll_s), problems=problems, sleep=pause):
         return ""
     kill("Endfield.exe", "Games.exe")
     return "终末地 客户端已通过启动器更新"

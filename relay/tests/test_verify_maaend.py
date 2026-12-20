@@ -1105,9 +1105,9 @@ def _part_maaend_reenable():  # noqa: C901
                   if k not in ("AutoUseSpMedicationQuickUse", "__AutoUseSpMedicationUseEmergencySpBooster")}
     FOUR = ["GiftOperator", "GearAssembly", "DeliveryJobs", "EnvironmentMonitoring"]
     SPMED = {"taskName": "AutoUseSpMedication", "enabled": False, "enabledByController": {"Win32-Front": False}, "optionValues": {}}
-    FIXED = {"AutoUseSpMedicationQuickUse": {"recognition": {"param": {"all_of": [
+    FIXED = {"AutoUseSpMedicationQuickUse": {"action": "Click", "recognition": {"type": "And", "param": {"all_of": [
         "YellowConfirmButtonType2", {"recognition": "OCR", "expected": "确认"}]}}}}
-    BROKEN = {"AutoUseSpMedicationQuickUse": {"recognition": {"param": {"all_of": [
+    BROKEN = {"AutoUseSpMedicationQuickUse": {"action": "Click", "recognition": {"type": "And", "param": {"all_of": [
         "YellowConfirmButtonType2", {"param": {"expected": "确认"}, "type": "OCR"}]}}}}
     NO_RECOGNITION = {"AutoUseSpMedicationQuickUse": {"next": ["AutoUseSpMedicationDialogText"]}}
 

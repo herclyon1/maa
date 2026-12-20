@@ -243,6 +243,14 @@ def _part_maintenance_main():
     check("终末地：旧网页正文与接口正文窗口一致",
           M._EF_BODY.search(M._text((FX / "ef_1164.html").read_text(encoding="utf-8", errors="replace"))).groups(),
           M._EF_BODY.search(B._ef_cms_text(json.loads(fake_get(B._EF_CMS_POST.format(cid="1164")))["data"]["data"])).groups())
+    for bad in ('{"code":503}', '{"code":0,"data":{}}', '[]'):
+        def broken_detail(url):
+            return bad if url == B._EF_CMS_POST.format(cid="1164") else fake_get(url)
+        try:
+            M.endfield_window(now, get=broken_detail)
+        except ValueError:
+            continue
+        raise AssertionError(f"详情异常被误判为无维护：{bad}")
     # A reply that is not code 0 is a failure, never "no maintenance".
     bad_code = lambda u: '{"code":1,"msg":"x"}'  # noqa: E731
     for name, fn in (("方舟", M.arknights_window), ("终末地", M.endfield_window)):
@@ -397,6 +405,13 @@ def _part_maintenance_cache():  # noqa: C901
         check("... not in errkinds / daily report",
               ("停服维护公告的官网第一次没响应" in section, "只进日报" in section), (False, False))
         logs.recs.clear()
+        calls = net(ValueError("格式错误"))
+        try:
+            M._get("https://x")
+        except ValueError:
+            check("非网络错误不重试", len(calls), 1)
+        else:
+            raise AssertionError("格式错误未上抛")
         calls = net(urllib.error.HTTPError("https://x", 404, "nf", {}, None))
         try:
             M._get("https://x")

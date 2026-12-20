@@ -957,7 +957,7 @@ def _part_spmed_shapes_and_boot():
         texts.plain(n.sent[-1][1]), "一直开着，中继不会关它" in n.sent[-1][1], "没能确认" in n.sent[-1][0], [x for x in lge.ls if x == "exception"], ne.sent,
         sh_al(d32), sh_al(d33), sh_al(mkn({"X": {}})),
         [sh_al(mkn({nm: {"recognition": {"param": {"all_of": ["YellowConfirmButtonType2", bi]}, "type": "And"}}})) for nm in ("AutoUseSpMedicationQuickUse", nm1)],
-        sh_al(mkn({"AutoUseSpMedicationQuickUse": {"recognition": {"param": {"all_of": ["YellowConfirmButtonType2", {"recognition": {"param": {"expected": ["使用"]}, "type": "OCR"}}]}, "type": "And"}}})),
+        sh_al(mkn({"AutoUseSpMedicationQuickUse": {"action": "Click", "recognition": {"param": {"all_of": ["YellowConfirmButtonType2", {"recognition": {"param": {"expected": ["使用"]}, "type": "OCR"}}]}, "type": "And"}}})),
         [sh_al(mkn({nm1: {"recognition": {"param": {"all_of": ao}, "type": "And"}}})) for ao in ([], ["YellowConfirmButtonType2", 3])],
         [gu.spmed_shape(var(lambda x: None, "AutoUseSpMedicationQuickUse") if e is None else var(e)) for e in negs],
         [gu.spmed_shape(var(e)) for e in (lambda x: x.update(inverse=False), lambda x: x.update(enabled=True), pm(roi=[860, 465, 390, 120]))]),
@@ -972,6 +972,20 @@ def _part_spmed_shapes_and_boot():
         if nd_ed: nd_ed(n0)
         if ref_ed: ref_ed(r0)
         return mkn({nm1: n0} if drop_ref else {nm1: n0, ref_nm: r0})
+    def chain(ref, **root):
+        return gu.spmed_shape(mkn({nm1: dict(v37_node, **root), ref_nm: ref, "button": v37_ref}))
+    both = {"type": "And", "param": {"all_of": ["button"]}}
+    check("命名、嵌套确认按钮同验，缺引用/环/多义/失效/改向/坏结构均不放行", (
+        chain({"recognition": both}),
+        chain({"recognition": "And", "all_of": [{"recognition": rc1["recognition"]}]}),
+        chain({"recognition": "And", "all_of": [nm1]}),
+        chain({"recognition": "And", "all_of": ["button", "button"]}),
+        chain({"recognition": both, "target": [0, 0]}),
+        chain({"recognition": both, "enabled": False}),
+        chain({"recognition": both}, action="DoNothing"),
+        *[gu.spmed_shape(mkn({nm1: {"action": "Click", "recognition": {"type": "And", "param": x}}}))
+          for x in (["bad"], {"all_of": ["missing"]}, {"all_of": [nm1]}, {"all_of": ["YellowConfirmButtonType2"], "box_index": 1})]
+    ), ("ocr", "ocr", *(["unknown"] * 9)))
     check("spmed v3.7.0-beta.1 named-ref And OCR shape & guards", (
         sh_al(mk37()),
         gu.spmed_shape(mk37(drop_ref=True)),

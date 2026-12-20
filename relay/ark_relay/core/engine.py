@@ -764,8 +764,8 @@ class Engine:
         """启动后复核一次今日账本里带 incomplete 的已成功记录（如热更新修完误报后放行关机）。"""
         if getattr(self, "_incomplete_rechecked", False):
             return
-        self._incomplete_rechecked = True
         handle.recheck_incomplete_entries(self, datetime.now(tz=SERVER_TZ))
+        self._incomplete_rechecked = True
 
     def _monthcard_notice(self) -> None:
         """From five days before a monthly card's last claim day, one Server酱 line a day."""
@@ -1035,6 +1035,8 @@ class Engine:
                     if not plan.runs_at(q, hhmm, due):
                         continue        # that time runs nothing that day: nothing to miss
                     key = f"{due:%Y-%m-%d}/{q['name']}/{hhmm}"
+                    if (getattr(self.cfg, "skland_token", "") or getattr(self.cfg, "kurobbs_token", "")) and due - tape.LEAD > now:
+                        out.append((due - tape.LEAD, "开班前读取游戏进度"))
                     moment = due + timedelta(minutes=MISSED_GRACE_MIN)
                     if moment > now and key not in self._missed_alerted:
                         out.append((moment, f"核对队列「{q['name']}」{hhmm} 是否漏跑"))

@@ -1074,7 +1074,7 @@ class State:
             _warn_bad_ledger_lines(p, bad_lines)
         return ids
 
-    def mark_incomplete(self, day: str, run_id: str, why: str) -> bool:
+    def mark_incomplete(self, day: str, run_id: str, why: str, *, expected=_UNSET) -> bool:
         """Write a failed outcome check back onto the day's ledger line.
 
         The record stays `ok` (AUTO-MAS did see the process exit normally, and
@@ -1082,7 +1082,7 @@ class State:
         fact about the same run: it finished, and it did not do the work. The
         daily report reads it.
         """
-        return self._rewrite_entry(day, run_id, incomplete=why)
+        return self._rewrite_entry(day, run_id, incomplete=why, expected=expected)
 
     def clear_incomplete_items(self, day: str, run_id: str, key: str) -> bool:
         """Drop from the line's `incomplete` only the undone check `key` (outcome.without);
@@ -1102,7 +1102,7 @@ class State:
         """
         return self.mark_raw(day, run_id, "evidence_page", page)
 
-    def _rewrite_entry(self, day: str, run_id: str, *, incomplete=_UNSET, strip_kw=None, raw_kv=None) -> bool:
+    def _rewrite_entry(self, day: str, run_id: str, *, incomplete=_UNSET, strip_kw=None, raw_kv=None, expected=_UNSET) -> bool:
         p = self.ledger_path(day)
         with _LEDGER_LOCK:
             if not p.exists():
@@ -1111,6 +1111,8 @@ class State:
             hit, bad_lines = False, []
             for i, _ln, entry in _json_lines(lines, bad_lines):
                 if isinstance(entry, dict) and entry.get("run_id") == run_id:
+                    if expected is not _UNSET and entry.get("incomplete") != expected:
+                        continue  # 复核期间新写入的未完成项不能顺手清掉
                     if incomplete is not _UNSET:
                         entry["incomplete"] = incomplete
                     elif strip_kw is not None:

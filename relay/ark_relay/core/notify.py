@@ -965,6 +965,33 @@ def next_cdn_ip(url: str, tried_ips: set[str], peer_ip: str, pin_ip: str, *,
     return ""
 
 
+def cdn_read(url, read, *, log, pause, sleep, opener, attempts=2, pin="", until=None, prefix=""):
+    """同一请求只在传输层重试。确有另一地址才加第三次；业务拒绝、格式错误原样抛出。"""
+    tried, first = set(), ""
+    cap = max(1, attempts)
+    for i in range(max(cap, 3)):
+        peer = [""]
+        try:
+            return read(pin, peer), pin, first
+        except Exception as exc:
+            if (cap == 1 or i + 1 >= max(cap, 3) or not transient(exc)
+                    or (until is not None and until - time.monotonic() <= pause)):
+                raise
+            alt = next_cdn_ip(url, tried, peer[0] or response_peer_ip(exc), pin, opener=opener)
+            if (not alt and i + 1 >= cap) or (until is not None and until - time.monotonic() <= pause):
+                raise
+            if isinstance(exc, urllib.error.HTTPError):
+                reason = f"回了 {exc.code}"
+                exc.close()
+            else:
+                reason = f"没响应（{type(exc).__name__}: {exc}）"
+            first = first or reason
+            pin = alt
+            log.info("%s %s，%.1f 秒后再读一次%s", prefix + url.split("?", 1)[0], reason, pause,
+                     f"（换地址 {pin}）" if pin else "")
+            sleep(pause)
+
+
 # --- 群报警同步直送 Mac 与离线队列（合并自原 macpush.py） ---
 _mac_log = logging.getLogger("ark.macpush")
 TIMEOUT = 3.0

@@ -227,6 +227,24 @@ def check_sig_compat(up_sig: inspect.Signature, ours_sig: inspect.Signature, *, 
     return f"上游参数变了（{'；'.join(gaps)}）" if gaps else ""
 
 
+def _nest_top(tree):
+    """只读计数 OCR 的实参。等值数字写法兼容，识别框改变或冲突则拒绑。"""
+    tops = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or ast.unparse(node.func) != "self.ocr":
+            continue
+        if not any(k.arg == "match" and ast.unparse(k.value) == "self.count_re" for k in node.keywords):
+            continue
+        args = node.args
+        if len(args) < 4 or any(not isinstance(a, ast.Constant) or type(a.value) not in (int, float) for a in args[:4]):
+            return None
+        x, top, right, bottom = (a.value for a in args[:4])
+        if (x, right, bottom) != (0.35, 1, 0.96) or not 0 < top < 0.6:
+            return None
+        tops.add(top)
+    return tops.pop() if len(tops) == 1 else None
+
+
 def _sig_mismatch(old, fn) -> str:
     """校验我们的覆盖函数 `fn` 能否安全承接上游 `old` 的全部合法调用；兼容返空串，否则返纯中文原因（签名解析失败 fail-closed）。"""
     try:

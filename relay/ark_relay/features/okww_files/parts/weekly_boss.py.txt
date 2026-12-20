@@ -205,7 +205,7 @@ def _install_claim():
     """
     from src.task.FarmEchoTask import FarmEchoTask
 
-    upstream_incr = FarmEchoTask.incr_drop
+    upstream_incr = getattr(FarmEchoTask, "incr_drop", None)
     upstream_claim = getattr(FarmEchoTask, "handle_claim_button", None)
 
     @override(FarmEchoTask, "handle_claim_button")
@@ -475,7 +475,7 @@ def _install_teleport():
     from src.task.BaseWWTask import BaseWWTask
     from src.task.FarmEchoTask import FarmEchoTask
 
-    inner = BaseWWTask.click_on_book_target
+    inner = getattr(BaseWWTask, "click_on_book_target", None)
 
     @override(BaseWWTask, "click_on_book_target")
     def click_on_book_target(self, serial_number, total_number, structure=None):
@@ -514,7 +514,7 @@ def _install_teleport():
                     raise _EarlyOpen from None
                 return True
 
-    outer = FarmEchoTask.teleport_to_configured_boss
+    outer = getattr(FarmEchoTask, "teleport_to_configured_boss", None)
 
     @override(FarmEchoTask, "teleport_to_configured_boss")
     def teleport_to_configured_boss(self):
@@ -526,7 +526,7 @@ def _install_teleport():
         finally:
             self._ark_boss_teleport = False
 
-    prepare = FarmEchoTask.teleport_to_configured_boss_and_prepare
+    prepare = getattr(FarmEchoTask, "teleport_to_configured_boss_and_prepare", None)
 
     @override(FarmEchoTask, "teleport_to_configured_boss_and_prepare")
     def teleport_to_configured_boss_and_prepare(self):

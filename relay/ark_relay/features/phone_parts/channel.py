@@ -28,6 +28,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from ark_relay.core import config, texts
+from ark_relay.core.notify import transient
 from ark_relay.core.config import SERVER_TZ, atomic_write_bytes, atomic_write_text
 from ark_relay.features.phone_parts.wire import (
     BLIND_KEEP,
@@ -359,9 +360,14 @@ class Mailbox:
             self.last_error = ""
 
     COS_TIMEOUT = COS_TIMEOUT
+    stop_deadline = float("inf")
 
     def _cos_put(self, data: bytes) -> str:
-        why = cos_put(self.cos, state_key(self.topic), data, self.COS_TIMEOUT)
+        left = self.stop_deadline - time.monotonic()
+        if left <= 0:
+            return "停止前上报时间已用完"
+        timeout = min(self.COS_TIMEOUT, left - min(left / 2, self.POST_TIMEOUT))
+        why = cos_put(self.cos, state_key(self.topic), data, timeout)
         if why:
             log.info("状态没能存到腾讯云 COS（%s），这一份改走 ntfy", why)
         return why or ""
@@ -371,6 +377,19 @@ class Mailbox:
     ATTEMPTS = 2
     POST_TIMEOUT = 20
     BACKLOG_TIMEOUT = 15
+
+    def _ntfy_failure(self, exc) -> tuple[str, float | None]:
+        why, delay = _why(exc), self.RETRY_AFTER
+        if isinstance(exc, urllib.error.HTTPError):
+            if _ntfy_code(exc)[0] == 42908:
+                self.quota.mark_full(why)
+                return f"{why}（今天的额度用完了，北京时间 8 点清零）", None
+            if exc.code != 429 and exc.code < 500:
+                return why, None
+            delay = max(delay, _retry_after(exc))
+        elif not transient(exc) and not isinstance(exc, socket.gaierror):
+            return why, None
+        return why, delay if delay <= self.RETRY_AFTER_MAX else None
 
     def _post(self, data: bytes, kind: str) -> bool:
         """往 ntfy 发一条消息（瞬态 42901/5xx/超时重试一次，42908 立刻标当日满额不重试）。"""
@@ -384,36 +403,33 @@ class Mailbox:
                                               "Title": kind})
         why, waited = "", 0.0
         for i in range(self.ATTEMPTS):
-            hint = 0.0
-            try:
-                with urllib.request.urlopen(req, timeout=self.POST_TIMEOUT) as r:
-                    status_code = r.status
-                if 200 <= status_code < 300:
-                    self.quota.add(kind)
-                    if i:
-                        log.info("发到手机信箱第一次没成，%.0f 秒后再发一次，发出去了\n第一次：%s",
-                                 waited, why)
-                    return True
-                self.last_error = f"ntfy 回 {status_code}"
+            timeout = min(self.POST_TIMEOUT, self.stop_deadline - time.monotonic())
+            if timeout <= 0:
+                self.last_error = why or "停止前上报时间已用完"
                 return False
-            except urllib.error.HTTPError as exc:
-                why = _why(exc)
-                if _ntfy_code(exc)[0] == 42908:
-                    self.quota.mark_full(why)
-                    self.last_error = f"{why}（今天的额度用完了，北京时间 8 点清零）"
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    status_code = r.status
+            except Exception as exc:
+                why, wait = self._ntfy_failure(exc)
+                if (wait is None or i + 1 >= self.ATTEMPTS
+                        or wait >= self.stop_deadline - time.monotonic()):
+                    self.last_error = f"{why}（试了 {i + 1} 次）" if i else why
                     return False
-                if exc.code != 429 and exc.code < 500:
-                    self.last_error = why
-                    return False
-                hint = _retry_after(exc)
-            except Exception as exc:  # noqa: BLE001 - 网络超时、重置、DNS 失败
-                why = _why(exc)
-            if i + 1 < self.ATTEMPTS:
-                wait = max(self.RETRY_AFTER, min(hint, self.RETRY_AFTER_MAX))
                 log.info("发到信箱没成（%s），%.0f 秒后再试一次", why, wait)
                 self._sleep(wait)
                 waited += wait
-        self.last_error = f"{why}（试了 {self.ATTEMPTS} 次）"
+                continue
+            if not 200 <= status_code < 300:
+                self.last_error = f"ntfy 回 {status_code}"
+                return False
+            try:
+                self.quota.add(kind)
+            except Exception:
+                log.exception("手机信箱已收到消息，但本地额度记账失败")
+            if i:
+                log.info("发到手机信箱第一次没成，%.0f 秒后再发一次，发出去了\n第一次：%s", waited, why)
+            return True
         return False
 
     # ---------- COS cmd/* 离线指令补收、跨通道防乱序与副本清理 ----------
@@ -687,7 +703,6 @@ class Mailbox:
         cos_cmds: list[dict] = []
         why, waited = "", 0.0
         for i in range(self.ATTEMPTS):
-            hint = 0.0
             try:
                 ntfy_cmds = self._read_backlog(since)
                 self.backlog_missed = False
@@ -700,21 +715,9 @@ class Mailbox:
                 self.backlog_why = _why(exc)
                 log.info("开机读手机信箱没成（%s），手机通道连上后再补读，补读完成后经群告警通道上报", self.backlog_why)
                 break
-            except urllib.error.HTTPError as exc:
-                why = _why(exc)
-                if _ntfy_code(exc)[0] == 42908:
-                    self.quota.mark_full(why)
-                    retryable = False
-                elif exc.code != 429 and exc.code < 500:
-                    retryable = False
-                else:
-                    retryable = True
-                    hint = _retry_after(exc)
-            except Exception as exc:  # noqa: BLE001 - 网络超时、重置、DNS 失败
-                why = _why(exc)
-                retryable = True
-            if retryable and i + 1 < self.ATTEMPTS and not self._stop_ev.is_set():
-                wait = max(self.RETRY_AFTER, min(hint, self.RETRY_AFTER_MAX))
+            except Exception as exc:
+                why, wait = self._ntfy_failure(exc)
+            if wait is not None and i + 1 < self.ATTEMPTS and not self._stop_ev.is_set():
                 log.info("开机读手机信箱没成（%s），%.0f 秒后再试一次", why, wait)
                 if self._wait(wait):
                     self.backlog_missed = True

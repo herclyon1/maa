@@ -169,6 +169,8 @@ def _widget_usable_for_day(widget: "dict | None", now: datetime, rec=None) -> "t
     _sec, snap_dt = _parse_server_time(raw_ts)
     if snap_dt is None:
         return False, "缺少可信服务器时间戳"
+    if isinstance(rec_at, datetime) and snap_dt < rec_at.astimezone(SERVER_TZ):
+        return False, "快照早于这趟任务结束"
     if snap_dt < reset_at:
         return False, f"记录时间 {snap_dt:%m-%d %H:%M} 早于今日 04:00 刷新线"
     if snap_dt > now_bj + _KURO_MAX_FUTURE_SKEW:
@@ -236,15 +238,12 @@ def fetch_wuwa_widget(
                 timeout=timeout,
                 opener=opener,
             )
-            hit = next(
-                (r for r in (roles if isinstance(roles, list) else [])
-                 if isinstance(r, dict) and _safe_int(r.get("gameId")) == 3),
-                None,
-            )
-            if not hit:
+            matches = {(str(r.get("roleId") or "").strip(), str(r.get("serverId") or "").strip())
+                       for r in (roles if isinstance(roles, list) else [])
+                       if isinstance(r, dict) and _safe_int(r.get("gameId")) == 3}
+            if len(matches) != 1:
                 return None
-            rid = str(hit.get("roleId") or "").strip()
-            sid = str(hit.get("serverId") or "").strip()
+            rid, sid = matches.pop()
             if not rid or not sid:
                 return None
         args = [("gameId", "3"), ("serverId", sid), ("roleId", rid), ("type", "1"), ("sizeType", "1")]
@@ -274,6 +273,8 @@ def fetch_wuwa_widget(
                 "库街区鸣潮小组件快照不可证属今日有效数据（%s），放弃采用，回落 OK-WW 日志",
                 snap_dt.strftime("%Y-%m-%d %H:%M") if snap_dt else "缺少 serverTime",
             )
+            return None
+        if str(widget.get("roleId", rid)) != rid or str(widget.get("serverId", sid)) != sid:
             return None
         out = {"role_id": rid, "server_id": sid, "server_time": srv_sec,
                "snapshot_at": snap_dt.isoformat(), "refreshed": refreshed}

@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from ark_relay.features.collector_maa import never_started as _maa_never_started, parse_maa_log
 from ark_relay.features.collector_maaend import _END_SANITY_SEC_PER_POINT, CLAIM_UNCONFIRMED, maaend_unreachable, parse_maaend_log, _maaend_all_done, _split_failed
-from ark_relay.features.outcome import _okww_error, okww_info, parse_okww_log, normalize_okww_log
+from ark_relay.features.outcome import _okww_error, okww_info, parse_okww_log, okww_daily_done
 from ark_relay.core.config import SERVER_TZ, RunRecord, Config
 from typing import Protocol
 collector = _sys.modules[__name__]
@@ -58,8 +58,6 @@ AUTOMAS_NAME_TZ = timezone(timedelta(hours=4))
 _LOG_TS = re.compile(r"^\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _MAA_SUCCESS = "Success!"
 _OKWW_EXITED = ("在完成任务前退出", "未连接游戏客户端")
-_OKWW_DONE = ("Daily Task Completed",
-              "Daily tasks finished. Battle Pass rewards skipped because the page was not detected.")
 
 # Results AUTO-MAS writes for an attempt it restarts right away. A real result
 # always follows, so such a record is neither a success nor a failure. The first
@@ -640,14 +638,10 @@ def _judge_result(raw: dict, json_path: Path, stem: str):
         script = prefix or "通用脚本"
         result = str(raw.get("general_result") or "")
         ok = result.strip() == _MAA_SUCCESS
-        # OK-WW exits or closes its hwnd within seconds of writing its end-of-run
-        # completion line; when AUTO-MAS sees that before its English success line,
-        # it records _OKWW_EXITED. OK-WW's own log decides: if it ended a line with
-        # _OKWW_DONE (not the start-of-round "每日任务已完成，开始传送并刷取4C声骸")
-        # and had no inner task error, the round is done.
-        if not ok and any(s in result for s in _OKWW_EXITED):
-            log_text = normalize_okww_log(_log_text(json_path))
-            if any(m in log_text for m in _OKWW_DONE) and not _okww_error(log_text):
+        # 窗口先于 AUTO-MAS 收尾消失时，按同一份日常收尾证据判定。
+        if script == "OK-WW" and not ok and any(s in result for s in _OKWW_EXITED):
+            log_text = _log_text(json_path)
+            if okww_daily_done(log_text) and not _okww_error(log_text):
                 ok = True
                 raw["okww_exit_race"] = True
         failed = [] if ok else ([result] if result else ["未知错误"])

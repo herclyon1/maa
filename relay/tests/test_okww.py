@@ -1091,7 +1091,7 @@ def _part_overlay_lifecycle_and_gates():
     tweak_root = _mk_upstream_tree({
         "BaseWWTask.py": BASE_WW.replace("def get_stamina(self):\n", "def get_stamina(self):\n        # comment\n\n", 1),
         "DailyTask.py": DAILY.replace("def claim_daily(self):\n", "def claim_daily(self):\n        # comment\n", 1),
-        "NightmareNestTask.py": NEST.replace("def find_nest(self):\n", "def find_nest(self):\n        # comment\n", 1),
+        "NightmareNestTask.py": NEST.replace("0.35, 0.25, 1, 0.96", "0.350, 0.25, 1.0, 0.960").replace("def find_nest(self):\n", "def find_nest(self):\n        # comment\n", 1),
     }, crlf_nest=True)
     check("harmless tweaks & CRLF: 0 drift", (ov.drift(tweak_root), ov.drift_line(tweak_root, tmpdir()),
           ov.drift(_mk_upstream_tree({"DailyTask.py": _upstream("v3.7.14-beta.2", "DailyTask")})),
@@ -1112,6 +1112,8 @@ def _part_overlay_lifecycle_and_gates():
         ("sig-kw", _mk_upstream_tree({"DailyTask.py": DAILY.replace("def claim_battle_pass(self):", "def claim_battle_pass(self, **kw):", 1)}), "sig"),
         ("sig-star", _mk_upstream_tree({"BaseWWTask.py": BASE_WW.replace("def get_stamina(self):", "def get_stamina(self, *a):", 1)}), "sig"),
         ("missing-hook", _mk_upstream_tree({"BaseWWTask.py": BASE_WW.replace("def openF2Book(", "def openF2Book_x(", 1)}), "missing-hook:openF2Book"),
+        ("conflict", _mk_upstream_tree({"NightmareNestTask.py": NEST.replace("counts = self.ocr(",
+            "self.ocr(0.35, 0.39, 1, 0.96, match=self.count_re); counts = self.ocr(")}), "top=unread"),
         ("top-unread", _mk_upstream_tree({"NightmareNestTask.py": NEST.replace("0.35, 0.25", "0.1, 0.9")}), "top=unread"),
         ("extra-broken", _mk_upstream_tree({"OtherBroken.py": "def bad(:\n"}), "syntax-error"),
     ]
@@ -1174,6 +1176,11 @@ def _part_overlay_lifecycle_and_gates():
         )
         with _with_modules(mods):
             return _overlay_ns({"__name__": "ark_overrides_rt_probe"})
+    missing = _rt_world(drop_on={"BaseWWTask": ("incr_drop", "use_stamina", "combat_once", "open_daily")})
+    check("missing upstream method cannot abort unrelated hooks",
+          (all(k in missing["_applied"] for k in all_six),
+           {x["what"] for x in missing["_skipped"]} >= {"TacetTask.use_stamina", "DailyTask.open_daily", "FarmEchoTask.incr_drop"}),
+          (True, True))
     ns_ok = _rt_world()
     check("runtime 6 contracts ok", (all(k in ns_ok["_applied"] for k in all_six), ns_ok["_skipped"], ns_ok["_adapted"]), (True, [], []))
     ns_sig = _rt_world(sig_ov={
@@ -1653,6 +1660,27 @@ def _part_daily_chests_and_battle_pass():
     # Closed season (11-11 fixture) vs real 09-29 miss & 10-06 clean log
     REAL_1111 = (fx_dir(HERE, "fixtures") / "okww-1111-battle-pass-closed.log").read_text(encoding="utf-8")
     OLD_1006 = (fx_dir(HERE, "fixtures") / "okww-1006-run.log").read_text(encoding="utf-8", errors="replace")
+    from ark_relay.core import collector
+    def verdicts(log):
+        daily = outcome.okww_checks(log, expect_nest=False, expect_stamina=False)
+        with _patched(collector, _log_text=lambda _: log):
+            def judge(script):
+                return collector._judge_result({"general_result": "在完成任务前退出"}, None, script + "-09-27-52")[2]
+            return (next(c.ok for c in daily if c.label == "每日任务跑完"), judge("OK-WW"), judge("other"))
+    changed = OLD_1006.replace("Daily Task Completed", "DailyTask finished")
+    stamp = "2026-10-06 09:27:52,233 "
+    for desc, log, ok in (
+        ("10/06 renamed", changed, True), ("3.8.35", no_bp_line, True),
+        ("other executor", changed.replace("TaskExecutor DailyTask:", "TaskExecutor OtherTask:"), False),
+        ("truncated", changed.split("Successfully Executed Task,")[0], False),
+        ("wrong order", changed.replace("claim mail", "claim other"), False),
+        ("later launch", changed + "\n" + stamp + "INFO MainThread ok:pyappify 1", False),
+        ("error", stamp + "ERROR TaskExecutor DailyTask:Daily Task Completed", False),
+        ("stack", stamp + "ERROR TaskExecutor DailyTask:oops\nDaily Task Completed", False),
+        ("ocr", stamp + "INFO TaskExecutor OCR:Daily Task Completed", False),
+        ("changelog", stamp + "INFO MainThread ok:Daily Task Completed", False),
+    ):
+        check("daily and exit race / " + desc, verdicts(log), (ok, ok, False))
     c11 = outcome.battle_pass_checks(REAL_1111)
     ch11 = outcome.okww_checks(REAL_1111, expect_nest=False, expect_stamina=False)
     check("bp closed season & old log", (
@@ -2332,6 +2360,7 @@ def _part_farm_hook_and_boss_material():
         def farm_tacet(self, daily=False, used_stamina=0, config=None, max_recovery_retries=3):
             EV.append(("farm_tacet", 180 - used_stamina if daily else 0, config))
             if self.farm_error: raise self.farm_error
+            return 60
         def use_stamina(self, once, must_use=0):
             self.read = self.get_stamina(); return self.result
     class ForgeryTask(BaseWWTask):
@@ -2352,7 +2381,9 @@ def _part_farm_hook_and_boss_material():
             used, ready = self.open_daily()
             if not ready and used < 180:
                 tgt = self.config.get("Which to Farm", self.support_tasks[0])
-                if tgt == self.support_tasks[0]: self.get_task_by_class(TacetTask).farm_tacet(daily=True, used_stamina=used, config=self.config)
+                if tgt == self.support_tasks[0]:
+                    spent = self.get_task_by_class(TacetTask).farm_tacet(daily=True, used_stamina=used, config=self.config)
+                    self.claim_tacet = spent > 0
                 elif tgt == self.support_tasks[1]: self.get_task_by_class(ForgeryTask).farm_forgery(daily=True, used_stamina=used, config=self.config)
                 else: self.get_task_by_class(SimulationTask).farm_simulation(daily=True, used_stamina=used, config=self.config)
                 self.sleep(4)
@@ -2444,7 +2475,17 @@ def _part_farm_hook_and_boss_material():
     Path(no_farm).write_text("")
     d_nf = _daily(180); d_nf.run()
     check("no-stamina flag blocks farm", ([e for e in EV if isinstance(e, tuple)], sum("刷体力已禁用" in m for m in d_nf.farms[TacetTask].logs)), ([], 1))
+    disabled = _daily(120); disabled.run()
     os.remove(no_farm)
+    boss_path = Path(no_farm).with_suffix(".boss"); boss_path.touch()
+    old_boss = ns["BOSS_MATERIAL_FILE"], ns["_boss_material"]
+    try:
+        ns["BOSS_MATERIAL_FILE"], ns["_boss_material"] = str(boss_path), lambda t: 60
+        boss = _daily(120); boss.run()
+    finally:
+        ns["BOSS_MATERIAL_FILE"], ns["_boss_material"] = old_boss
+    check("TacetTask returns spent only for actual tacet runs", (d.claim_tacet, disabled.claim_tacet, boss.claim_tacet),
+          (True, False, False))
 
     # 周本优先铁律：本周周本未结清时必先打周本再刷日常体力，末尾不重复；周本未完成（失败或跳过）严禁刷日常体力与补刷体力
     def _daily_weekly(used=0, points=0, weekly_mode="ok"):
@@ -2491,6 +2532,9 @@ def _part_farm_hook_and_boss_material():
         EV[0], EV.count("weekly_boss_first"), any(isinstance(e, tuple) and e[0] == "farm_forgery" for e in EV),
     ), ("weekly_boss_first", 1, True))
 
+    dw_block = _daily_weekly(used=0, weekly_mode="short")
+    dw_block.config["Which to Farm"] = SUPPORT[0]; dw_block.run()
+    check("weekly block returns numeric zero to DailyTask", dw_block.claim_tacet, False)
     dw_short = _daily_weekly(used=0, weekly_mode="short")
     dw_short.run()
     dw_err = _daily_weekly(used=180, weekly_mode="err")

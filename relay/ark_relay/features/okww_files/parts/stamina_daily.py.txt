@@ -467,7 +467,7 @@ def _install_hooks():
         BaseWWTask.tr = lambda self, message, *a, **kw: message
 
     # -- 4C 刷声骸/周本：限制连续失败次数，主动停机按失败收尾 --------------------
-    farm_run = FarmEchoTask.run
+    farm_run = getattr(FarmEchoTask, "run", None)
 
     @override(FarmEchoTask, "run")
     def run(self, retries=3):
@@ -497,7 +497,7 @@ def _install_hooks():
         return got
 
     # -- 4C 刷声骸：大世界复活后留在原地接着刷，副本内复活照上游退本重传 ----------
-    farm_combat = FarmEchoTask.combat_once
+    farm_combat = getattr(FarmEchoTask, "combat_once", None)
 
     @override(FarmEchoTask, "combat_once")
     def combat_once(self, *a, **kw):
@@ -510,7 +510,7 @@ def _install_hooks():
             return None
 
     # -- 周本进本前：读本周剩余次数与 Boss 名称，0/3 跳过、回读不对立刻停机 --------
-    pick_level = FarmEchoTask.click_configured_boss_level
+    pick_level = getattr(FarmEchoTask, "click_configured_boss_level", None)
 
     @override(FarmEchoTask, "click_configured_boss_level")
     def click_configured_boss_level(self):
@@ -696,38 +696,36 @@ def _install_hooks():
         return current, back_up, (current + back_up if got else -1)
 
     # -- 无音区结算页留一张截图，供日报与复盘查验掉落；显式标记领奖框上下文替代调用栈名探测 ---
-    tacet_stamina = TacetTask.use_stamina
+    def _in_dialog(original, self, *a, **kw):
+        prev = getattr(self, "_ark_in_stamina_dialog", False)
+        self._ark_in_stamina_dialog = True
+        try:
+            return original(self, *a, **kw)
+        finally:
+            self._ark_in_stamina_dialog = prev
+
+    tacet_stamina = getattr(TacetTask, "use_stamina", None)
 
     @override(TacetTask, "use_stamina")
     def use_stamina(self, *a, **kw):
-        prev_in_dialog = getattr(self, "_ark_in_stamina_dialog", False)
-        self._ark_in_stamina_dialog = True
-        try:
-            can_continue, used = tacet_stamina(self, *a, **kw)
-        finally:
-            self._ark_in_stamina_dialog = prev_in_dialog
+        can_continue, used = _in_dialog(tacet_stamina, self, *a, **kw)
         if not can_continue:
             _shot(self, "tacet_drops")
         return can_continue, used
 
-    for _stamina_cls in (ForgeryTask, SimulationTask):
-        _orig_use = getattr(_stamina_cls, "use_stamina", None)
-        if callable(_orig_use):
-            def _wrap_use_stamina(orig):
-                def _wrapped(self, *a, **kw):
-                    prev_in_dialog = getattr(self, "_ark_in_stamina_dialog", False)
-                    self._ark_in_stamina_dialog = True
-                    try:
-                        return orig(self, *a, **kw)
-                    finally:
-                        self._ark_in_stamina_dialog = prev_in_dialog
-                return _wrapped
-            override(_stamina_cls, "use_stamina")(_wrap_use_stamina(_orig_use))
+    def _wrap_use_stamina(orig):
+        def _wrapped(self, *a, **kw):
+            return _in_dialog(orig, self, *a, **kw)
+        return _wrapped
+
+    for cls in (ForgeryTask, SimulationTask):
+        if callable(orig := getattr(cls, "use_stamina", None)):
+            override(cls, "use_stamina")(_wrap_use_stamina(orig))
 
     # -- 日常：每趟重置顶下线/已刷体力标记；本周周本未结清时必先打周本，未完成禁刷日常体力 ---
     farm_called = {"ran": False}
     weekly_stamina_block = {"blocked": False, "reason": ""}
-    daily_run = DailyTask.run
+    daily_run = getattr(DailyTask, "run", None)
 
     @override(DailyTask, "run")
     def daily(self):
@@ -790,7 +788,7 @@ def _install_hooks():
             weekly_stamina_block["blocked"] = False
             weekly_stamina_block["reason"] = ""
 
-    open_daily = DailyTask.open_daily
+    open_daily = getattr(DailyTask, "open_daily", None)
 
     @override(DailyTask, "open_daily")
     def open_daily_record(self):
@@ -800,18 +798,18 @@ def _install_hooks():
 
     # -- 刷体力钩子：禁用标记生效时不花波片；培养目标标记在时专刷强敌；默认刷到空 --
     def _farm_hook(cls, name):
-        original = getattr(cls, name)
+        original = getattr(cls, name, None)
+        # DailyTask 用 spent > 0 决定是否再开无音区宝箱。强敌消耗不算无音区消耗。
+        skipped = 0 if cls is TacetTask else None
 
         def hooked(self, *a, **kw):
-            if weekly_stamina_block["blocked"]:
-                farm_called["ran"] = True
-                self.log_info(f"周本未完成（{weekly_stamina_block['reason']}），按铁律禁止刷日常体力，这一趟不花波片")
-                return None
-            if os.path.exists(NO_STAMINA_FLAG):
-                farm_called["ran"] = True
-                self.log_info("刷体力已禁用（标记文件在），这一趟不花波片")
-                return None
             farm_called["ran"] = True
+            if weekly_stamina_block["blocked"]:
+                self.log_info(f"周本未完成（{weekly_stamina_block['reason']}），按铁律禁止刷日常体力，这一趟不花波片")
+                return skipped
+            if os.path.exists(NO_STAMINA_FLAG):
+                self.log_info("刷体力已禁用（标记文件在），这一趟不花波片")
+                return skipped
             kw.pop("daily", None)
             kw.pop("used_stamina", None)
             if cls is TacetTask and os.path.exists(BOSS_MATERIAL_FILE):
@@ -828,7 +826,7 @@ def _install_hooks():
                         raise
                     except Exception as em:  # noqa: BLE001
                         self.log_info(f"{BOSS_LINE}出错后回主界面失败（{em!r}）")
-                return None
+                return skipped
             return original(self, *a, **kw)
 
         override(cls, name)(hooked)

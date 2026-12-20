@@ -400,27 +400,9 @@ def _read(req, url: str, data: "bytes | None", timeout: int) -> bytes:
     a reset, DNS, a gateway's 502 / 503 / 504; any other HTTP status is the site's
     answer) is tried again after _RETRY_PAUSE (rotating to another resolved CDN edge
     IP when available); the last failure is raised."""
-    tried_ips: set[str] = set()
-    pin_ip = ""
-    attempt = 0
-    while True:
-        peer_box = [""]
-        try:
-            return _read_once(req, url, data, timeout, pin_ip=pin_ip, peer_box=peer_box)
-        except Exception as exc:
-            if not netretry.transient(exc):
-                raise
-            alt = netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip,
-                                       opener=urllib.request.urlopen)
-            cap = 3 if alt else 2
-            if attempt + 1 >= cap:
-                raise
-            pin_ip = alt
-            note = f"（换地址 {alt}）" if alt else ""
-            log.info("%s 第一次没读完（%s: %s），%.0f 秒后再读一次%s",
-                     url, type(exc).__name__, exc, _RETRY_PAUSE, note)
-        _pause(_RETRY_PAUSE)
-        attempt += 1
+    def read(pin, peer):
+        return _read_once(req, url, data, timeout, pin_ip=pin, peer_box=peer)
+    return netretry.cdn_read(url, read, opener=urllib.request.urlopen, log=log, pause=_RETRY_PAUSE, sleep=_pause)[0]
 
 
 def _read_once(req, url: str, data: "bytes | None", timeout: int, *,
@@ -1138,26 +1120,10 @@ def collect(now: datetime, *, skland_token: str = "",
     if sk_get is None and skland_token:
         try:
             from ark_relay.core import skland  # noqa: PLC0415 - needed only here
-            try:
-                cred = skland.login(skland_token)
-            except Exception as exc:
-                if not netretry.transient(exc):
-                    raise
-                log.info("森空岛登录第一次没读完（%s: %s），%.0f 秒后再试一次",
-                         type(exc).__name__, exc, _RETRY_PAUSE)
-                _pause(_RETRY_PAUSE)
-                cred = skland.login(skland_token)
+            cred = skland.login(skland_token)
 
             def sk_get(path):
-                try:
-                    return skland.get(cred, path)
-                except Exception as exc:
-                    if not netretry.transient(exc):
-                        raise
-                    log.info("森空岛 %s 第一次没读完（%s: %s），%.0f 秒后再读一次",
-                             path, type(exc).__name__, exc, _RETRY_PAUSE)
-                    _pause(_RETRY_PAUSE)
-                    return skland.get(cred, path)
+                return skland.get(cred, path)
         except Exception:
             from ark_relay.features import errwatch  # noqa: PLC0415
             log.warning("森空岛登录失败，终末地卡池这一行不出", exc_info=True, extra=errwatch.no_hold())
@@ -1225,6 +1191,8 @@ def _announced(state_dir, now: datetime) -> "dict[str, tuple[datetime, str, date
         day += timedelta(days=1)
         try:
             snap = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(snap, dict) or any(not isinstance(snap.get(k, {}), dict) for k in ("next", "until")):
+                raise ValueError("卡池记录格式不对")
         except FileNotFoundError:
             _SNAP_ERRS.intersection_update({k for k in _SNAP_ERRS if k[0] != str(f)})
             continue
@@ -1237,13 +1205,20 @@ def _announced(state_dir, now: datetime) -> "dict[str, tuple[datetime, str, date
                 log.warning("卡池前一天历史记录（%s）读不出来，跨日核对暂跳过这一天", f.stem,
                             extra=errwatch.no_hold())
             continue
-        _SNAP_ERRS.intersection_update({k for k in _SNAP_ERRS if k[0] != str(f)})
+        errors = set()
         until = snap.get("until") or {}
-        for game, (w, who) in (snap.get("next") or {}).items():
+        for game, item in snap.get("next", {}).items():
             try:
+                if not isinstance(item, list) or len(item) != 2 or not isinstance(item[1], str):
+                    raise ValueError("预告缺少时间或名称")
+                w, who = item
                 start = datetime.strptime(w, "%Y-%m-%d %H:%M") if w else None
                 end = datetime.strptime(until[game], "%Y-%m-%d %H:%M") if until.get(game) else None
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                errors.add((str(f), game))
+                if (str(f), game) not in _SNAP_ERRS:
+                    from ark_relay.features import errwatch  # noqa: PLC0415
+                    log.warning("卡池历史记录 %s 的 %s 无法核对：%s", f.stem, game, exc, extra=errwatch.no_hold())
                 continue
             if start is None or not who:
                 continue
@@ -1252,6 +1227,8 @@ def _announced(state_dir, now: datetime) -> "dict[str, tuple[datetime, str, date
                 continue
             if game not in out or start >= out[game][0]:
                 out[game] = (start, who, end, f.name)
+        _SNAP_ERRS.intersection_update({k for k in _SNAP_ERRS if k[0] != str(f)} | errors)
+        _SNAP_ERRS.update(errors)
     return out
 
 

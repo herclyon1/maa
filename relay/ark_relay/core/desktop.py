@@ -272,7 +272,7 @@ _OCR_ENHANCE_MAX_DIM = 1640.0
 _BRIGHT_SURFACE_LUT = [255 if v >= 180 else 0 for v in range(256)]
 
 
-def _focus_window(focus: str) -> "tuple[bool, tuple[int, int, int, int] | None, str]":
+def _focus_window(focus: str) -> "tuple[int, tuple[int, int, int, int] | None, str]":
     """在当前交互桌面（Session 1）按进程名定位并置前台目标窗口。"""
     import win32gui  # noqa: PLC0415 - Windows only
     import win32process  # noqa: PLC0415
@@ -301,7 +301,7 @@ def _focus_window(focus: str) -> "tuple[bool, tuple[int, int, int, int] | None, 
         except Exception:  # noqa: BLE001 - EnumWindows returns False -> pywintypes.error(0)
             pass
     if not hwnd:
-        return False, None, f"focus: 没有 {focus} 的窗口"
+        return 0, None, f"focus: 没有 {focus} 的窗口"
     win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE
     try:
         win32gui.SetForegroundWindow(hwnd)
@@ -309,12 +309,14 @@ def _focus_window(focus: str) -> "tuple[bool, tuple[int, int, int, int] | None, 
         log.debug("SetForegroundWindow 失败（%s）", focus, exc_info=True)
     time.sleep(0.8)
     try:
+        if win32gui.GetForegroundWindow() != hwnd:
+            return 0, None, f"focus: {focus} 未在前台"
         l_px, t_px, r_px, b_px = win32gui.GetWindowRect(hwnd)
         if r_px > l_px and b_px > t_px:
-            return True, (int(l_px), int(t_px), int(r_px), int(b_px)), desc
+            return hwnd, (int(l_px), int(t_px), int(r_px), int(b_px)), desc
     except Exception:  # noqa: BLE001
         pass
-    return True, None, desc
+    return 0, None, f"focus: {focus} 无有效窗口边界"
 
 
 def _in_win(entry: dict, win: "tuple[int, int, int, int] | None") -> bool:
@@ -325,7 +327,7 @@ def _in_win(entry: dict, win: "tuple[int, int, int, int] | None") -> bool:
         return True
     mx = float(entry.get("x") or 0) + float(entry.get("w") or 0) / 2.0
     my = float(entry.get("y") or 0) + float(entry.get("h") or 0) / 2.0
-    return win[0] <= mx <= win[2] and win[1] <= my <= win[3]
+    return win[0] <= mx < win[2] and win[1] <= my < win[3]
 
 
 def _ocr_window_2x(shot_path: Path, win: "tuple[int, int, int, int] | None",
@@ -398,9 +400,9 @@ def _run_local(actions: list[dict], focus: str | None, shot: Path, *,
         win_rect: tuple[int, int, int, int] | None = None
         focus_missing = False
         if focus:
-            found, win_rect, desc = (focus_fn or _focus_window)(focus)
+            hwnd, win_rect, desc = (focus_fn or _focus_window)(focus)
             logs.append(desc)
-            if not found:
+            if not hwnd or not win_rect or win_rect[2] <= win_rect[0] or win_rect[3] <= win_rect[1]:
                 focus_missing = out["focus_missing"] = True
         lines: list[dict] | None = None
         ocr = ocr_fn or _winrt_ocr_lines
@@ -440,9 +442,11 @@ def _run_local(actions: list[dict], focus: str | None, shot: Path, *,
                     if (hit := Screen(_to_lines(lines)).find(want)) is None:
                         logs.append(f"click_text: 屏幕上没有「{want.replace(' ', '')}」")
                         continue
-                    logs.append(f"click_text: 点了「{hit.text}」")
                     pt = hit.center
                 x, y = pt
+                if focus and not _in_win({"x": x, "y": y}, win_rect):
+                    logs.append(f"skip click: 点 ({x},{y}) 已不在 {focus} 窗口内")
+                    continue
                 if click_fn is not None:
                     click_fn(x, y)
                 else:
@@ -450,10 +454,22 @@ def _run_local(actions: list[dict], focus: str | None, shot: Path, *,
                     u32 = ctypes.windll.user32
                     u32.SetCursorPos(x, y)
                     time.sleep(0.25)
+                    if focus:
+                        # OCR 和移动鼠标期间可能重启、移窗或被抢前台；旧坐标不能继续用。
+                        import win32api  # noqa: PLC0415
+                        import win32gui  # noqa: PLC0415
+                        hit_window = win32gui.WindowFromPoint(pt)
+                        if (win32gui.GetForegroundWindow() != hwnd or win32gui.GetWindowRect(hwnd) != win_rect
+                                or win32api.GetCursorPos() != pt or not hit_window
+                                or (hit_window != hwnd and not u32.IsChild(hwnd, hit_window))):
+                            logs.append("skip click: 窗口已变化或被遮挡")
+                            continue
                     u32.mouse_event(0x0002, 0, 0, 0, 0)
                     time.sleep(0.06)
                     u32.mouse_event(0x0004, 0, 0, 0, 0)
                     time.sleep(1.2)
+                if act == "click_text":
+                    logs.append(f"click_text: 点了「{hit.text}」")
                 out["clicked"].append([x, y])
                 logs.append(f"click {x},{y}")
             else:

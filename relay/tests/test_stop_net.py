@@ -9,6 +9,76 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _parts import check, run_parts, tmpdir
 
 
+def _part_stop_post_budget():
+    from email.utils import formatdate
+    from unittest.mock import MagicMock, Mock, patch
+    from urllib.error import HTTPError
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import app_main
+    from ark_relay.features.phone_parts import channel as ch
+
+    box = ch.Mailbox("arktest-topic", "1234", tmpdir(), cos=object())
+    box._sleep = Mock()
+    ok = MagicMock()
+    ok.__enter__.return_value.status = 200
+    with patch.object(ch.time, "monotonic", return_value=10), patch.object(ch.time, "time", return_value=0):
+        app_main._stop_notice_limits(box, 10)
+        for hint in ("30", formatdate(45, usegmt=True)):
+            busy = HTTPError("https://x.invalid", 503, "busy", {"Retry-After": hint}, None)
+            with (patch.object(ch, "cos_put", return_value=None) as put,
+                  patch("urllib.request.urlopen", side_effect=[busy, ok]) as post, patch.object(ch.log, "warning") as warn):
+                check("停止时不能抢跑 Retry-After，COS 成功仍保留单边告警", (
+                    box.publish({"at": 1}), put.call_args.args[-1] < 6, post.call_count, box._sleep.called,
+                    warn.call_count), (True, True, 1, False, 1))
+        with (patch.object(box.quota, "add", side_effect=OSError("disk full")),
+              patch("urllib.request.urlopen", return_value=ok) as post, patch.object(ch.log, "exception") as alarm):
+            check("已送达后记账失败只报错、不重发", (box._post(b"x", "state"), post.call_count, alarm.call_count),
+                  (True, 1, 1))
+        box.stop_deadline = 12
+        box._sleep.side_effect = lambda _: setattr(box, "stop_deadline", 10)
+        with patch("urllib.request.urlopen", side_effect=[TimeoutError(), ok]) as post:
+            check("只剩两秒就只给两秒，退避超时不再发也不再开下一片", (
+                box._post(b"x", "state"), box._post(b"y", "state"), post.call_count, post.call_args.kwargs["timeout"]),
+                (False, False, 1, 2))
+
+
+def _part_preupdate_final_alert():
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import boot_stages as boot
+    from ark_relay.features import preupdate as pu
+
+    cfg = SimpleNamespace(automas_dir=tmpdir(), state_dir=tmpdir())
+    version = "v5.10.0"
+    current = {"version_name": version}
+    paths = set(pu._MAS_CORE_PATHS + pu._MAS_V510_UPDATE_PATHS)
+    with (patch.multiple(boot, _stop_requested=lambda: False, _seconds_to_next_queue=lambda *_: 9999,
+                         await_backend=lambda *_: (True, 0)),
+          patch.multiple(pu, going_down=lambda: False, wanted_today=lambda _, kind=None: bool(kind),
+                         should_run=lambda *_: True, _mas_update_settings=lambda _: {}, _live_version=lambda: version),
+          patch.object(pu.log, "warning") as early):
+        for answers, schema, alerts in (([TimeoutError(), current], paths, 0), ([TimeoutError()] * 2, paths, 1),
+                                        ([current] * 2, None, 1)):
+            log, notifier = Mock(), Mock()
+            notifier.send.return_value = []
+            with (patch.object(pu, "_mas_openapi_paths", return_value=schema),
+                  patch.object(pu, "_mas_query_mirrorchyan", side_effect=answers) as query, patch.object(pu, "mark_run") as mark):
+                boot._stage_preupdate(cfg, notifier, log)
+                check("预更新仅最终未确认告警，且状态不能记为已确认", (
+                    query.call_count, early.call_count, notifier.send.call_count, log.warning.call_count,
+                    mark.call_args.kwargs["clean"]), (2, 0, alerts, alerts, not alerts))
+        carry, problems = {"from": version, "to": "v5.10.1"}, []
+        with (patch.object(pu, "_wait_for_version", return_value="v5.10.1"),
+              patch.object(pu, "_mas_openapi_paths", return_value=paths) as schema_check,
+              patch.object(pu, "_mas_query_mirrorchyan") as query):
+            result = pu.run_automas(cfg.automas_dir, problems=problems, carry=carry)
+            check("安装已启动只补验结果，不重复走下载和安装", (
+                "已更新" in result, query.call_count, schema_check.call_count, carry, problems), (True, 0, 1, {}, []))
+
+
 def _part_stop_push_slow_network():
     import os
     import socket
@@ -132,7 +202,7 @@ def _part_stop_push_slow_network():
         before = LOG.read_text(encoding="utf-8") if LOG.exists() else ""
         real_limits = app_main._stop_push_limits
         if not limits:
-            app_main._stop_push_limits = lambda box: None
+            app_main._stop_push_limits = lambda *args: None
         t0 = time.monotonic()
         try:
             code = app_main.stop_push(wait_s=wait_s)
@@ -321,4 +391,5 @@ def _part_netretry_budget_overshoot():
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_stop_push_slow_network, _part_netretry_budget_overshoot]))
+    sys.exit(run_parts([_part_stop_push_slow_network, _part_netretry_budget_overshoot,
+                        _part_stop_post_budget, _part_preupdate_final_alert]))

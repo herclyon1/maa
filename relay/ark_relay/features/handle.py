@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import dataclasses
+from collections import Counter
 import shutil
 import time
 from pathlib import Path
@@ -785,8 +786,7 @@ def _confirm_unreachable(eng, rec: RunRecord) -> None:
     raw = rec.raw   # RunRecord.raw defaults to a dict
     shape = raw.pop("maaend_unreachable", None) or raw.get("maaend_unreachable_shape")
     launch_failed = (
-        not shape
-        and not raw.get("tasks_done")
+        not raw.get("tasks_done")
         and (
             any("游戏启动失败" in str(t) for t in (rec.failed_tasks or ()))
             or "游戏启动失败" in str(raw.get("result") or "")
@@ -1002,8 +1002,16 @@ def _healed_title(eng, rec: RunRecord, day: str) -> str:
     return texts.self_healed(rec.script)
 
 
-def _judged(rec: RunRecord, checks: list, who: str, **extra) -> "dict | None":
-    """outcome.verdict(checks, who): what the ledger keeps; outcome.text renders it."""
+def _judged(rec: RunRecord, checks: list, who: str, *, previous=None):
+    """开机复核时，配置变更导致旧失败项消失、跳过或待重试，都不能当作做完。"""
+    if previous:
+        passed = Counter(c.key or c.label for c in checks if c.ok and c.kind not in (outcome.SKIPPED, outcome.RETRY))
+        if not passed or not isinstance(previous, (str, dict)):
+            return previous
+        if isinstance(previous, dict):
+            failed = Counter(c.get("key") or c["label"] for c in previous["checks"] if not c["ok"])
+            if previous.get("who", rec.script) != rec.script or not failed or failed - passed:
+                return previous
     return outcome.verdict(checks, who)
 
 
@@ -1016,7 +1024,7 @@ def _activity_topup(eng, rec: RunRecord, text: str, checks: list) -> None:
         log.warning("鸣潮活跃晚班补没记上", exc_info=True)
 
 
-def _verify_outcome(eng, rec: RunRecord, *, recheck: bool = False) -> "dict | str | None":
+def _verify_outcome(eng, rec: RunRecord, *, recheck: dict | str | None = None) -> "dict | str | None":
     """Check against the evidence what this round actually accomplished; returns None when everything was done.
 
     The criteria live in `outcome.py`, with samples taken from real logs. This
@@ -1052,7 +1060,7 @@ def _verify_outcome(eng, rec: RunRecord, *, recheck: bool = False) -> "dict | st
                 checks = outcome.okww_checks(text, expect_nest=expect_nest, only_nest=only)
             if not recheck:
                 _activity_topup(eng, rec, text, checks)
-            return _judged(rec, checks, "OK-WW", expect_nest=expect_nest, only_nest=only)
+            return _judged(rec, checks, "OK-WW", previous=recheck)
         if rec.script == "MAA":
             # Only MAA's own log is read: AUTO-MAS's history carries no per-
             # subtask success or failure.
@@ -1085,7 +1093,7 @@ def _verify_outcome(eng, rec: RunRecord, *, recheck: bool = False) -> "dict | st
                     and (short := outcome.maa_sanity_short(maa_log))):
                 _push_sanity_short(eng, rec, short, "理智作战", "没刷", booked_ok=True, annihilation=False)
             return _judged(rec, outcome.maa_checks(
-                maa_log, raw=rec.raw, expect_fight=expect_fight, stage=cfg_stage), "MAA")
+                maa_log, raw=rec.raw, expect_fight=expect_fight, stage=cfg_stage), "MAA", previous=recheck)
         if rec.script == "MaaEnd":
             # AUTO-MAS closes a retry round with one more record whose whole log is
             # MAAEND_NOTHING_TO_RUN_LOG - bookkeeping, not a run: judged as one it would
@@ -1094,7 +1102,7 @@ def _verify_outcome(eng, rec: RunRecord, *, recheck: bool = False) -> "dict | st
             # 若真实跑了一半的日志里夹带「没有可执行任务」字样，绝不跳过核对！
             if _is_maaend_nothing_to_run_stub(text):
                 log.info("%s 是 AUTO-MAS 的收尾记录（没有可执行任务），不是一趟运行，不核对", rec.run_id)
-                return None
+                return recheck
             # Bounded above like MAA's log: a round judged late must not take the
             # later rounds' pictures and lines as its own.
             until = collector_maaend.round_until(rec)
@@ -1112,7 +1120,7 @@ def _verify_outcome(eng, rec: RunRecord, *, recheck: bool = False) -> "dict | st
             # The pictures go with the checks: machine check #29 judges this booking
             # on the very same set (runs._c29).
             return _judged(rec, outcome.maaend_checks(both, shots, own_log=own, maaend_dir=eng.cfg.maaend_dir),
-                           "MaaEnd", shots=shots)
+                           "MaaEnd", previous=recheck)
     except Exception as exc:
         log.exception("结果核对本身出错")
         # None would mean "everything was done"; a check that crashed has
@@ -1120,7 +1128,7 @@ def _verify_outcome(eng, rec: RunRecord, *, recheck: bool = False) -> "dict | st
         # (this function only decides whether to say one extra thing).
         return (f"{rec.script} 这一轮的结果核对没跑成（{type(exc).__name__}: "
                 f"{exc}），所以「干成了没有」这次没人验过。")
-    return None
+    return recheck
 
 
 def recheck_incomplete_entries(eng, now: datetime) -> int:
@@ -1128,42 +1136,27 @@ def recheck_incomplete_entries(eng, now: datetime) -> int:
     若按现行规则重验原运行日志已全部通过，则清掉旧版遗留的未完成标记，避免修完部署后仍误拦关机。"""
     from ark_relay.core import collector  # noqa: PLC0415
     day = now.strftime("%Y-%m-%d")
-    entries = eng.state.read_ledger(day)
-    if not entries:
-        return 0
     cleared = 0
-    history_dir = getattr(getattr(eng, "cfg", None), "history_dir", None)
-    for e in entries:
-        if not (e.get("ok") and e.get("incomplete")):
+    for e in eng.state.read_ledger(day):
+        previous = e.get("incomplete")
+        if not previous or not e.get("ok") or not e.get("run_id") or e.get("transitional"):
             continue
-        script = str(e.get("script") or "")
-        run_id = str(e.get("run_id") or "")
-        if script not in ("OK-WW", "MAA", "MaaEnd") or not run_id:
-            continue
-        log_path = collector.resolve_history_log(history_dir, e)
-        if script in ("OK-WW", "MaaEnd") and (log_path is None or not log_path.is_file()):
+        if e["script"] not in ("OK-WW", "MAA", "MaaEnd"):
             continue
         try:
-            started = datetime.fromisoformat(str(e["started"])).astimezone(SERVER_TZ)
-            finished = datetime.fromisoformat(str(e["finished"])).astimezone(SERVER_TZ)
-        except (KeyError, TypeError, ValueError):
+            if not isinstance(e.get("raw", {}), dict):
+                raise ValueError("raw 不是对象")
+            rec = collector.payload_to_record(dict(e, duration_known=e.get("duration_known", False)))
+        except (TypeError, ValueError, OverflowError):
+            log.exception("账本记录 %s 无法复核，保留未完成项", e["run_id"])
             continue
-        rec = RunRecord(
-            run_id=run_id,
-            script=script,
-            user=str(e.get("user") or ""),
-            started=started,
-            finished=finished,
-            ok=True,
-            failed_tasks=[],
-            raw=dict(e.get("raw") or {}),
-            log_path=log_path,
-            duration_known=bool(e.get("duration_known")),
-        )
-        if _verify_outcome(eng, rec, recheck=True) is None:
-            if eng.state.mark_incomplete(day, run_id, ""):
+        rec.log_path = collector.resolve_history_log(eng.cfg.history_dir, e)
+        if rec.script != "MAA" and rec.log_path is None:
+            continue
+        if _verify_outcome(eng, rec, recheck=previous) is None:
+            if eng.state.mark_incomplete(day, rec.run_id, "", expected=previous):
                 cleared += 1
-                log.info("按现行规则复核今日账本 %s：全部核对已通过，已清除旧版遗留的未完成标记", run_id)
+                log.info("按现行规则复核今日账本 %s：全部核对已通过，已清除旧版遗留的未完成标记", rec.run_id)
     return cleared
 
 

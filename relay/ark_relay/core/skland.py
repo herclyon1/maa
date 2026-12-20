@@ -146,47 +146,24 @@ def _open(req: urllib.request.Request) -> dict:
             return open_domestic_url(r, timeout=timeout, pin_ip=pin_ip, opener=urllib.request.urlopen,
                                      peer_out=peer_out)
 
-    url, safe_url = req.full_url, req.full_url.split("?", 1)[0]
-    tried_ips, pin_ip, attempt = set(), "", 0
-    while True:
-        peer_box = [""]
+    def read(pin, peer):
+        with open_url(req, timeout=_TIMEOUT, pin_ip=pin, peer_out=peer) as r:
+            peer[0] = peer[0] or netretry.response_peer_ip(r)
+            return _read(r)
+
+    try:
+        return netretry.cdn_read(req.full_url, read, opener=urllib.request.urlopen, log=log, pause=_RETRY_PAUSE, sleep=_sleep, attempts=_ATTEMPTS)[0]
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            _invalidate_sync()
         try:
-            with open_url(req, timeout=_TIMEOUT, pin_ip=pin_ip, peer_out=peer_box) as r:
-                if not peer_box[0]:
-                    peer_box[0] = netretry.response_peer_ip(r)
-                return _read(r)
-        except Exception as exc:
-            is_http = isinstance(exc, urllib.error.HTTPError)
-            if not peer_box[0]:
-                peer_box[0] = (netretry.response_peer_ip(exc) if is_http else "") or pin_ip
-            if is_http and exc.code in (401, 403):
-                _invalidate_sync()
-            trans = netretry.transient(exc)
-            alt = (netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip, opener=urllib.request.urlopen)
-                   if (trans and _ATTEMPTS > 1) else "")
-            cap = 1 if _ATTEMPTS <= 1 else (max(_ATTEMPTS, 3) if alt else _ATTEMPTS)
-            if not trans or attempt + 1 >= cap:
-                if is_http:
-                    try:
-                        body = _read(exc)
-                    except Exception:  # noqa: BLE001 - no readable body: the bare HTTP error is all there is
-                        body = None
-                    if isinstance(body, dict):
-                        raise SklandError(f"森空岛拒绝了请求（HTTP {exc.code}）：code={body.get('code')} "
-                                          f"{body.get('message') or body.get('msg') or ''}".rstrip()) from exc
-                    raise exc from None
-                raise
-            if is_http and getattr(exc, "fp", None) is not None:
-                exc.close()
-            pin_ip = alt
-            note = f"（换地址 {alt}）" if alt else ""
-            if is_http:
-                log.info("森空岛 %s 回了 %d，%.0f 秒后再试一次%s", safe_url, exc.code, _RETRY_PAUSE, note)
-            else:
-                log.info("森空岛 %s 没读完（%s: %s），%.0f 秒后再试一次%s",
-                         safe_url, type(exc).__name__, exc, _RETRY_PAUSE, note)
-        _sleep(_RETRY_PAUSE)
-        attempt += 1
+            body = _read(exc)
+        except Exception:  # 无法读取正文时，保留原始 HTTP 错误
+            body = None
+        if isinstance(body, dict):
+            raise SklandError(f"森空岛拒绝了请求（HTTP {exc.code}）：code={body.get('code')} "
+                              f"{body.get('message') or body.get('msg') or ''}".rstrip()) from exc
+        raise
 
 
 def _post(url: str, payload: dict, headers: dict | None = None) -> dict:

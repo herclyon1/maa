@@ -15,13 +15,12 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
 import time
-import urllib.error
 from urllib.parse import urlsplit as _urlsplit
 from datetime import datetime
 from ark_relay.core import notify as netretry
 from ark_relay.core.config import SERVER_TZ
 from ark_relay.features import selfcheck as tape
-from ark_relay.features.needtable import ForbiddenOverseasError, open_domestic_url
+from ark_relay.features.needtable import open_domestic_url
 
 _URL = ("https://game-hub.hypergryph.com/bulletin/v2/aggregate"
         "?lang=zh-cn&platform=Windows&channel=1&type=0"
@@ -217,48 +216,30 @@ def _get(url: str, timeout: "float | None" = None) -> str:
     if pin_map is not None and host and netretry.is_real_urlopen(urllib.request.urlopen):
         with _PIN_LOCK:
             cached_pin = pin_map.get(host, "")
-    first, tried_ips, pin_ip, i = "", set(), cached_pin, 0
-    while True:
-        peer_box = [""]
+
+    def read(pin, peer):
         try:
-            page = _try(req, _limit(timeout), pin_ip=pin_ip, peer_box=peer_box)
-        except ForbiddenOverseasError as exc:
-            tape.answer("web", url, error=exc)
-            raise
-        except Exception as exc:  # timeout, reset, DNS, or transient gateway 502/503/504
-            if pin_map is not None and host and pin_ip:
+            return _try(req, _limit(timeout), pin_ip=pin, peer_box=peer)
+        except Exception:
+            if pin and pin_map is not None:
                 with _PIN_LOCK:
-                    if pin_map.get(host) == pin_ip:
-                        pin_map.pop(host, None)
-            is_http = isinstance(exc, urllib.error.HTTPError)
-            # The site's answer is not tried again; a gateway's 502 / 503 / 504 is the
-            # network in front of it and is (netretry.transient; dispatch relay-opt-round3-1108 O-03).
-            transient = netretry.transient(exc) if is_http else True
-            alt = netretry.next_cdn_ip(url, tried_ips, peer_box[0], pin_ip, opener=urllib.request.urlopen) if transient else ""
-            cap = max(GET_ATTEMPTS, 3) if (GET_ATTEMPTS >= 2 and alt) else GET_ATTEMPTS
-            until = _UNTIL.get()
-            if not transient or i + 1 >= cap or (until is not None and until - time.monotonic() <= GET_PAUSE):
-                tape.answer("web", url, error=exc)        # the day's tape (selfcheck/tape.py)
-                raise
-            first = first or (f"回了 {exc.code}" if is_http else f"{type(exc).__name__}: {exc}")
-            pin_ip = alt
-            note = f"（换地址 {alt}）" if alt else ""
-            if is_http:
-                log.info("维护公告：%s 回了 %d，%.0f 秒后再试一次%s", url, exc.code, GET_PAUSE, note)
-            else:
-                log.info("维护公告：%s 没响应（%s），%.0f 秒后再试一次%s", url, exc, GET_PAUSE, note)
-            _sleep(GET_PAUSE)
-            i += 1
-            continue
-        if pin_map is not None and host and pin_ip and i > 0:
+                    if pin_map.get(host) == pin:
+                        pin_map.pop(host)
+            raise
+
+    try:
+        page, pin, first = netretry.cdn_read(url, read, opener=urllib.request.urlopen, log=log, pause=GET_PAUSE, sleep=_sleep,
+                                             attempts=GET_ATTEMPTS, pin=cached_pin, until=_UNTIL.get(), prefix="维护公告：")
+    except Exception as exc:
+        tape.answer("web", url, error=exc)
+        raise
+    if first:
+        if pin_map is not None and host and pin:
             with _PIN_LOCK:
-                pin_map[host] = pin_ip
-        if i:
-            # 维护公告官网瞬态重试成功：记 info（绝不进日报）；全部重试失败时向上抛异常并由 today() 直推企微群。
-            log.info("停服维护公告的官网第一次没响应，%.0f 秒后再取一次，取到了\n%s 第一次：%s",
-                     GET_PAUSE * i, url, first)
-        tape.answer("web", url, body=page, resp=req)
-        return page
+                pin_map[host] = pin
+        log.info("停服维护公告的官网第一次没响应，重试取到了\n%s 第一次：%s", url, first)
+    tape.answer("web", url, body=page, resp=req)
+    return page
 
 
 def _text(page: str) -> str:
@@ -295,16 +276,19 @@ _EF_BODY = re.compile(r"维护时间\s*(\d{4})/(\d{1,2})/(\d{1,2})\s*(\d{1,2}):(
 
 def endfield_window(now: datetime | None = None, get=_get) -> Window | None:
     from ark_relay.features.banners import _EF_CMS_LIST, _EF_CMS_POST, _ef_cms_text  # noqa: PLC0415
-    d = json.loads(get(_EF_CMS_LIST.format(page=1)))
-    if d.get("code") != 0:
-        raise ValueError(f"终末地官网列表返回 code={d.get('code')!r}")
-    # Sorted newest first by displayTime; the backend's own order is not by date.
-    for it in sorted((d.get("data") or {}).get("list") or [], key=lambda it: -int(it.get("displayTime") or 0)):
+    from ark_relay.features.endfield import _ef_cms_data  # noqa: PLC0415
+    items = _ef_cms_data(json.loads(get(_EF_CMS_LIST.format(page=1))), "列表").get("list")
+    if not isinstance(items, list):
+        raise ValueError("终末地官网未返回公告列表")
+    for it in sorted(items, key=lambda it: -int(it.get("displayTime") or 0)):
         cid, title = str(it.get("cid") or ""), str(it.get("title") or "")
         if "预告" not in title and "维护" not in title:
             continue
         post = json.loads(get(_EF_CMS_POST.format(cid=cid)))
-        if not (m := _EF_BODY.search(_ef_cms_text(str((post.get("data") or {}).get("data") or "")))):
+        body = _ef_cms_data(post, f"公告 {cid}").get("data")
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError(f"终末地官网公告 {cid} 缺正文")
+        if not (m := _EF_BODY.search(_ef_cms_text(body))):
             continue
         g = [int(x) for x in m.groups()]
         start, end = datetime(*g[:5], tzinfo=SERVER_TZ), datetime(*g[5:], tzinfo=SERVER_TZ)

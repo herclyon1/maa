@@ -1,12 +1,13 @@
 # ERROR lines of a game's own log that the relay has looked at and may leave out of the
-# group when the round was booked as a success (gamelog_errors.py). One line each:
+# group when the round was booked as a success (outcome.py). For FailNavigation, require a subsequent anchor retry,
+# completed run and successful end of the same task as well. One line each:
 #
 #   <script> | <regex> | verdict: recovered - <why> | <source>
 #   <script> | <regex> | verdict: not-a-fault - <why> | <source>
 #
 # recovered: the program got past it by itself in the same round. not-a-fault: it is not a
 # failure at all. A cause nobody has found is neither: such a line stays off this list and
-# goes to the group. Every entry needs a real sample in tests/test_gamelog_errors.py.
+# goes to the group. Every entry needs a real sample in tests/test_verify_maa.py.
 # The user, 2026-10-11 17:43 (Tokyo): 「你们有多少东西只进日报不去修的？如果不是自己好了禁止只进日报」.
 # Lines on 2026-09-27..10-11 counted from D:\ark\automas\history (successful rounds only).
 

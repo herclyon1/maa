@@ -465,6 +465,12 @@ def _part_render_supervision_and_continuity():
         with cap_logs(_b.log) as cap_g:
             _b.check_continuity(csd, _EF_NOW, rows, fl, tr_g)
         return rows, fl, tr_g, cap_g
+    snap("2026-11-05", {}, raw="[]")
+    snap("2026-11-04", {"鸣潮": ["bad"], "终末地": ["2026-11-05 12:00", "明河「烟火邀星河」"]})
+    with cap_logs(_b.log) as bad:
+        check("快照结构异常不拖垮相邻日期或其他游戏", list(_b._announced(csd, _EF_NOW)), ["终末地"])
+        _b._announced(csd, _EF_NOW)
+    check("损坏的文件和单条预告各报一次", len(bad.warned_msgs("卡池")), 2)
     snap("2026-11-04", {"终末地": ["2026-11-05 12:00", "明河「烟火邀星河」"], "鸣潮": [None, "锁暝"]})
     snap("2026-11-05", {}, raw="{broken")
     r_l, fl_l, tr_l, cap_l = gate([])

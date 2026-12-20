@@ -252,3 +252,68 @@ def _failed(entries: list[dict], state_dir) -> int:
     kinds, retried = episode_kinds(filtered), retried_notes(filtered)
     return sum(1 for e in filtered if not e.get("ok") and not manual_stop(e)
                and e.get("run_id") not in kinds and e.get("run_id") not in retried)
+
+
+def _reading(role, stamp, energy, cap, daily, total):
+    """只留角色摘要与核对所需的数字，取数时刻不等于游戏存档时刻。"""
+    from ark_relay.features.activity import _parse_server_time  # noqa: PLC0415
+    saved, _ = _parse_server_time(stamp)
+    if not saved or not role or not all(str(x).isdecimal() for x in (energy, cap, daily, total)):
+        return {}
+    if not 0 < int(cap) or not 0 <= int(daily) <= int(total) or not int(total):
+        return {}
+    return dict(role=_tok_sha(role), saved=saved, at=int(time.time()), energy=int(energy), cap=int(cap),
+                daily=int(daily), total=int(total))
+
+
+def _read_game(cfg, game):
+    from ark_relay.core import skland  # noqa: PLC0415
+    if game == "OK-WW":
+        from ark_relay.features.activity import fetch_wuwa_widget  # noqa: PLC0415
+        w = fetch_wuwa_widget(**kuro_session(cfg), refresh=True, timeout=4)
+        if not w or not w["refreshed"]:
+            return {}
+        return _reading(f"{w['server_id']}/{w['role_id']}", w["server_time"], w["waveplates"],
+                        w["waveplates_max"], w["activity"], w["activity_max"])
+    sk = skland_session(cfg)
+    cred = skland.Cred(sk["cred"], sk["token"], dId=sk["dId"])
+    if game == "MAA":
+        reply = skland.get(cred, f"{skland.ARKNIGHTS_INFO_PATH}?uid={sk['uid']}")
+        if reply.get("code") != 0:
+            return {}
+        status, daily = reply["data"]["status"], reply["data"]["routine"]["daily"]
+        if str(status["uid"]) != sk["uid"]:
+            return {}
+        ap = status["ap"]
+        cur, cap = int(ap["current"]), int(ap["max"])
+        added = int(ap["lastApAddTime"])
+        if cur < cap:
+            if not 0 < added <= time.time():
+                return {}
+            cur = min(cap, cur + (int(time.time()) - added) // 360)
+        return _reading(sk["uid"], status["storeTs"], cur, cap, daily["current"], daily["total"])
+    detail = skland.endfield_card(cred, sk["efRole"], sk["efServer"])["detail"]
+    base, ap, daily = detail["base"], detail["dungeon"], detail["dailyMission"]
+    if str(base["roleId"]) != sk["efRole"]:
+        return {}
+    return _reading(f"{sk['efServer']}/{sk['efRole']}", base["saveTime"], ap["curStamina"], ap["maxStamina"],
+                    daily["dailyActivation"], daily["maxDailyActivation"])
+
+
+def shift_readings(cfg, games, budget=8):
+    """同一班共用一次时间预算，不为等某款游戏同步卡住关机。"""
+    readings = {}
+
+    def fetch(game):
+        try:
+            readings[game] = _read_game(cfg, game)
+        except Exception as exc:
+            log.info("%s 官服进度没读到（%s）", game, type(exc).__name__)
+
+    end = time.monotonic() + budget
+    jobs = [threading.Thread(target=fetch, args=(g,), daemon=True) for g in games]
+    for job in jobs:
+        job.start()
+    for job in jobs:
+        job.join(max(0, end - time.monotonic()))
+    return readings.copy()

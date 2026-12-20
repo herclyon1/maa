@@ -376,9 +376,11 @@ def _part_launcher_states():
         src = [e for i, e in enumerate(events) if not early or not any(x[0] == "click" for x in events[:i + 1])]
         return [e for e in src if e[0] == "kill" and "Games.exe" in e]
 
+    d, out, probs = run(FakeDesk([["更新游戏"], ["开始游戏"]]), budget_s=3)
+    check("预算不足启动耗时，不杀不拉", (out, bool(probs), events, slept), ("", True, [], []))
     d, out, probs = run(FakeDesk([("missing", ["开始游戏"])]))
     check("缺启动器窗", (out, any("没找到启动器窗口" in p and "Games" in p and "shot-x.png" in p for p in probs), d.clicks, games_killed()), ("", True, [], []))
-    d, out, probs = run(FakeDesk([["鹰角启动器", "正在下载 45%"], ["安装中"], ["开始游戏"], ["点击任意位置继续"]]), poll_s=30)
+    d, out, probs = run(FakeDesk([["鹰角启动器", "正在下载 45%", "开始游戏"], ["安装中"], ["开始游戏"], ["点击任意位置继续"]]), poll_s=30)
     check("已在下载等完", (games_killed(True), "更新游戏" in d.clicks, [p for p in probs if "没读到按钮" in p], out), ([], False, [], EF_DONE))
     d, out, probs = run(FakeDesk([["-以％36．。6．78678967", "么"]]))
     check("乱码报问题不杀", (out, any("没读到按钮" in p and "shot-x.png" in p for p in probs), games_killed()), ("", True, []))

@@ -411,6 +411,66 @@ def _part_selfcheck_one_push():
     check("no push", pushes(_Notifier()), ([], []))
 
 
+def _part_official_progress():
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from ark_relay.core import plan, skland
+    from ark_relay.core.statestore import StateStore
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import activity, errwatch, resources as res, selfcheck as sc, shutdown
+
+    due = datetime(2026, 12, 20, 9, tzinfo=SERVER_TZ)
+    t = int(due.timestamp())
+    later = due + timedelta(minutes=20)
+    before = dict(role="a", saved=t-200, at=t-120, energy=110, cap=210, daily=3, total=10)
+    after = dict(before, saved=t+1200, at=t+1210)
+    row = dict(script="MAA", ok=True, started=due.isoformat(), finished=later.isoformat(), duration_known=True,
+               raw=dict(sanity_spent=60, fight_state="fought"))
+    def judge(new=after, old=before, **raw):
+        return sc._compare_progress("MAA", old, new, [dict(row, raw={**row["raw"], **raw})]).ok
+    check("有消耗或日常增长可证进展，满额回体也抵不掉 60 理智时揭穿空跑",
+          [judge(dict(after, energy=52)), judge(dict(after, daily=4)), judge()], [True, True, False])
+    check("缺快照、时间过期、换角色、跨日、吃药、关闭刷理智、可能自然回满均不能下结论",
+          [judge({}), judge(dict(after, saved=t)), judge(dict(after, role="b")), judge(old=dict(before, saved=t-86400)),
+           judge(medicine_used=1), judge(fight_state=""), judge(sanity_spent=3)], [None]*7)
+    check("日常自称满分但官服没有进展，与理智药、备用体力区分",
+          [sc._compare_progress(g, dict(before, total=100), dict(after, total=100), [dict(row, script=g, raw=raw)]).ok for g, raw in (
+              ("OK-WW", {"okww_daily_points": 100}), ("OK-WW", {"okww_backup_spent": 20, "okww_stamina_spent": 40}),
+              ("MaaEnd", {"maaend_sanity_spent": 40, "maaend_medicine": 1}), ("MaaEnd", {"maaend_sanity_spent": 40}))],
+          [False, None, None, False])
+    cfg = SimpleNamespace(automas_dir=tmpdir(), skland_token="mock", kurobbs_token="mock", kurobbs_did="did")
+    with (mock.patch.object(res, "skland_session", return_value=dict(uid="a", efRole="b", efServer="s", token="t", cred="c", dId="d")),
+          mock.patch.object(skland, "get", return_value={"code": 0, "data": {
+              "status": {"uid": "a", "ap": {"current": 2, "max": 210, "lastApAddTime": 1797728802}, "storeTs": 1797739911},
+              "routine": {"daily": {"current": 10, "total": 10}}}}),
+          mock.patch.object(skland, "endfield_card", return_value={"detail": {
+              "base": {"roleId": "b", "saveTime": "1797732144"}, "dailyMission": {"dailyActivation": 100, "maxDailyActivation": 100},
+              "dungeon": {"curStamina": "131", "maxTs": "1797854410", "maxStamina": "360"}}}),
+          mock.patch.object(activity, "fetch_wuwa_widget", return_value=dict(role_id="z", server_id="s", refreshed=True,
+                            server_time=1797755470000, waveplates=70, waveplates_max=240, activity=80, activity_max=100)),
+          mock.patch.object(res.time, "time", return_value=1797755470)):
+        got = res.shift_readings(cfg, sc._GAMES)
+        check("实测官服字段：方舟按回体时钟推算，终末地取存档不取回满时间，鸣潮兼容毫秒",
+              [(got[g]["energy"], got[g]["saved"], got[g]["daily"]) for g in sc._GAMES],
+              [(76, 1797739911, 10), (131, 1797732144, 100), (70, 1797755470, 80)])
+    with mock.patch.object(res, "_read_game", side_effect=TimeoutError):
+        check("网络故障不伪造数值", res.shift_readings(cfg, ["MAA"]), {})
+    q = {"name": "早班", "due": due, "kinds": ["MAA"]}
+    eng = SimpleNamespace(cfg=cfg, state=SimpleNamespace(store=StateStore(tmpdir())), _recent_entries=lambda n: [row])
+    with (mock.patch.object(plan, "recent_due_queues", side_effect=[[q], [q], [], []]),
+          mock.patch.object(res, "shift_readings", side_effect=[{"MAA": before}, {"MAA": after}]) as fetch,
+          mock.patch.object(sc, "finished_shift", return_value=q), mock.patch.object(sc, "read", return_value=[]),
+          mock.patch.object(shutdown, "_off_shift", return_value=set()), mock.patch.object(sc, "_log_shiftcheck") as logs):
+        sc._before_shift(eng, due-sc.LEAD)
+        del eng._official_due
+        sc._before_shift(eng, due-sc.LEAD)
+        actual = sc.maybe_run(eng, later)
+        dup = sc.maybe_run(eng, later)
+        check("重启复用班前值，同班只比一次，矛盾送既有报警入口",
+              (actual[0].ok, dup, fetch.call_count, logs.error.call_count, errwatch.ALARM in logs.error.call_args.kwargs["extra"]),
+              (False, None, 2, 1, True))
+
+
 def _part_replay():
     import fnmatch
     import json
@@ -497,4 +557,4 @@ def _part_replay():
 
 
 if __name__ == "__main__":
-    sys.exit(run_parts([_part_mc_system_fixes, _part_selfcheck_main, _part_selfcheck_one_push, _part_replay]))
+    sys.exit(run_parts([_part_mc_system_fixes, _part_selfcheck_main, _part_selfcheck_one_push, _part_official_progress, _part_replay]))

@@ -236,12 +236,9 @@ class AppHost:
         killer.start()
         logging.getLogger("ark.service").info("%s（%s）", STOP_NOTICE, self._stop_how)
         win32event.SetEvent(self.stop_event)
-        # 关机窗口仅 10 秒：缩短单次超时并保留 1 次重试（4+1+4=9s），防跨境首包握手卡死吞满窗口
         box = getattr(self, "_mailbox", None)
         if box is not None:
-            box.POST_TIMEOUT = STOP_PUSH_NOTICE_S
-            box.ATTEMPTS = STOP_PUSH_NOTICE_ATTEMPTS
-            box.RETRY_AFTER = STOP_PUSH_NOTICE_RETRY_S
+            _stop_notice_limits(box, _HOST_STOP_PUSH_WAIT_S)
         push = getattr(self, "_push_state", None)
         try:
             if push is not None:
@@ -615,7 +612,7 @@ STOP_PUSH_START = "Windows 正在关机，中继停止前那份状态没送出�
 STOP_PUSH_SKIP = "Windows 正在关机，中继停止前那份状态自己已经送到手机，看门服务不再代发"
 # 看门服务代发每步上限：状态已存 COS 后发 ntfy 通知留 2 次机会（4+1+4=9 秒），
 # 防国内跨境 TLS 首包偶发超时直接退化报群；Skland 与官网公告各 4 秒 1 次。
-# 全部卡死最坏 4 + 4*3 + 8 + (4*2 + 1) = 33 秒 < STOP_PUSH_WAIT_S (35 秒)。
+# 存 COS、等待服务端限流和发送全部分片共用同一截止时间。
 STOP_PUSH_NOTICE_S = 4
 STOP_PUSH_NOTICE_ATTEMPTS = 2
 STOP_PUSH_NOTICE_RETRY_S = 1.0
@@ -681,7 +678,7 @@ def _stop_push_send(state, cfg, wait_s: float) -> int:
     if not box.enabled:
         return 2
     log.info(STOP_PUSH_START)
-    _stop_push_limits(box)
+    _stop_push_limits(box, wait_s)
     marks = _time_phases(box)
     sent: list = []
     worker = threading.Thread(target=lambda: sent.append(phone.send_state(box, cfg, phone.STOP_WHY, log)),
@@ -696,16 +693,21 @@ def _stop_push_send(state, cfg, wait_s: float) -> int:
     return 0 if sent[0][0] else 1
 
 
-def _stop_push_limits(box) -> None:
+def _stop_notice_limits(box, wait_s: float) -> None:
+    box.stop_deadline = time.monotonic() + wait_s - 0.1  # 留出收尾记账时间
+    box.POST_TIMEOUT = STOP_PUSH_NOTICE_S
+    box.ATTEMPTS = STOP_PUSH_NOTICE_ATTEMPTS
+    box.RETRY_AFTER = STOP_PUSH_NOTICE_RETRY_S
+
+
+def _stop_push_limits(box, wait_s: float = STOP_PUSH_WAIT_S) -> None:
     """stop-push's per-step limits (stop_push docstring), on this process only."""
     from ark_relay.core import skland  # noqa: PLC0415
     from ark_relay.features import errwatch  # noqa: PLC0415
     from ark_relay.features import maintenance  # noqa: PLC0415
     errwatch.mark_stopping()
     errwatch.mark_os_shutdown()
-    box.POST_TIMEOUT = STOP_PUSH_NOTICE_S
-    box.ATTEMPTS = STOP_PUSH_NOTICE_ATTEMPTS
-    box.RETRY_AFTER = STOP_PUSH_NOTICE_RETRY_S
+    _stop_notice_limits(box, wait_s)
     skland._TIMEOUT, skland._ATTEMPTS = STOP_PUSH_SKLAND_S, 1
     maintenance.GET_TIMEOUT, maintenance.GET_ATTEMPTS = STOP_PUSH_SITE_S, 1
 

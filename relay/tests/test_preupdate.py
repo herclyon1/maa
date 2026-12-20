@@ -1041,7 +1041,11 @@ def _part_gameupdate_endfield_and_boot():
         (None, "1.7.2", ""), (0, False, True)))
 
     # 1b. Hypergryph Launcher self-update precheck, modal click (UIA/OCR/anchor), boot_check & handle recovery (#263)
-    (ef_dir / "1.6.0").mkdir()
+    _write_files(ef_dir, {"1.6.0/Games.exe": b"old"})
+    # 仅有旧窗的开始按钮并不是已更新；在弹窗完成后模拟磁盘上的新版目录。
+    def install_after_confirm(_seconds):
+        if _seconds != 25:
+            _write_files(ef_dir, {"1.7.3/Games.exe": b"new"})
     k_lu, s_lu = [], []
     with patched(gu, kill=lambda *n: k_lu.extend(n) or True, _spawn=lambda e, cwd=None: s_lu.append(e) or True):
         # Game version matches (1.7.2 == 1.7.2), but Launcher 1.6.0 -> 1.7.3 MUST trigger self-update (no Endfield.exe warmup!)
@@ -1052,9 +1056,10 @@ def _part_gameupdate_endfield_and_boot():
             Screen([Line("开始游戏", 1380, 790, 90, 20)]),
         ], uia_ok=False, ocr_fail=("更新",))
         o_lu = gu.update_endfield(
-            d_lu, gexe, lexe, poll_s=0, problems=pr_lu, sleep=nosleep,
+            d_lu, gexe, lexe, poll_s=5, problems=pr_lu, sleep=install_after_confirm,
             fetch_latest=lambda: "1.7.2", fetch_launcher_latest=lambda: "1.7.3",
         )
+        (ef_dir / "1.7.3" / "Games.exe").unlink()
         # Launcher self-update followed by a game update on the same run
         d_lu_both = FakeDesk([
             Screen([Line("系统提示", 929, 416, 64, 16), Line("检测到启动器版本更新，请您前往更新", 748, 485, 220, 16)]),
@@ -1063,9 +1068,10 @@ def _part_gameupdate_endfield_and_boot():
             Screen([Line("点击任意位置继续", 500, 800, 200, 30)]),
         ], uia_ok=True)
         o_lu_both = gu.update_endfield(
-            d_lu_both, gexe, lexe, poll_s=0, problems=pr_lu_both, sleep=nosleep,
+            d_lu_both, gexe, lexe, poll_s=5, problems=pr_lu_both, sleep=install_after_confirm,
             fetch_latest=lambda: "1.7.2", fetch_launcher_latest=lambda: "1.7.3",
         )
+        (ef_dir / "1.7.3" / "Games.exe").unlink()
         # boot_check with budget>=180 self-updates launcher right at boot; budget<180 registers pending
         st_lu = tmpdir("lu-boot-")
         cfg_lu = types.SimpleNamespace(state_dir=st_lu, automas_dir=None, maaend_dir=ef_dir)
@@ -1076,8 +1082,9 @@ def _part_gameupdate_endfield_and_boot():
         with patched(gu, endfield_paths=lambda _m: (gexe, lexe), fetch_endfield_latest_version=lambda: "1.7.2"):
             n_blu, p_blu = gu.boot_check(
                 cfg_lu, budget_s=600, now=T(14, 8, 47), maint_sources={}, hint=lambda _: "",
-                launcher_check=lambda _: (True, "1.6.0", "1.7.3"), desk=d_boot_lu, sleep=nosleep,
+                launcher_check=lambda _: (True, "1.6.0", "1.7.3"), desk=d_boot_lu, sleep=install_after_confirm,
             )
+            (ef_dir / "1.7.3" / "Games.exe").unlink()
             pend_after_ok = gu.pending(st_lu)
             n_blu_low, p_blu_low = gu.boot_check(
                 cfg_lu, budget_s=60, now=T(14, 8, 59), maint_sources={}, hint=lambda _: "",
@@ -1115,11 +1122,11 @@ def _part_gameupdate_endfield_and_boot():
         "games/Endfield Game/Endfield.exe": b"", "Launcher.exe": b"",
         "games/Endfield Game/config.ini": "[General]\ngame_version=1.7.2\n",
     })
-    (ef_s / "1.7.3").mkdir()
+    _write_files(ef_s, {"1.7.3/Games.exe": b"old"})
     gs_exe, ls_exe = ef_s / "games" / "Endfield Game" / "Endfield.exe", ef_s / "Launcher.exe"
     ks_sil, sleeps_sil = [], []
     def _spawn_sil(e, cwd=None):
-        (ef_s / "1.7.4").mkdir(exist_ok=True)
+        _write_files(ef_s, {"1.7.4/Games.exe": b"new"})
         return True
     with patched(gu, kill=lambda *n: ks_sil.extend(n) or True, _spawn=_spawn_sil):
         pr_sil = []
@@ -1134,7 +1141,7 @@ def _part_gameupdate_endfield_and_boot():
     def _sleep_del(s):
         poll_n[0] += 1
         if poll_n[0] == 2:
-            (ef_s / "1.7.5").mkdir(exist_ok=True)
+            _write_files(ef_s, {"1.7.5/Games.exe": b"new"})
     with patched(gu, kill=lambda *n: ks_del.extend(n) or True, _spawn=lambda e, cwd=None: True):
         pr_del = []
         d_del = FakeDesk([Screen([Line("开始游戏", 1324, 782, 115, 26)]),
@@ -1148,6 +1155,22 @@ def _part_gameupdate_endfield_and_boot():
         (o_del, pr_del, "Games.exe" in ks_del),
     ), (("终末地 鹰角启动器已自更新", [], True), ("终末地 鹰角启动器已自更新", [], True)))
 
+    def failed_lookup():
+        raise TimeoutError
+    check("已知本机启动器、官方启动器查询超时，游戏同版也须回到界面",
+          gu.endfield_needs_update(gs_exe, ls_exe, fetch_latest=lambda: "1.7.2", fetch_launcher_latest=failed_lookup),
+          (None, "1.7.2", ""))
+    (ef_s / "1.7.6").mkdir()
+    modal = ["开始游戏0", "检测到启动器版本更新"]
+    for first, lookup, want in ((["开始游戏0"], lambda: "1.7.6", "1.7.6"), (modal, lambda: "1.7.6", "1.7.6"),
+                                (modal, failed_lookup, "新版")):
+        stalled, faults, paused, kills = FakeDesk([first, ["开始游戏0"]], uia_ok=True), [], [], []
+        with patched(gu, kill=lambda *n: kills.extend(n), _spawn=lambda e: True):
+            got = gu.update_endfield(stalled, gs_exe, ls_exe, poll_s=5, budget_s=160, problems=faults, sleep=paused.append,
+                                      fetch_launcher_latest=lookup, fetch_latest=lambda: "1.7.2")
+        check(f"版本没落地时保留旧窗且明确报告，弹窗优先于背景按钮 {first}",
+              (got, any(want in x for x in faults), "Games.exe" in kills, sum(paused) <= 160, len(stalled.uia_clicks)),
+              ("", True, False, True, len(first) - 1))
     # 2. Pending CRUD, boot_check, run_deferred policy (Endfield, gameupdate_off, WuWa)
     st, cfg, _ = _endfield_cfg()
     now, dispatched = datetime(2026, 9, 2, 8, 46), []
@@ -1312,8 +1335,8 @@ def _part_gameupdate_endfield_and_boot():
     _ledger(a_dir, 30, _row("MAA", False, {"maa_error": "关卡失败"}, hms="05:01:02", failed=["MAA 未能正确登录 PRTS"]))
     sp_res = []
     for node in ({"next": ["X"], "action": "Click"},
-                 {"recognition": {"param": {"all_of": ["Y", {"param": {}, "type": "OCR"}]}}},
-                 {"recognition": {"param": {"all_of": ["Y", {"recognition": {"param": {}, "type": "OCR"}}]}}}):
+                 {"action": "Click", "recognition": {"type": "And", "param": {"all_of": ["Y", {"param": {}, "type": "OCR"}]}}},
+                 {"action": "Click", "recognition": {"type": "And", "param": {"all_of": ["YellowConfirmButtonType2"]}}}):
         _write_files(a_dir, {
             "maaend/resource/pipeline/nodes.json": json.dumps({"AutoUseSpMedicationQuickUse": node}),
             "data/u1/Default/ConfigFile/mxu-MaaEnd.json": json.dumps({"instances": [{"tasks": [{"taskName": "AutoUseSpMedication", "enabled": True}]}]}),

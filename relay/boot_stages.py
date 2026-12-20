@@ -818,47 +818,29 @@ def _stage_inbox_and_phone(svc, cfg, engine, notifier, log):
     return inbox, collect, deferred_inbox
 
 
-def _note(problems, msg: str) -> None:
-    problems.append(msg)
-
-
 def _once_more(cfg, log, name: str, budget_s: float, problems: list[str], step):
-    """Run one pre-update item; when it gave no verdict, try it once more, as a person would.
-
-    `step(problems)` is the item; the notes it leaves in `problems` are what it
-    could not confirm. When there are any, the item runs once more and only the
-    second try's notes are kept (a verdict then clears them). No second try when
-    the next queue is too close for a whole one: it would start with the program
-    still open. Each item closes what it opened before returning, so a second
-    launch starts clean.
-    """
-    n0 = len(problems)
-    out = step(problems)
-    if len(problems) == n0:
+    """只合并最后一次尝试的未决项。停机或排班前不够再跑一轮时保留首轮结果。"""
+    from ark_relay.features.preupdate import AttemptProblems  # noqa: PLC0415
+    notes = AttemptProblems()
+    out = step(notes)
+    if not notes:
         return out
-    if _stop_requested():
-        # A stopping relay starts no second try (boot_stages.py:_stage_preupdate).
-        return out
-    try:
-        left = _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ))
-    except Exception as exc:
-        log.debug("预更新：%s 重试前读取排班时刻表失败（%s: %s），保守放弃重试", name, type(exc).__name__, exc)
-        log.info("预更新：%s 重试前读取排班时刻表失败，保守放弃重试", name, exc_info=True)
-        left = 0.0
-    if left < budget_s + 60:
-        log.info("预更新：%s 没给出结论，离下一个队列只有 %.0f 秒，不再试", name, left)
-        return out
-    first = "；".join(problems[n0:])
-    log.info("预更新：%s 没给出结论（%s），再试一次", name, first)
-    del problems[n0:]
-    out = step(problems) or out
-    if _stop_requested():
-        # A stop during the second try: it returns no note because it judged nothing,
-        # so "no notes" here is not a verdict and nothing fixed itself; say nothing.
-        return out
-    if len(problems) == n0:
-        # 预更新第 1 次无结论、第 2 次重试得出结论属瞬态中间重试成功：仅记 info（第 2 次仍无结论照常推群）。
-        log.info("预更新：%s 第一次没给出结论，再试一次给出了结论\n%s", name, first)
+    if not _stop_requested():
+        try:
+            left = _seconds_to_next_queue(cfg.automas_dir, datetime.now(tz=SERVER_TZ))
+        except Exception:
+            log.info("预更新：%s 重试前读取排班时刻表失败，保守放弃重试", name, exc_info=True)
+        else:
+            if left >= budget_s + 60:
+                first = "；".join(notes)
+                log.info("预更新：%s 没给出结论（%s），再试一次", name, first)
+                notes.clear()
+                out = step(notes) or out
+                if not notes and not _stop_requested():
+                    log.info("预更新：%s 第一次没给出结论，再试一次给出了结论\n%s", name, first)
+            else:
+                log.info("预更新：%s 没给出结论，离下一个队列只有 %.0f 秒，不再试", name, left)
+    problems.extend(notes)
     return out
 
 
@@ -959,7 +941,7 @@ def _stage_preupdate(cfg, notifier, log) -> None:
                 return
             if not up:
                 log.info("预更新：AUTO-MAS 没有应答，不再等它，它的更新这次不查")
-                _note(problems, "AUTO-MAS 没有应答（开机时已经拉过它" + (
+                problems.append("AUTO-MAS 没有应答（开机时已经拉过它" + (
                     f"，又等了 {waited:.0f} 秒" if waited else "") + "），它的更新这次没查")
             elif note := _once_more(cfg, log, "AUTO-MAS", preupdate.MAS_BUDGET_SECONDS, problems,
                                     lambda problems: preupdate.run_automas(

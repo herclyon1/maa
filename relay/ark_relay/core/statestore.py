@@ -365,6 +365,7 @@ FIELDS: dict[str, dict[str, str]] = {
         "skip_done:*": "某天跳过后已恢复的队列（队列名列表），漏跑和超时检查据此不把那天那趟算漏跑",
         "channels_down": "哪些推送渠道正挂着，避免每次重启都重报一遍",
         "given_up": "连续处理失败、先不记账的运行记录：{运行标识: {code, at}}，代码版本变了（部署）再试一轮（engine.tick）",
+        "shift_official": "最近一次开班前各游戏的官方存档时间、角色摘要、体力与日常进度",
         "skland_session": "持久化森空岛会话缓存：{cred, token, dId, uid, efRole, efServer, tok_sha}（中继重启或续期优先复用旧 cred 做 refresh，避免反复 login 踢掉手机端会话导致 HTTP 401）",
     },
 }

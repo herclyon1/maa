@@ -258,8 +258,10 @@ def _wait_redeem_row(task):
 def _install_redeem_code_guard():
     try:
         from src.task.RedeemCodeTask import RedeemCodeTask
-    except Exception:  # noqa: BLE001
-        return          # 旧版或后续移除兑换码任务时不报跳过
+    except ModuleNotFoundError as exc:
+        if exc.name != "src.task.RedeemCodeTask":
+            raise
+        return  # 上游没有兑换码任务
     label = "RedeemCodeTask.redeem"
     upstream = getattr(RedeemCodeTask, "redeem", None)
     if upstream is None or not callable(upstream):
@@ -383,30 +385,15 @@ def _write_report(error=""):
 
 
 # The launch-argument hook (-krqlv=hd) 已由 OK-WW 原生内置，此处仅按顺序执行覆盖装配。
-try:
-    _install_param_start()
-except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
-    _skipped.append({
-        "what": f"StartController._do_start（{PARAM_START}）",
-        "why": "安装命令行待启动挂钩时发生异常",
-        "detail": traceback.format_exc()[-300:],
-    })
-try:
-    _install_hotfix_restart_guard()
-except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
-    _skipped.append({
-        "what": "BaseWWTask.wait_login",
-        "why": "安装热更新重启防误退挂钩时发生异常",
-        "detail": traceback.format_exc()[-300:],
-    })
-try:
-    _install_redeem_code_guard()
-except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
-    _skipped.append({
-        "what": "RedeemCodeTask.redeem",
-        "why": "安装兑换码弹窗重试挂钩时发生异常",
-        "detail": traceback.format_exc()[-300:],
-    })
+for _installer, _label, _what in (
+    (_install_param_start, f"StartController._do_start（{PARAM_START}）", "命令行待启动"),
+    (_install_hotfix_restart_guard, "BaseWWTask.wait_login", "热更新重启防误退"),
+    (_install_redeem_code_guard, "RedeemCodeTask.redeem", "兑换码弹窗重试"),
+):
+    try:
+        _installer()
+    except Exception:  # noqa: BLE001 - 绝不阻断 OK-WW 正常启动
+        _skipped.append({"what": _label, "why": f"安装{_what}挂钩时发生异常", "detail": traceback.format_exc()[-300:]})
 try:
     _install_hooks()
     _install_teleport()

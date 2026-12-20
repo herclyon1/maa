@@ -919,6 +919,19 @@ def _part_gamelog_errors():
             [("battle pass" in ln, n) for ln, n in ge.unregistered("OK-WW", txt)], ge.unregistered("OK-WW", "\n".join(SAMPLES["OK-WW"])), ge.unregistered("X", "\n".join(MUST_PUSH["OK-WW"])))),
           (([], {"MAA", "MaaEnd", "OK-WW"}, []), [], [], ([], ["recovered"], 5, [(True, 3)], [], [])))
 
+    start, end = "任务开始: 🎱基质刷取", "任务完成: 🎱基质刷取"
+    retry, done = "✈️准备传送到最近锚点", "✅已完成一次基质刷取"
+    for err in SAMPLES["MaaEnd"][:3]:
+        for steps, want in (
+            ([err, retry, done, end], (0, 1)), ([err, done, end], (1, 0)), ([retry, done, err, end], (1, 0)),
+            ([err, retry, done], (1, 0)), ([err, retry, done, "任务失败: 🎱基质刷取"], (1, 0)),
+            ([err, end, start, retry, done, end], (1, 0)), ([err, retry, done, err, end], (1, 1)),
+            ([err, retry, done, MUST_PUSH["MaaEnd"][1], end], (1, 1)),
+        ):
+            unknown, healed = ge._log_errors("MaaEnd", "\n".join([start, *steps]))
+            check("FailNavigation proof in the same task", (len(unknown), len(healed)), want)
+    check("critical errors always reported", len(ge.unregistered("OK-WW", TE.replace(" ERROR ", " CRITICAL ") + "DailyTask:failed")), 1)
+
     ARK = logging.getLogger(errwatch.ARK); sd = tmp / "r" / "state"; sd.mkdir(parents=True)
     logp = _write(tmp / "r" / "OK-WW-09-12-00.log", txt); st0 = datetime(2026, 10, 11, 9, 12, tzinfo=SERVER_TZ)
     rec = types.SimpleNamespace(script="OK-WW", run_id="2026-10-11/wuwa/OK-WW-09-12-00", log_path=logp, started=st0)

@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote as _url_quote
 
@@ -704,11 +705,17 @@ def _idle_timeout(exc: BaseException) -> bool:
 
 
 def _retry_after(exc) -> float:
-    """提取响应头 Retry-After 秒数，无此头或格式非法时返回 0。"""
-    try:
-        return max(0.0, float((getattr(exc, "headers", None) or {}).get("Retry-After") or 0))
-    except (TypeError, ValueError, AttributeError):
+    """Retry-After 可以是秒数或 HTTP 日期，不能因本地上限提前重发。"""
+    hint = (getattr(exc, "headers", None) or {}).get("Retry-After")
+    if not hint:
         return 0.0
+    try:
+        return max(0.0, float(hint))
+    except (TypeError, ValueError):
+        try:
+            return max(0.0, parsedate_to_datetime(hint).timestamp() - time.time())
+        except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+            return 0.0
 
 
 # ---------- 手机配置指令新旧顺序账本（OrderLedger）：防跨通道旧指令覆盖新设置，抵御远未来时钟偏斜 ----------

@@ -13,20 +13,13 @@ NEST_COUNT_UNREAD = "指定点位的名字读到了，计数没读到"
 NEST_ADAPTED = "只刷指定点位的过滤是按 OK-WW 新版适配装上的"
 NEST_NAME_LINE = "nightmare nest: nest name: "
 NEST_GAVE_UP_LINE = "nightmare nest: 传送两次都不过去，这一轮不打了 "
-_NEST_TOP_RE = re.compile(r"self\.ocr\(\s*0\.35\s*,\s*(0?\.\d+)\s*,\s*1\s*,\s*0\.96")
 
 
 def _upstream_nest_top(fn) -> "float | None":
-    """从上游 find_nest 源码提取点位列表识字区上沿；读不到或越界返回 None（绝不瞎猜）。"""
     try:
-        m = _NEST_TOP_RE.search(inspect.getsource(fn))
-    except (OSError, TypeError):
+        return _nest_top(ast.parse(textwrap.dedent(inspect.getsource(fn))))
+    except (OSError, TypeError, SyntaxError, ValueError):
         return None
-    try:
-        top = float(m.group(1)) if m else None
-    except ValueError:
-        return None
-    return top if top is not None and 0.0 < top < 0.6 else None
 
 
 def _parse_pos_int_str(raw) -> "str | None":
@@ -318,7 +311,7 @@ def _install_nest():
             "why": f"上游点位列表识字区上沿调整为 {top}（基线 {_NEST_TOP_BASELINE}），已自动按新版适配",
         })
 
-    next_nest = NightmareNestTask.get_nest_to_go
+    next_nest = getattr(NightmareNestTask, "get_nest_to_go", None)
 
     @override(NightmareNestTask, "get_nest_to_go")
     def get_nest_to_go(self):
@@ -420,7 +413,7 @@ def _install_nest():
                 self.log_error("nightmare nest: 列表里没找到指定的点位 "
                                f"{only_names(self)}；实际读到的是 {self._ark_nest_missed}", notify=True)
 
-    nest_run = NightmareNestTask.run
+    nest_run = getattr(NightmareNestTask, "run", None)
     capture_run = getattr(NightmareNestTask, "run_capture_mode", None)
 
     @override(NightmareNestTask, "run")

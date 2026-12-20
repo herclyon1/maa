@@ -1328,8 +1328,8 @@ def _part_config_and_writers():
         return d
 
     check("spmed_shape 7 态", [
-        gameupdate.spmed_shape(nodes({"recognition": {"param": {"all_of": [{"recognition": "OCR", "expected": "确认"}]}}})),
-        gameupdate.spmed_shape(nodes({"recognition": {"param": {"all_of": [{"expected": "确认"}]}}})),
+        gameupdate.spmed_shape(nodes({"action": "Click", "recognition": {"type": "And", "param": {"all_of": ["YellowConfirmButtonType2"]}}})),
+        gameupdate.spmed_shape(nodes({"action": "Click", "recognition": {"type": "And", "param": {"all_of": [{"expected": "确认"}]}}})),
         gameupdate.spmed_shape(nodes({"recognition": {"param": {"all_of": []}}})),
         gameupdate.spmed_shape(nodes(None)), gameupdate.spmed_shape(nodes("str")),
         gameupdate.spmed_shape(tmpdir()), gameupdate.spmed_shape(None),

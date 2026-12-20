@@ -132,7 +132,6 @@ PART_FILES = (
 
 # 上游源码根目录（用于开跑前静态契约探针检查）。
 _SRC = (*_WORKING, "src")
-_NEST_TOP_RE = re.compile(r"self\.ocr\(\s*0\.35\s*,\s*(0?\.\d+)\s*,\s*1\s*,\s*0\.96")
 _NEST_TOP_BASELINE = 0.25
 
 
@@ -438,7 +437,7 @@ def contracts(text: str | None = None) -> dict:
 
 
 def _classes(src_dir: Path, *, errors: "list[dict] | None" = None) -> dict:
-    """扫描 `src_dir/**/*.py`，返回 `{类名: (源码行列表, {方法名: (起始行号, AST节点)}, 父类名列表)}`。
+    """扫描 `src_dir/**/*.py`，返回 `{类名: ({方法名: AST节点}, 父类名列表)}`。
 
     传入 `errors` 列表时，把不可读、编码坏或语法有错的上游文件显式登记下来，绝不静默跳过；
     `why` 保持纯中文，具体相对路径放在结构化 `file` 字段与 debug 日志里。
@@ -447,8 +446,7 @@ def _classes(src_dir: Path, *, errors: "list[dict] | None" = None) -> dict:
     for f in sorted(src_dir.rglob("*.py")):
         rel = f.relative_to(src_dir).as_posix()
         try:
-            text = f.read_text(encoding="utf-8")
-            tree = ast.parse(text)
+            tree = ast.parse(f.read_text(encoding="utf-8"))
         except (UnicodeDecodeError, OSError, SyntaxError, ValueError) as exc:
             got, why = (("decode-error", "上游脚本文件编码读不出") if isinstance(exc, UnicodeDecodeError)
                         else ("read-error", "上游脚本文件读不了") if isinstance(exc, OSError)
@@ -457,36 +455,33 @@ def _classes(src_dir: Path, *, errors: "list[dict] | None" = None) -> dict:
             if errors is not None:
                 errors.append({"file": rel, "stem": f.stem, "got": got, "why": why, "detail": f"src/{rel}"})
             continue
-        lines = text.splitlines(keepends=True)
         for node in tree.body:
             if not isinstance(node, ast.ClassDef):
                 continue
             methods = {
-                fn.name: (min([d.lineno for d in fn.decorator_list] + [fn.lineno]) - 1, fn)
+                fn.name: fn
                 for fn in node.body if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
             }
-            out.setdefault(node.name, (lines, methods, [b.id for b in node.bases if isinstance(b, ast.Name)]))
+            out.setdefault(node.name, (methods, [b.id for b in node.bases if isinstance(b, ast.Name)]))
     return out
 
 
-def _find_method(classes: dict, cls: str, name: str, seen=None) -> "tuple[str, ast.AST | None]":
-    """沿类及已知父类查找方法源码与 AST 节点；找不到返回 ('', None)。"""
+def _find_method(classes: dict, cls: str, name: str, seen=None) -> "ast.AST | None":
+    """沿类及已知父类查找方法的 AST 节点。"""
     seen = set() if seen is None else seen
     if cls in seen or cls not in classes:
-        return "", None
+        return None
     seen.add(cls)
-    lines, methods, bases = classes[cls]
+    methods, bases = classes[cls]
     if name in methods:
-        start, node = methods[name]
-        return "".join(inspect.getblock(lines[start:])), node
+        return methods[name]
     for b in bases:
-        text, node = _find_method(classes, b, name, seen)
-        if node is not None:
-            return text, node
+        if (node := _find_method(classes, b, name, seen)) is not None:
+            return node
     # 上游 CombatCheck 位于 src/combat/，若最小测试目录仅含 src/task/，沿 BaseWWTask 补查一次。
     if "BaseCombatTask" in bases and "BaseWWTask" in classes and "BaseWWTask" not in seen:
         return _find_method(classes, "BaseWWTask", name, seen)
-    return "", None
+    return None
 
 
 _HAS_DEFAULT = object()
@@ -515,17 +510,17 @@ def _ast_func_to_signature(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> insp
 
 
 def _load_sig_compat_from_common():
-    """直接从唯一真源 `okww_files/parts/common.py.txt` 加载 `_params_to_signature` 与 `check_sig_compat`，避免双份拷贝漂移。"""
+    """静态探针和实际挂载复用同一份签名与识字区域检查。"""
     src = (_PARTS_DIR / "common.py.txt").read_text(encoding="utf-8")
     tree = ast.parse(src, filename="common.py.txt")
-    want = {"_params_to_signature", "check_sig_compat"}
+    want = ("_params_to_signature", "check_sig_compat", "_nest_top")
     mod = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in want], type_ignores=[])
-    ns: dict = {"inspect": inspect}
+    ns: dict = {"inspect": inspect, "ast": ast}
     exec(compile(mod, str(_PARTS_DIR / "common.py.txt"), "exec"), ns)
-    return ns["_params_to_signature"], ns["check_sig_compat"]
+    return tuple(ns[key] for key in want)
 
 
-_params_to_signature, check_sig_compat = _load_sig_compat_from_common()
+_params_to_signature, check_sig_compat, _nest_top = _load_sig_compat_from_common()
 
 
 def _ast_sig_mismatch(fn_node, ours_or_params) -> str:
@@ -560,24 +555,19 @@ def _check_one_contract(
                 used_errors.add(err["file"])
             return _hit(label, err["why"], err["got"], detail=err.get("detail", ""))
         return _hit(label, "上游没有这个类了（文件缺失或类已改名）", "class-missing")
-    method_src, fn_node = _find_method(classes, cls, name)
+    fn_node = _find_method(classes, cls, name)
     if fn_node is None:
         return _hit(label, "上游没有这个方法了（改名或删了）", "missing")
     expected_params = tuple(spec.get("params", ("self",)))
     if why := _ast_sig_mismatch(fn_node, expected_params):
         return _hit(label, why, "sig", detail=f"up={_ast_func_to_signature(fn_node)} expect={expected_params}")
     # 校验位于 OK-WW 自有 src/ 内的必调支撑方法。
-    missing_hooks = [req for req in spec.get("src_methods", ()) if _find_method(classes, cls, req)[1] is None]
+    missing_hooks = [req for req in spec.get("src_methods", ()) if _find_method(classes, cls, req) is None]
     if missing_hooks:
         return _hit(label, f"上游缺少必调支撑方法（共 {len(missing_hooks)} 个）",
                     "missing-hook:" + ",".join(missing_hooks), detail=",".join(missing_hooks))
     if label == "NightmareNestTask.find_nest":
-        m = _NEST_TOP_RE.search(method_src or "")
-        try:
-            top = float(m.group(1)) if m else None
-        except ValueError:
-            top = None
-        if top is None or not (0.0 < top < 0.6):
+        if (top := _nest_top(fn_node)) is None:
             return _hit(label, "上游梦魇巢穴定位里读不到点位列表识字区的上沿", "top=unread")
         if abs(top - _NEST_TOP_BASELINE) > 1e-6:
             return _hit(label, f"上游识字区上沿调整为 {top}", f"top={top}", adapt=True)

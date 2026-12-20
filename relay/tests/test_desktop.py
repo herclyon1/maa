@@ -171,6 +171,26 @@ write the result JSON the way agent.ps1 does.
     check("进程内 focus 缺失：标 focus_missing 且跳过全部点击",
           (miss_res["ok"], miss_res.get("focus_missing"), clicked_pts, "skip ocr: focus missing" in miss_res["log"]),
           (True, True, [], True))
+    for rect in [None, (10, 10, 10, 20), (100, 100, 300, 260)]:
+        blocked = dk._run_local([{"act": "click", "x": 300, "y": 160}, {"act": "click", "x": 110, "y": 260}],
+                                "Games", shot_p, focus_fn=lambda f, r=rect: (True, r, "Games"),
+                                click_fn=lambda x, y: clicked_pts.append((x, y)))
+        check(f"失去有效边界或锚点已越界 {rect}", (blocked["ok"], clicked_pts), (True, []))
+    from unittest.mock import Mock, patch
+    rect = (100, 100, 300, 260)
+    gui, api = Mock(), Mock()
+    gui.GetWindowRect.return_value = rect
+    api.IsChild.side_effect = lambda parent, child: parent == 11 and child == 12
+    with patch.dict(sys.modules, win32gui=gui, win32api=gui), patch("ctypes.windll", user32=api, create=True), patch.object(dk.time, "sleep"):
+        for top, hit, cursor, expected in ((11, 11, 110, True), (11, 12, 110, True), (13, 13, 110, False),
+                                           (11, 13, 110, False), (11, 11, 115, False)):
+            gui.GetForegroundWindow.return_value, gui.WindowFromPoint.return_value = top, hit
+            gui.GetCursorPos.return_value = (cursor, 160)
+            api.mouse_event.reset_mock()
+            result = dk._run_local([{"act": "click", "x": 110, "y": 160}], "Games", shot_p,
+                                   focus_fn=lambda f: (11, rect, "Games"))
+            check(f"落点复核 前台{top} 命中{hit} 光标{cursor}", (result["ok"], bool(result["clicked"]), api.mouse_event.called),
+                  (True, expected, expected))
     # click_text 两字以下严格整行相等 + _ocr_window_2x 2x 放大坐标回映 + 窗口外过滤
     from PIL import Image
     def fake_grab(p: Path):

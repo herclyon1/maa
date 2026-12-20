@@ -216,7 +216,7 @@ VERDICT = re.compile(r"^verdict:\s+(recovered|not-a-fault)\s+-\s+(\S.*)$")
 _MARK = {
     "MAA": re.compile(r"\[ERR\]"),                  # MAA's gui.log copy
     "MaaEnd": re.compile(r"\[ERR\]"),               # MaaFramework's log copy
-    "OK-WW": re.compile(r" ERROR "),                # OK-WW's ok-script log copy
+    "OK-WW": re.compile(r" (?:ERROR|CRITICAL|FATAL) "),                # OK-WW's ok-script log copy
 }
 _NUM = re.compile(r"\d+")
 QUOTE = 300
@@ -264,39 +264,59 @@ def known(script: str, line: str, entries=None) -> "Entry | None":
     return next((e for e in entries if e.script == script and e.pattern.search(line)), None)
 
 
-def unregistered(script: str, text: str, entries=None) -> "list[tuple[str, int]]":
-    """Distinct ERROR lines no entry matches: (first such line, how many lines of that
-    shape - digits folded), in order of first appearance."""
-    if (mark := _MARK.get(script)) is None:
-        return []
-    out: dict[str, list] = {}
-    for raw in (normalize_okww_log(text) if script == "OK-WW" else text).splitlines():
-        line = raw.rstrip()
-        if not (m := mark.search(line)) or known(script, line, entries) is not None:
+def _navigation_recoveries(lines):
+    """只认同一次基质任务里的「导航出错 → 重传 → 刷取成功 → 任务完成」。"""
+    end = collector_maaend
+    recovered = set()
+    for task, first, last in end._task_segments(lines):
+        if "基质刷取" not in task or last is None or not (m := end._END_TASK_DONE.search(lines[last])):
             continue
-        shape = _NUM.sub("#", line[m.start():])[:160]
-        if shape in out:
-            out[shape][1] += 1
-        else:
-            out[shape] = [line[:QUOTE], 1]
-    return [(first, n) for first, n in out.values()]
+        if end._strip_emoji(m[1]) != task:
+            continue
+        pending, retry = [], False
+        for i in range(first + 1, last):
+            line = lines[i]
+            if "[ERR]" in line and "FailNavigation]" in line:
+                pending.append(i)
+                retry = False
+            elif pending and not end._END_FW_LINE.match(line) and "[ERR]" not in line:
+                if end._END_PLACE.search(line):
+                    pending.clear()
+                elif line.rstrip().endswith("准备传送到最近锚点"):
+                    retry = True
+                elif end._END_ESSENCE_DONE.search(line):
+                    if retry and line.rstrip().endswith("已完成一次基质刷取"):
+                        recovered.update(pending)
+                    pending.clear()
+    return recovered
+
+
+def _log_errors(script: str, text: str, entries=None):
+    """Classify each error once. Evidence for a retry never excuses an unknown error."""
+    if (mark := _MARK.get(script)) is None:
+        return [], []
+    lines = (normalize_okww_log(text) if script == "OK-WW" else text).splitlines()
+    proven = _navigation_recoveries(lines) if script == "MaaEnd" and "FailNavigation]" in text else set()
+    unknown, healed = {}, {}
+    for i, raw in enumerate(lines):
+        if not (m := mark.search(raw)):
+            continue
+        line = raw.rstrip()
+        e = known(script, line, entries)
+        if e is None or (script == "MaaEnd" and "FailNavigation]" in line and i not in proven):
+            shape = _NUM.sub("#", line[m.start():])[:160]
+            unknown.setdefault(shape, [line[:QUOTE], 0])[1] += 1
+        elif e.kind == "recovered":
+            healed.setdefault(id(e), [e, line[:QUOTE], 0])[2] += 1
+    return [tuple(v) for v in unknown.values()], [tuple(v) for v in healed.values()]
+
+
+def unregistered(script: str, text: str, entries=None) -> "list[tuple[str, int]]":
+    return _log_errors(script, text, entries)[0]
 
 
 def recovered_kinds(script: str, text: str, entries=None) -> "list[tuple[Entry, str, int]]":
-    """The `recovered` entries this log's ERROR lines matched: (entry, its first line, how
-    many lines), in order of first appearance."""
-    if (mark := _MARK.get(script)) is None:
-        return []
-    out: dict[int, list] = {}
-    for raw in (normalize_okww_log(text) if script == "OK-WW" else text).splitlines():
-        line = raw.rstrip()
-        if not mark.search(line) or (e := known(script, line, entries)) is None or e.kind != "recovered":
-            continue
-        if id(e) in out:
-            out[id(e)][2] += 1
-        else:
-            out[id(e)] = [e, line[:QUOTE], 1]
-    return [tuple(v) for v in out.values()]
+    return _log_errors(script, text, entries)[1]
 
 
 def check_round(eng, rec) -> "list[tuple[str, int]]":
@@ -319,14 +339,15 @@ def check_round(eng, rec) -> "list[tuple[str, int]]":
         _log_gamelog_errors.warning("%s %s 的日志读不了（%s），这一趟日志里的报错没查", script, rec.run_id, type(exc).__name__)
         return []
     game = GAME_ZH.get(script, script)
-    if healed := recovered_kinds(script, text):
+    found, healed = _log_errors(script, text)
+    if healed:
         # 成功轮次日志中已登记的已知上游自恢复行：仅记 info（不进日报、不刷群）；
         # 未登记的未知 ERROR 行仍在下方 100% 走 errwatch.alarm 直推企微群。
         _log_gamelog_errors.info(
             "%s那一趟跑成功了，日志里有 %d 种已登记的自恢复行\n%s %s: %s",
             game, len(healed), script, rec.run_id,
             "; ".join(f"{line} ({n} lines, line {e.line_no} of {REGISTRY.name})" for e, line, n in healed[:8]))
-    if not (found := unregistered(script, text)):
+    if not found:
         return []
     started = getattr(rec, "started", None)
     shown = "；".join(f"{line}（{n} 行）" for line, n in found[:8])
@@ -589,7 +610,41 @@ _NEST_ADAPTED = "只刷指定点位的过滤是按 OK-WW 新版适配装上的"
 # logs _DAILY_DONE_NO_BP instead when claim_battle_pass returned False, e.g. between seasons).
 _DAILY_DONE = "Daily Task Completed"
 _DAILY_DONE_NO_BP = "Daily tasks finished. Battle Pass rewards skipped because the page was not detected."
-_DAILY_DONE_MARKS = (_DAILY_DONE, _DAILY_DONE_NO_BP)
+
+
+def okww_daily_done(text: str) -> bool:
+    """只认最后一次启动中的日常收尾。上游改词时需完整的日常操作链及执行器成功退出。"""
+    level, done, phase = None, False, 0
+    for line in normalize_okww_log(text).splitlines():
+        level, info, m = _advance_record_level(line, level)
+        if not m:
+            if info and (line.strip() == "DailyTask:" + _DAILY_DONE or level is None and line.strip() == _DAILY_DONE):
+                done = True
+            continue
+        src, msg = m[3].strip(), m[4].strip()
+        if (src == "MainThread ok:" and msg.startswith(("pyappify ", "ok-script init "))
+                or src == "TaskExecutor TaskExecutor:" and msg.startswith("get queued onetime_task ")):
+            done, phase = False, 0
+        elif src == "TaskExecutor DailyTask:":
+            if (info and msg == _DAILY_DONE or
+                    level in ("INFO", "WARNING", "WARN") and msg == _DAILY_DONE_NO_BP):
+                done = True
+            elif not info:
+                phase = 0
+            elif msg == "info_set current task claim mail":
+                phase = 1
+            elif phase == 1 and msg == "battle pass":
+                phase = 2
+            elif phase == 2 and msg == "info_set current task in main esc=True":
+                phase = 3
+        elif (src == "TaskExecutor TaskExecutor:" and info and phase == 3
+              and msg == "Successfully Executed Task, Exiting Game and App!"):
+            done = True
+        elif src.startswith("TaskExecutor ") and (not info or src.endswith("Task:")):
+            phase = 0
+    return done
+
+
 # Stamina is farmed by TacetTask, ForgeryTask or SimulationTask (upstream DailyTask.py:117-128).
 # Only their own lines count: 「enter combat」 / 「start walk_to_treasure」 are logged by every
 # fighting task, and the weekly boss and the nest run before stamina farming.
@@ -1091,15 +1146,14 @@ def okww_checks(text: str, *, expect_nest: bool, expect_daily: bool = True,
     `only_nest` is the configured 「Only Farm These Nests」 value; when set, the run
     must show the filter was active and must not have walked into other nests.
     """
+    done = okww_daily_done(text)
     text = _task_lines(text)
     out: list[Check] = nest_filter_checks(text, only_nest)
     m = _DAILY_POINTS.search(text)
     if m and int(m.group(1)) >= _DAILY_POINTS_TARGET:
-        done = any(mk in text for mk in _DAILY_DONE_MARKS)
         out.append(Check("今日日常此前已完成，本轮仅领奖", done, "" if done else "但连领奖收尾都没跑完"))
         expect_daily, expect_nest = False, expect_nest and "NightmareNestTask" in text
     if expect_daily:
-        done = any(mk in text for mk in _DAILY_DONE_MARKS)
         out.append(Check("每日任务跑完", done, "" if done else f"日志里没有「{_DAILY_DONE}」"))
     out.extend(daily_reward_checks(text) + battle_pass_checks(text))
     if expect_nest:
@@ -1918,6 +1972,7 @@ def parse_okww_log(log_path: Path) -> dict:
         out["okww_nest_full"] = True
     if points := _DAILY_POINTS.findall(text):
         top = max(int(x) for x in points)
+        out["okww_daily_points"] = top
         out["okww_points"] = f"{top}/{_DAILY_POINTS_TARGET}" + ("（已满）" if top >= _DAILY_POINTS_TARGET else "")
         # The first reading already at the target: the dailies were done before
         # this run started, so farming nothing is expected.

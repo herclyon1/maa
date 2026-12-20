@@ -1474,6 +1474,44 @@ def _part_causes_and_ledger_outcome():
           (n_cleared, after_rc["2026-12-20/wuwa/OK-WW-05-19-11"], after_rc["2026-12-20/wuwa/OK-WW-05-30-00"]),
           (1, "done", "unfixed"))
 
+    from ark_relay.core.engine import Engine
+    from ark_relay.features import gameupdate
+    with mock.patch.object(_handle, "recheck_incomplete_entries", side_effect=[OSError("locked"), 0]) as read:
+        try:
+            Engine._recheck_incomplete(e_rc)
+        except OSError:
+            pass
+        Engine._recheck_incomplete(e_rc)
+        Engine._recheck_incomplete(e_rc)
+        check("账本首读失败，下一次引擎事件复核成功后才停止", read.call_count, 2)
+
+    stub = hdir / "2026-12-20" / "stub"
+    stub.mkdir()
+    (stub / "0.log").write_text(_handle.MAAEND_NOTHING_TO_RUN_LOG, encoding="utf-8")
+    source = json.loads(rows_rc[0])
+    old = _handle.outcome.verdict([_handle.outcome.Check("残象聚落", False)], "OK-WW")
+    battle = _handle.outcome.verdict([_handle.outcome.Check(_handle.texts.OKWW_BATTLE_PASS_LABEL, False)], "OK-WW")
+    _ledger(sd_rc, "2026-12-20", [
+        dict(source, run_id="2026-12-20/bad", raw=["bad"]),
+        dict(source, run_id="2026-12-20/stub", script="MaaEnd", raw={"automas_record_id": "stub"}),
+        dict(source, run_id="2026-12-20/nest", incomplete=old),
+        dict(source, run_id="2026-12-20/pass", incomplete=battle),
+    ])
+    at = datetime(2026, 12, 20, 9, 59, tzinfo=SERVER_TZ)
+    cleared = _handle.recheck_incomplete_entries(e_rc, at)
+    check("坏行、收尾存根、已关巢穴的旧失败保留，仅清战令实证成功项",
+          (cleared, [bool(r.get("incomplete")) for r in st_rc.read_ledger("2026-12-20")]), (1, [True, True, True, False]))
+    check("复核期间旧失败已换成新失败时不清账",
+          st_rc.mark_incomplete("2026-12-20", "2026-12-20/nest", "", expected=battle), False)
+    r = SimpleNamespace(script="MaaEnd", ok=False, raw={"maaend_unreachable_shape": True},
+                        failed_tasks=["游戏启动失败"], started=at, run_id="launch")
+    with (mock.patch.object(_handle.efstatus, "update_hint", return_value=""),
+          mock.patch.object(gameupdate, "in_maintenance", return_value=""),
+          mock.patch.object(gameupdate, "endfield_paths", return_value=(None, None)),
+          mock.patch.object(gameupdate, "endfield_launcher_needs_update", return_value=(True, "1", "2"))):
+        _handle._confirm_unreachable(e_rc, r)
+    check("秒败特征和启动失败同时出现时仍查启动器版本", r.raw.get("maaend_unreachable"), True)
+
 
 if __name__ == "__main__":
     sys.exit(run_parts([_part_shutdown_gates_and_modes, _part_shift_rounds_and_unfixed, _part_test_windows_and_fixtures,

@@ -131,9 +131,88 @@ def finished_shift(eng, now: datetime) -> "dict | None":
     return None
 
 
+LEAD = timedelta(minutes=5)
+_GAMES = {"MAA": ("明日方舟", "sanity_spent", 360), "MaaEnd": ("终末地", "maaend_sanity_spent", 432),
+          "OK-WW": ("鸣潮", "okww_stamina_spent", 360)}
+
+
+def _before_shift(eng, now):
+    """由开班时刻唤醒，重启不覆盖已取得的班前读数。"""
+    from ark_relay.core import plan  # noqa: PLC0415
+    from ark_relay.features import resources  # noqa: PLC0415
+    if not (getattr(eng.cfg, "skland_token", "") or resources.kuro_session(eng.cfg)):
+        return
+    for q in plan.recent_due_queues(eng.cfg.automas_dir, now + LEAD, window_minutes=5):
+        key = q["due"].isoformat()
+        if getattr(eng, "_official_due", None) == key:
+            return
+        store = eng.state.store
+        if (store.get("queues", "shift_official") or {}).get("due") != key:
+            games = _GAMES.keys() & set(q["kinds"])
+            store.set("queues", "shift_official", {"due": key, "games": resources.shift_readings(eng.cfg, games)})
+        eng._official_due = key
+        return
+
+
+def _compare_progress(game, before, after, entries):
+    from ark_relay.features import activity, shutdown  # noqa: PLC0415
+    name, cost, seconds = _GAMES[game]
+    name += "官服进度"
+    if not before or not after or not entries:
+        return Check(name, None, "缺班前或班后读数，或没有可对照的运行记录")
+    if any(before[k] != after[k] for k in ("role", "cap", "total")) or len({e.get("user") for e in entries}) > 1:
+        return Check(name, None, "角色或进度上限不一致")
+    first = min(shutdown._entry_time(e) for e in entries)
+    last = max(shutdown._entry_time(e, "finished") for e in entries)
+    if not (activity._wuwa_reset_boundary(first).timestamp() <= before["saved"] <= before["at"] <= first.timestamp()
+            <= last.timestamp() <= after["saved"] <= after["at"] + 5 and after["at"] >= last.timestamp()
+            and after["saved"] < (activity._wuwa_reset_boundary(first) + timedelta(days=1)).timestamp()):
+        return Check(name, None, "存档跨日或未覆盖本班")
+    detail = f"体力 {before['energy']}→{after['energy']}，日常 {before['daily']}→{after['daily']}"
+    raws = [e.get("raw") or {} for e in entries]
+    if any(not e.get("ok") or e.get("incomplete") or not e.get("duration_known") for e in entries):
+        return Check(name, None, detail + "，运行未完成或缺少结束时刻")
+    if game == "MAA" and not any(r.get("fight_state") == "fought" for r in raws):
+        return Check(name, None, detail + "，本班没有确认要打的理智作战")
+    if after["daily"] < before["daily"]:
+        return Check(name, None, detail + "，进度倒退")
+    if after["energy"] < before["energy"] or after["daily"] > before["daily"]:
+        return Check(name, True, detail)
+    spent = sum(int(r.get(cost) or 0) for r in raws)
+    recover = (after["at"] - before["at"] + seconds - 1) // seconds
+    if (game == "OK-WW" and before["daily"] < before["total"]
+            and any((r.get("okww_daily_points") or 0) >= before["total"] and not r.get("okww_daily_done_at_start") for r in raws)):
+        return Check(name, False, detail + "，本地称日常已经满分")
+    if (spent <= recover or before["energy"] < spent or after["energy"] > before["energy"] + recover
+            or any(r.get(k) for r in raws for k in ("medicine_used", "maaend_medicine", "maaend_sanity_runs_only",
+                                                      "okww_backup_spent", "maa_sanity_short", "annihilation"))):
+        return Check(name, None, detail + "，体力消耗和补充无法分清")
+    return Check(name, False, detail + f"，本地称消耗 {spent}，自然最多恢复 {recover}")
+
+
+def _official_checks(eng, last, now):
+    from ark_relay.features import resources, shutdown  # noqa: PLC0415
+    if not (getattr(eng.cfg, "skland_token", "") or resources.kuro_session(eng.cfg)):
+        return []
+    saved = eng.state.store.get("queues", "shift_official") or {}
+    baseline = saved.get("games", {}) if saved.get("due") == last["due"].isoformat() else {}
+    games = [g for g in _GAMES if g in last.get("kinds", ())]
+    entries = eng._recent_entries(now)
+    off = shutdown._off_shift(eng, entries)
+    after = resources.shift_readings(eng.cfg, games)
+    since = last["due"] - LEAD
+    return [_compare_progress(g, baseline.get(g), after.get(g),
+                              [e for e in entries if e["script"] == g and id(e) not in off and not e.get("transitional")
+                               and since <= shutdown._entry_time(e) <= now]) for g in games]
+
+
 def maybe_run(eng, now: datetime) -> "list[Check] | None":
     """Run the check once for a shift that just finished. Returns the checks, or None
     when there was nothing to do now. Never raises."""
+    try:
+        _before_shift(eng, now)
+    except Exception as exc:
+        _log_shiftcheck.info("班前官服进度无法核实（%s）", type(exc).__name__)
     try:
         last = finished_shift(eng, now)
         if last is None:
@@ -162,11 +241,23 @@ def maybe_run(eng, now: datetime) -> "list[Check] | None":
         return []
     _last_broken[0] = ""
     try:
+        external = _official_checks(eng, last, now)
+    except Exception as exc:
+        external = [Check("官服进度", None, type(exc).__name__)]
+    try:
         store.set("marks", MARK, key)       # marked once the shift is judged
     except Exception:  # noqa: BLE001 - the verdict below still goes out
         _log_shiftcheck.warning("收工体检：这班查过的记号没写进状态记录，下一轮会再查一次", exc_info=True)
-    (_log_shiftcheck.info if all(c.ok is True for c in checks) else _log_shiftcheck.warning)(summary(shift, checks))
-    return checks
+    msg = summary(shift, checks)
+    for c in external:
+        state = "有进展" if c.ok else ("无法核实" if c.ok is None else "与本地记录矛盾")
+        msg += f"；{c.name}{state}（{c.detail}）"
+    if any(c.ok is False for c in external):
+        from ark_relay.features import errwatch  # noqa: PLC0415
+        _log_shiftcheck.error(msg, extra=errwatch.alarm(f"{shift}游戏进度与本地记录矛盾", msg))
+    else:
+        (_log_shiftcheck.info if all(c.ok is True for c in checks) else _log_shiftcheck.warning)(msg)
+    return checks + external
 
 
 _log_tape = logging.getLogger("ark.tape")

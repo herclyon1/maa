@@ -44,6 +44,16 @@ def _note(problems: list[str] | None, msg: str) -> None:
         problems.append(msg)
 
 
+class AttemptProblems(list[str]):
+    """boot_stages 合并两次尝试，只对最终仍未确认的项报群。"""
+
+
+def _mas_note(problems, msg: str) -> None:
+    _note(problems, msg)
+    if not isinstance(problems, AttemptProblems):
+        log.warning("%s", msg.split("（", 1)[0])
+
+
 def _span(old: str, new: str) -> str:
     """「旧版 → 新版」, the shape every program's update notice uses.
 
@@ -444,16 +454,14 @@ def _check_mas_endpoints(version: str, *, problems: list[str] | None = None) -> 
     """
     paths = _mas_openapi_paths()
     if paths is None:
+        _mas_note(problems, f"AUTO-MAS 后端路径核对：{version} 没读到可用功能清单，无法确认中继能否继续使用")
         return None
     required = _MAS_CORE_PATHS + _MAS_V510_UPDATE_PATHS
     missing = [p for p in required if p not in paths]
     if missing:
         log.info("预更新：AUTO-MAS %s 后端缺少中继依赖路径：%s", version, "、".join(missing))
-        log.warning("预更新：AUTO-MAS %s 后端缺少 %d 项中继依赖路径，待这边核对升级兼容（详见日志）",
-                    version, len(missing))
-        _note(problems,
-              f"AUTO-MAS 后端路径核对：{version} 缺少 {len(missing)} 项中继依赖路径"
-              f"（{'、'.join(missing)}）")
+        _mas_note(problems, f"AUTO-MAS 后端路径核对：{version} 缺少 {len(missing)} 项中继依赖路径"
+                            f"（{'、'.join(missing)}）")
     else:
         log.info("预更新：AUTO-MAS %s 后端路径核对通过（%d 项齐备）", version, len(required))
     return missing
@@ -596,10 +604,8 @@ def _mas_update_settings(root: Path) -> dict[str, str]:
         log.debug("预更新：读取 %s 失败（%s）", sy_path, exc)
         log.info("预更新：读取调度程序本地更新设置失败", exc_info=True)
     if sources_ok == 0:
-        from ark_relay.features import errwatch  # noqa: PLC0415
         detail = "；".join(errs) or "配置文件均不存在"
         log.debug("预更新：读取 AUTO-MAS 更新设置全部失败（%s）", detail)
-        log.warning("预更新：读取调度程序更新设置全部失败，拒绝回退默认稳定频道", extra=errwatch.no_hold())
         return {"_unreadable": "1", "error": detail, "channel": "", "source": "", "proxy": "", "cdk": ""}
     return {
         "channel": str(merged.get("Channel") or "stable"),
@@ -774,21 +780,21 @@ def _mas_spawn_installer_v510(installer: Path, root: Path) -> bool:
 
 def _finish_automas_install(version: str, latest: str, after_update,
                             problems: list[str] | None, stopping,
-                            carry: "dict | None") -> str:
-    """Wait for the restarted AUTO-MAS backend to report `latest`, verify endpoints & contract."""
-    got = _wait_for_version(latest, time.monotonic() + MAS_INSTALL_WAIT_SECONDS, stopping)
+                            carry: "dict | None", live: str = "") -> str:
+    """已启动的安装只复核结果，不能因为后端还没起来就重复启动安装程序。"""
+    got = live if live == latest else _wait_for_version(latest, time.monotonic() + MAS_INSTALL_WAIT_SECONDS, stopping)
     if got != latest and stopping():
         log.info("预更新：中继正在停止，AUTO-MAS 的安装已启动，装没装上留到下次开机再看")
         return ""
     if got == latest:
+        if carry is not None:
+            carry.clear()
         log.info("预更新：AUTO-MAS 已更新到 %s（后端重启后自报）", latest)
         _check_mas_endpoints(latest, problems=problems)
         _after(after_update, latest)
         return f"AUTO-MAS 已更新：{_span(version, latest)}"
-    log.warning("预更新：AUTO-MAS 装完 %.0f 秒内后端没有自报 %s（最后一次说的是 %s），留到下次开机再看",
-                MAS_INSTALL_WAIT_SECONDS, latest, got or "问不到")
-    _note(problems, f"AUTO-MAS 预更新：{latest} 的安装已启动，但后端没有自报新版本"
-                    f"（最后说的是 {got or '问不到'}），留到下次开机再看")
+    _mas_note(problems, f"AUTO-MAS 预更新：{latest} 的安装已启动，但后端没有自报新版本"
+                        f"（最后说的是 {got or '问不到'}），留到下次开机再看")
     if carry is not None:
         carry.update({"from": (carry.get("from") or version), "to": latest})
     return f"AUTO-MAS 有更新：{_span(version, latest)}（安装已启动，还没确认装成）"
@@ -798,12 +804,14 @@ def _run_automas_v510(root: Path, version: str, budget_s: float,
                       problems: list[str] | None, after_update,
                       stopping, carry: "dict | None") -> str:
     """Unattended AUTO-MAS v5.10+ pre-update aligned with Electron appUpdateService.js."""
-    landed = _landed(carry, version, after_update, problems)
+    if carry and carry.get("to"):
+        return _finish_automas_install(carry.get("from") or version, carry["to"], after_update,
+                                       problems, stopping, carry, live=version)
     _check_mas_endpoints(version, problems=problems)
     settings = _mas_update_settings(root)
     if settings.get("_unreadable"):
-        _note(problems, f"AUTO-MAS 预更新：读不到更新频道与源设置（{settings.get('error') or '全部来源失败'}），**没有检查更新**")
-        return landed
+        _mas_note(problems, f"AUTO-MAS 预更新：读不到更新频道与源设置（{settings.get('error') or '全部来源失败'}），**没有检查更新**")
+        return ""
     try:
         rel = _mas_query_mirrorchyan(version, settings, purpose="check")
         raw_latest = str(rel.get("version_name") or "").strip()
@@ -813,31 +821,28 @@ def _run_automas_v510(root: Path, version: str, budget_s: float,
     except Exception as e:  # noqa: BLE001
         if stopping():
             log.info("预更新：中继正在停止，AUTO-MAS 的更新这次不查了")
-            return landed
+            return ""
         log.info("预更新：查 AUTO-MAS 新版本失败详情：%s: %s", type(e).__name__, _redact_secrets(e))
-        log.warning("预更新：查 AUTO-MAS 新版本失败，本轮没有检查更新")
-        _note(problems, "AUTO-MAS 预更新：查新版本没拿到结果，**没有检查更新**（不是「无需更新」）")
-        return landed
+        _mas_note(problems, "AUTO-MAS 预更新：查新版本没拿到结果，**没有检查更新**（不是「无需更新」）")
+        return ""
 
     if _mas_compare_versions(latest, version) <= 0:
         log.info("预更新：AUTO-MAS 已是 %s（无需更新）", version)
-        return landed
+        return ""
 
     log.info("预更新：AUTO-MAS 有更新 %s → %s，先做插件兼容预检", version, latest)
     pre_status, pre_detail = _mas_precheck_v510(latest, settings, stopping)
     if pre_status == "stopped":
         log.info("预更新：中继正在停止，AUTO-MAS 的更新留到下次开机再查")
-        return landed
+        return ""
     if pre_status == "fetch_failed":
         log.info("预更新：拉取 AUTO-MAS %s 依赖清单失败：%s", latest, pre_detail)
-        log.warning("预更新：AUTO-MAS %s 依赖清单取不到，暂不升级", latest)
-        _note(problems, f"AUTO-MAS 预更新：查到有 {latest}，但取不到依赖清单，未做兼容预检、暂不升级")
-        return landed
+        _mas_note(problems, f"AUTO-MAS 预更新：查到有 {latest}，但取不到依赖清单，未做兼容预检、暂不升级")
+        return ""
     if pre_status == "conflict":
         log.info("预更新：AUTO-MAS %s 插件兼容预检未通过：%s", latest, pre_detail)
-        log.warning("预更新：AUTO-MAS %s 没通过插件兼容预检，暂不升级", latest)
-        _note(problems, f"AUTO-MAS 预更新：查到有 {latest}，但插件兼容预检没通过，暂不升级")
-        return landed
+        _mas_note(problems, f"AUTO-MAS 预更新：查到有 {latest}，但插件兼容预检没通过，暂不升级")
+        return ""
 
     deadline = time.monotonic() + budget_s
     stage_name = _MAS_STAGE_PREFIX + latest
@@ -853,33 +858,29 @@ def _run_automas_v510(root: Path, version: str, budget_s: float,
             break
     if dl_status == "stopped":
         log.info("预更新：中继正在停止，AUTO-MAS 的更新包留到下次开机再装")
-        return landed
+        return ""
     if dl_status == "timeout":
-        log.warning("预更新：AUTO-MAS 更新包 %.0f 秒内没下完，留到下次开机再装", budget_s)
-        _note(problems,
-              f"AUTO-MAS 预更新：{latest} 的更新包 {budget_s:.0f} 秒内没下完，留到下次开机再装")
-        return landed
+        _mas_note(problems,
+                  f"AUTO-MAS 预更新：{latest} 的更新包 {budget_s:.0f} 秒内没下完，留到下次开机再装")
+        return ""
     if dl_status != "ok":
-        log.warning("预更新：AUTO-MAS 更新包下载失败，留到下次开机再装")
-        _note(problems, f"AUTO-MAS 预更新：查到有 {latest}，但更新包下载失败，留到下次开机再装")
-        return landed
+        _mas_note(problems, f"AUTO-MAS 预更新：查到有 {latest}，但更新包下载失败，留到下次开机再装")
+        return ""
 
     installer = _mas_extract_setup_v510(zip_path)
     if installer is None:
-        log.warning("预更新：AUTO-MAS 更新包里缺少安装程序，留到下次开机再装")
-        _note(problems, f"AUTO-MAS 预更新：{latest} 的更新包里缺少安装程序，留到下次开机再装")
-        return landed
+        _mas_note(problems, f"AUTO-MAS 预更新：{latest} 的更新包里缺少安装程序，留到下次开机再装")
+        return ""
 
     log.info("预更新：更新包就绪（%s），关闭后端并启动静默安装", zip_path.name)
     _mas_close_backend(stopping)
     if stopping():
         log.info("预更新：中继正在停止，AUTO-MAS 的安装留到下次开机再做")
-        return landed
+        return ""
     if not _mas_spawn_installer_v510(installer, root):
-        log.warning("预更新：AUTO-MAS 安装程序没能启动，留到下次开机再装")
-        _note(problems, f"AUTO-MAS 预更新：{latest} 的更新包已下好，但安装程序没能启动，留到下次开机再装")
-        return landed
-    return _finish_automas_install(version, latest, after_update, problems, stopping, carry) or landed
+        _mas_note(problems, f"AUTO-MAS 预更新：{latest} 的更新包已下好，但安装程序没能启动，留到下次开机再装")
+        return ""
+    return _finish_automas_install(version, latest, after_update, problems, stopping, carry)
 
 
 def _mas_error(answer) -> str | None:
@@ -930,11 +931,8 @@ def run_automas(automas_dir: Path | None,
             log.info("预更新：中继正在停止，AUTO-MAS 的更新这次不查了")
             return ""
         if time.monotonic() >= wait_until:
-            from ark_relay.features import errwatch  # noqa: PLC0415
-            log.warning("预更新：等了 %.0f 秒 AUTO-MAS 后端仍没报版本号，跳过", MAS_WAIT_SECONDS,
-                        extra=errwatch.no_hold())
-            _note(problems,
-                  f"AUTO-MAS 预更新：等了 {MAS_WAIT_SECONDS:.0f} 秒后端仍没报版本号，**没有检查更新**")
+            _mas_note(problems,
+                      f"AUTO-MAS 预更新：等了 {MAS_WAIT_SECONDS:.0f} 秒后端仍没报版本号，**没有检查更新**")
             return ""
         time.sleep(5)
     return _run_automas_v510(root, version, budget_s, problems, after_update, stopping, carry)
@@ -948,20 +946,6 @@ def _after(after_update, version: str) -> None:
         after_update(version)
     except Exception:
         log.exception("预更新：AUTO-MAS 更新后核对中继要读的设置时出错")
-
-
-def _landed(carry: "dict | None", live: str, after_update,
-            problems: list[str] | None = None) -> str:
-    """「AUTO-MAS 已更新：…」 when an earlier try's install (carry) is what the backend runs
-    now, after_update called for it; '' otherwise. The record is used once."""
-    if not carry or not carry.get("to") or live != carry["to"]:
-        return ""
-    old = str(carry.get("from") or "")
-    carry.clear()
-    log.info("预更新：上一次装的 AUTO-MAS %s 已经装上了（后端现在自报 %s）", live, live)
-    _check_mas_endpoints(live, problems=problems)
-    _after(after_update, live)
-    return f"AUTO-MAS 已更新：{_span(old, live)}"
 
 
 # OK-WW updates itself through pyappify from a CNB git mirror when ok-ww.exe (the
