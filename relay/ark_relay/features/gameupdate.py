@@ -88,7 +88,7 @@ def _spmed_confirm(name: str, doc: dict) -> str:
         reco = node.get("recognition")
         keys = node.keys() - {"desc", "enabled", "inverse", "recognition"}
         if not depth:
-            keys -= {"action", "anchor", "focus", "next", "post_wait_freezes"}
+            keys -= {"action", "anchor", "focus", "next", "pre_delay", "post_delay", "pre_wait_freezes", "post_wait_freezes"}
         nested = isinstance(reco, dict)
         if nested:
             if keys or set(reco) != {"type", "param"} or not isinstance(reco["param"], dict):

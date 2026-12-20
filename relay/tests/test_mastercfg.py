@@ -963,10 +963,19 @@ def _part_spmed_shapes_and_boot():
         [gu.spmed_shape(var(e)) for e in (lambda x: x.update(inverse=False), lambda x: x.update(enabled=True), pm(roi=[860, 465, 390, 120]))]),
         ([[(texts.SPMED_UNRECOGNISED, True)]] * 3, True, "group", [], True, False, ["exception"], [], ("fixed", 0), ("ocr", 0), ("missing", 1),
          [("broken", 1)] * 2, ("fixed", 0), [("unknown", 1)] * 2, ["unknown"] * 24, ["ocr"] * 3))
-    # v3.7.0-beta.1: flat And referencing named OCR confirm-button node
+    # v3.7.0-beta.1: flat And referencing named OCR confirm-button node (with real pre_delay/post_delay/anchor/focus)
     ref_nm = "__AutoUseSpMedicationConfirmButtonText"
     v37_ref = {"desc": "确认按钮", "expected": ["确认", "確定", "(?i)Confirm", "확인"], "recognition": "OCR", "roi": [860, 465, 390, 120]}
-    v37_node = {"action": "Click", "all_of": [ref_nm], "next": ["SceneNoticeRewardsConfirmWithAnchor"], "recognition": "And"}
+    v37_node = {
+        "action": "Click",
+        "all_of": [ref_nm],
+        "anchor": {"SceneNoticeRewardsConfirmNextAnchor": "__AutoUseSpMedicationUseEmergencySpBoosterFinish"},
+        "focus": {"Node.Action.Starting": "$task.AutoUseSpMedication.focus.restore_sanity"},
+        "next": ["SceneNoticeRewardsConfirmWithAnchor"],
+        "post_delay": 0,
+        "pre_delay": 0,
+        "recognition": "And",
+    }
     def mk37(nd_ed=None, ref_ed=None, drop_ref=False):
         n0, r0 = json.loads(json.dumps(v37_node)), json.loads(json.dumps(v37_ref))
         if nd_ed: nd_ed(n0)
