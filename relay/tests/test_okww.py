@@ -1572,22 +1572,49 @@ def _part_daily_chests_and_battle_pass():
         + [f"2026-10-12 09:31:{i:02d},000 ERROR TaskExecutor DailyTask:{m} " for i, m in enumerate(g.errors)]
     ) + "\n"
     up, ours = _BPGame([True]), _BPGame([True])
-    _up_bp()(up); ns["_claim_battle_pass_checked"](ours)
+    _up_bp()(up); ok_first = ns["_claim_battle_pass_checked"](ours)
     check("bp open first try matches upstream", (
+        ok_first,
         [a for a in ours.acts if a[0] != "sleep"] == [a for a in up.acts if a[0] != "sleep"],
         ours.shots, ours.errors, ours.logs[-1],
         [(x.label, x.ok, x.detail) for x in outcome.battle_pass_checks(as_log(ours))],
-    ), (True, [], [], f"{ns['BATTLE_PASS_OK']}37）", [(texts.OKWW_BATTLE_PASS_LABEL, True, "")]))
-    g_retry = _BPGame([False, True]); ns["_claim_battle_pass_checked"](g_retry)
-    g_miss = _BPGame([False, False]); ns["_claim_battle_pass_checked"](g_miss)
+    ), (True, True, [], [], f"{ns['BATTLE_PASS_OK']}37）", [(texts.OKWW_BATTLE_PASS_LABEL, True, "")]))
+    g_retry = _BPGame([False, True]); ok_retry = ns["_claim_battle_pass_checked"](g_retry)
+    g_miss = _BPGame([False, False]); ok_miss = ns["_claim_battle_pass_checked"](g_miss)
     check("bp retry & both-miss", (
+        ok_retry, ok_miss,
         len([a for a in g_retry.acts if a[:3] == ("click_relative", 0.86, 0.05)]), g_retry.shots, g_retry.errors,
         [(x.ok, x.detail) for x in outcome.battle_pass_checks(as_log(g_retry))],
         len([a for a in g_miss.acts if a[:3] == ("click_relative", 0.86, 0.05)]), g_miss.shots, g_miss.errors,
         [(x.ok, x.detail) for x in outcome.battle_pass_checks(as_log(g_miss))],
-    ), (2, ["battle_pass_unopened_1"], [], [(True, texts.OKWW_BATTLE_PASS_RETRIED)],
+    ), (True, False, 2, ["battle_pass_unopened_1"], [], [(True, texts.OKWW_BATTLE_PASS_RETRIED)],
         2, ["battle_pass_unopened_1", "battle_pass_unopened_2"], ["can not battle pass, maybe ended"],
         [(False, texts.OKWW_BATTLE_PASS_FAILED)]))
+    # v3.8.35 DailyTask.run logs Daily tasks finished... when claim_battle_pass returns False:
+    # closed season stays clean (daily done + BP skipped), real miss still alarms on BP, upstream warning caught.
+    no_bp_line = "2026-12-20 09:32:32,335 WARNING TaskExecutor DailyTask:Daily tasks finished. Battle Pass rewards skipped because the page was not detected.\n"
+    closed_v3835 = (
+        "2026-12-20 09:32:29,000 INFO TaskExecutor DailyTask:战令没领到：战令页开了两次都没读到等级数字（暂未开播）\n"
+        + no_bp_line
+    )
+    miss_v3835 = as_log(g_miss) + no_bp_line
+    up_warn_v3835 = (
+        "2026-12-20 09:32:29,000 WARNING TaskExecutor DailyTask:Battle Pass page not detected. Skipping rewards.\n"
+        + no_bp_line
+    )
+    zh_v3835 = (
+        "2026-12-20 09:32:29,000 WARNING TaskExecutor DailyTask:未识别到先约电台页面，跳过奖励领取。\n"
+        "2026-12-20 09:32:32,335 WARNING TaskExecutor DailyTask:每日任务已结束。未识别到先约电台页面，已跳过奖励领取。\n"
+    )
+    check("bp v3.8.35 daily-finished-without-bp handling", (
+        outcome.summarize(outcome.okww_checks(closed_v3835, expect_nest=False, expect_stamina=False), "OK-WW"),
+        [(c.label, c.ok) for c in outcome.okww_checks(miss_v3835, expect_nest=False, expect_stamina=False)],
+        [(c.label, c.ok) for c in outcome.okww_checks(up_warn_v3835, expect_nest=False, expect_stamina=False)],
+        [(c.label, c.ok) for c in outcome.okww_checks(zh_v3835, expect_nest=False, expect_stamina=False)],
+    ), (None,
+        [("每日任务跑完", True), (texts.OKWW_BATTLE_PASS_LABEL, False)],
+        [("每日任务跑完", True), (texts.OKWW_BATTLE_PASS_LABEL, False)],
+        [("每日任务跑完", True), (texts.OKWW_BATTLE_PASS_LABEL, False)]))
     # Alt key always released on exception
     class _AltCrash:
         def __init__(self): self.events = []

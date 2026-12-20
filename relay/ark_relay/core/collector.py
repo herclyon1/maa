@@ -58,7 +58,8 @@ AUTOMAS_NAME_TZ = timezone(timedelta(hours=4))
 _LOG_TS = re.compile(r"^\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _MAA_SUCCESS = "Success!"
 _OKWW_EXITED = ("在完成任务前退出", "未连接游戏客户端")
-_OKWW_DONE = "Daily Task Completed"
+_OKWW_DONE = ("Daily Task Completed",
+              "Daily tasks finished. Battle Pass rewards skipped because the page was not detected.")
 
 # Results AUTO-MAS writes for an attempt it restarts right away. A real result
 # always follows, so such a record is neither a success nor a failure. The first
@@ -646,7 +647,7 @@ def _judge_result(raw: dict, json_path: Path, stem: str):
         # and had no inner task error, the round is done.
         if not ok and any(s in result for s in _OKWW_EXITED):
             log_text = normalize_okww_log(_log_text(json_path))
-            if _OKWW_DONE in log_text and not _okww_error(log_text):
+            if any(m in log_text for m in _OKWW_DONE) and not _okww_error(log_text):
                 ok = True
                 raw["okww_exit_race"] = True
         failed = [] if ok else ([result] if result else ["未知错误"])

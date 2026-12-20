@@ -396,6 +396,9 @@ _OKWW_STATUS_EXACT_MAP = {
 _OKWW_ERROR_ZH_TO_EN = (
     ("梦魇巢穴任务失败", "NightmareNestTask Failed"),
     ("无法领取先约电台奖励", "can not battle pass"),
+    ("未识别到先约电台页面，跳过奖励领取。", "Battle Pass page not detected. Skipping rewards."),
+    ("每日任务已结束。未识别到先约电台页面，已跳过奖励领取。",
+     "Daily tasks finished. Battle Pass rewards skipped because the page was not detected."),
     ("请在大世界并在队伍中开始", "Please start in game world and in team"),
     ("传送到首领失败", "Teleport to boss failed"),
     ("找不到boss列表", "can't find gray_book_boss"),
@@ -582,8 +585,11 @@ _NEST_COUNT_UNREAD = "指定点位的名字读到了，计数没读到"
 # The overrides' line when find_nest went in adapted to a changed upstream body
 # (NEST_ADAPTED there): installed, but not checked against the new body by us.
 _NEST_ADAPTED = "只刷指定点位的过滤是按 OK-WW 新版适配装上的"
-# Marker that DailyTask finished (printed by upstream itself).
+# Marker that DailyTask finished (printed by upstream itself; since v3.8.35, DailyTask.run
+# logs _DAILY_DONE_NO_BP instead when claim_battle_pass returned False, e.g. between seasons).
 _DAILY_DONE = "Daily Task Completed"
+_DAILY_DONE_NO_BP = "Daily tasks finished. Battle Pass rewards skipped because the page was not detected."
+_DAILY_DONE_MARKS = (_DAILY_DONE, _DAILY_DONE_NO_BP)
 # Stamina is farmed by TacetTask, ForgeryTask or SimulationTask (upstream DailyTask.py:117-128).
 # Only their own lines count: 「enter combat」 / 「start walk_to_treasure」 are logged by every
 # fighting task, and the weekly boss and the nest run before stamina farming.
@@ -632,7 +638,7 @@ KICKED_SAY = "这个号在别处登录了，游戏被顶下线"
 # How long before the error it explains a KICKED_LINE may be (the claim can wait out ensure_main's 180 s).
 KICKED_WINDOW_S = 300
 # Where one OK-WW run ends and the next begins: a KICKED_LINE before either explains nothing after it.
-_RUN_BOUNDS = ("Daily Task Completed", " MainThread ok:pyappify ")
+_RUN_BOUNDS = (_DAILY_DONE, _DAILY_DONE_NO_BP, " MainThread ok:pyappify ")
 # Full value of the daily activity meter; the reading can go above it.
 _DAILY_POINTS_TARGET = 100
 
@@ -649,8 +655,8 @@ _BATTLE_PASS_OK = "战令：页面打开了，点了领取（等级 "
 _BATTLE_PASS_RETRY = "战令：第一次没打开，回大世界再开一次"
 _BATTLE_PASS_FAILED = "战令没领到："
 _BATTLE_PASS_UNCHECKED = "战令：没有重试，"
-# upstream's 「can not battle pass, maybe ended」
-_BATTLE_PASS_UPSTREAM_FAILED = "can not battle pass"
+# upstream's 「can not battle pass, maybe ended」 (<= v3.8.34) or 「Battle Pass page not detected」 (>= v3.8.35)
+_BATTLE_PASS_UPSTREAM_FAILED = ("can not battle pass", "Battle Pass page not detected")
 _BATTLE_PASS_CLOSED = "暂未开播"
 
 # ── weekly boss claims ──
@@ -994,7 +1000,7 @@ def battle_pass_checks(text: str) -> list[Check]:
         if _BATTLE_PASS_CLOSED in [ln for ln in text.splitlines() if _BATTLE_PASS_FAILED in ln][-1]:
             return [Check(texts.OKWW_BATTLE_PASS_CLOSED, True, kind=SKIPPED)]
         return [Check(texts.OKWW_BATTLE_PASS_LABEL, False, texts.OKWW_BATTLE_PASS_FAILED)]
-    if _BATTLE_PASS_UPSTREAM_FAILED in text:
+    if any(m in text for m in _BATTLE_PASS_UPSTREAM_FAILED):
         return [Check(texts.OKWW_BATTLE_PASS_LABEL, False, texts.OKWW_BATTLE_PASS_UNCLAIMED)]
     if _BATTLE_PASS_OK in text:
         return [Check(texts.OKWW_BATTLE_PASS_LABEL, True, texts.OKWW_BATTLE_PASS_RETRIED if _BATTLE_PASS_RETRY in text else "")]
@@ -1089,11 +1095,11 @@ def okww_checks(text: str, *, expect_nest: bool, expect_daily: bool = True,
     out: list[Check] = nest_filter_checks(text, only_nest)
     m = _DAILY_POINTS.search(text)
     if m and int(m.group(1)) >= _DAILY_POINTS_TARGET:
-        done = _DAILY_DONE in text
+        done = any(mk in text for mk in _DAILY_DONE_MARKS)
         out.append(Check("今日日常此前已完成，本轮仅领奖", done, "" if done else "但连领奖收尾都没跑完"))
         expect_daily, expect_nest = False, expect_nest and "NightmareNestTask" in text
     if expect_daily:
-        done = _DAILY_DONE in text
+        done = any(mk in text for mk in _DAILY_DONE_MARKS)
         out.append(Check("每日任务跑完", done, "" if done else f"日志里没有「{_DAILY_DONE}」"))
     out.extend(daily_reward_checks(text) + battle_pass_checks(text))
     if expect_nest:
@@ -1552,6 +1558,7 @@ _OKWW_MSG_ZH = (
     ("NightmareNestTask Failed", "没打成"),
     ("Logger.error() got an unexpected keyword", "旧版补丁自己的日志调用写错（已撤回）"),
     ("can not battle pass", texts.OKWW_BATTLE_PASS_UNCLAIMED),
+    ("Battle Pass page not detected", texts.OKWW_BATTLE_PASS_UNCLAIMED),
     ("Game window is not connected", "连不上游戏窗口"),
     ("not in combat", "没有进入战斗"),
     ("wait condition failed while walking", "进场走位时等不到进入战斗（超时）"),

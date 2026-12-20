@@ -340,7 +340,7 @@ def _claim_battle_pass_checked(task):
             task.log_info(f"{BATTLE_PASS_FAILED}战令页开了两次都没读到等级数字"
                           f"（这期战令已经结束，或者页面没打开；截图 battle_pass_unopened_1/2）。整屏读到 {seen}")
             task.ensure_main()
-            return
+            return False
         retried = "（第二次打开的）"
     else:
         retried = ""
@@ -353,6 +353,7 @@ def _claim_battle_pass_checked(task):
                   raise_if_not_found=False)
     task.log_info(f"{BATTLE_PASS_OK}{level}）{retried}")
     task.ensure_main()
+    return True
 
 
 def _install_battle_pass():
