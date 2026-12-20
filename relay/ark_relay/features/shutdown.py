@@ -1200,6 +1200,19 @@ def _issue_poweroff(eng, now: datetime, live_clock: bool, gen0: int, why: dict, 
 _CUT = "go-cut"
 
 
+def _plain_wait_reason(reason: str) -> str:
+    """将关机阻断原因收口为可通过纯中文白话校验的短句，避免 errwatch 塌缩成「程序发生运行异常」。"""
+    if texts._pure_zh(reason):
+        return reason
+    head, sep, tail = reason.partition("：")
+    if sep and tail:
+        games = [part.split("（", 1)[0].strip() for part in tail.split("；") if part.strip()]
+        summary = f"{head}：{'、'.join(games)}（详情见中继日志）" if games else f"{head}（详情见中继日志）"
+        if texts._pure_zh(summary):
+            return summary
+    return "这一班仍有未修好的失败项阻断关机（详情见中继日志）"
+
+
 class ShutdownExecutionFSM(StateMachine):
     """端到端关机执行有限状态机（基于 python-statemachine）。
 
@@ -1272,8 +1285,9 @@ class ShutdownExecutionFSM(StateMachine):
         if any(r in v.reason for r in RELAY_LOST_TRACK):
             log.warning("不关机：%s", v.reason)
         elif unguarded_failed:
+            log.debug("不关机阻断明细：%s", v.reason)
             log.warning("不关机（无故障留机锁但被未修失败项阻断，请排查防空转）：%s",
-                        v.reason, extra=errwatch.no_hold())
+                        _plain_wait_reason(v.reason), extra=errwatch.no_hold())
         else:
             log.info("不关机：%s", v.reason)
 

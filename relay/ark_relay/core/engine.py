@@ -681,6 +681,7 @@ class Engine:
             # Before the missed-run check and the shutdown decision: both read what
             # the stage gate pulled (stagegate.excused / recent_pulled).
             ("关卡门", self._stage_gate),
+            ("复核未完成账本", self._recheck_incomplete),
             ("漏跑检查", self._check_missed_runs),
             # Before both reports and the shutdown decision: a held MAA / MaaEnd
             # failure gets its one make-up run first (makeup.py), and the reports
@@ -758,6 +759,13 @@ class Engine:
             return
         from ark_relay.features import queues  # noqa: PLC0415
         self._run_limit_done = queues.step(self)
+
+    def _recheck_incomplete(self) -> None:
+        """启动后复核一次今日账本里带 incomplete 的已成功记录（如热更新修完误报后放行关机）。"""
+        if getattr(self, "_incomplete_rechecked", False):
+            return
+        self._incomplete_rechecked = True
+        handle.recheck_incomplete_entries(self, datetime.now(tz=SERVER_TZ))
 
     def _monthcard_notice(self) -> None:
         """From five days before a monthly card's last claim day, one Server酱 line a day."""

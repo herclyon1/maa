@@ -1016,7 +1016,7 @@ def _activity_topup(eng, rec: RunRecord, text: str, checks: list) -> None:
         log.warning("鸣潮活跃晚班补没记上", exc_info=True)
 
 
-def _verify_outcome(eng, rec: RunRecord) -> "dict | str | None":
+def _verify_outcome(eng, rec: RunRecord, *, recheck: bool = False) -> "dict | str | None":
     """Check against the evidence what this round actually accomplished; returns None when everything was done.
 
     The criteria live in `outcome.py`, with samples taken from real logs. This
@@ -1050,7 +1050,8 @@ def _verify_outcome(eng, rec: RunRecord) -> "dict | str | None":
                 only = (_okww_master_config(eng.cfg.automas_dir, "NightmareNestTask")
                         .get("Only Farm These Nests") or "").strip()
                 checks = outcome.okww_checks(text, expect_nest=expect_nest, only_nest=only)
-            _activity_topup(eng, rec, text, checks)
+            if not recheck:
+                _activity_topup(eng, rec, text, checks)
             return _judged(rec, checks, "OK-WW", expect_nest=expect_nest, only_nest=only)
         if rec.script == "MAA":
             # Only MAA's own log is read: AUTO-MAS's history carries no per-
@@ -1078,8 +1079,9 @@ def _verify_outcome(eng, rec: RunRecord) -> "dict | str | None":
             if fs := outcome.fight_state(maa_log, rec.raw, expect_fight):
                 # Onto the ledger: the make-up (makeup.candidates) and the daily report read it there.
                 rec.raw["fight_state"] = fs
-                _mark_raw_on_ledger(eng, rec, "fight_state", fs)
-            if (fs == outcome.SANITY_SHORT and not rec.raw.get("maa_sanity_short")
+                if not recheck:
+                    _mark_raw_on_ledger(eng, rec, "fight_state", fs)
+            if (not recheck and fs == outcome.SANITY_SHORT and not rec.raw.get("maa_sanity_short")
                     and (short := outcome.maa_sanity_short(maa_log))):
                 _push_sanity_short(eng, rec, short, "理智作战", "没刷", booked_ok=True, annihilation=False)
             return _judged(rec, outcome.maa_checks(
@@ -1105,7 +1107,7 @@ def _verify_outcome(eng, rec: RunRecord) -> "dict | str | None":
             # Only with MaaEnd's own log in hand: the wrap-up line lives there, and
             # without it every run would look like one that did not exit.
             own = bool(app.strip())
-            if outcome.maaend_no_self_exit(both, own_log=own):
+            if not recheck and outcome.maaend_no_self_exit(both, own_log=own):
                 _mark_no_self_exit(eng, rec)
             # The pictures go with the checks: machine check #29 judges this booking
             # on the very same set (runs._c29).
@@ -1119,6 +1121,50 @@ def _verify_outcome(eng, rec: RunRecord) -> "dict | str | None":
         return (f"{rec.script} 这一轮的结果核对没跑成（{type(exc).__name__}: "
                 f"{exc}），所以「干成了没有」这次没人验过。")
     return None
+
+
+def recheck_incomplete_entries(eng, now: datetime) -> int:
+    """开机/热更新首轮复核今日已成功但带 incomplete 的账本记录：
+    若按现行规则重验原运行日志已全部通过，则清掉旧版遗留的未完成标记，避免修完部署后仍误拦关机。"""
+    from ark_relay.core import collector  # noqa: PLC0415
+    day = now.strftime("%Y-%m-%d")
+    entries = eng.state.read_ledger(day)
+    if not entries:
+        return 0
+    cleared = 0
+    history_dir = getattr(getattr(eng, "cfg", None), "history_dir", None)
+    for e in entries:
+        if not (e.get("ok") and e.get("incomplete")):
+            continue
+        script = str(e.get("script") or "")
+        run_id = str(e.get("run_id") or "")
+        if script not in ("OK-WW", "MAA", "MaaEnd") or not run_id:
+            continue
+        log_path = collector.resolve_history_log(history_dir, e)
+        if script in ("OK-WW", "MaaEnd") and (log_path is None or not log_path.is_file()):
+            continue
+        try:
+            started = datetime.fromisoformat(str(e["started"])).astimezone(SERVER_TZ)
+            finished = datetime.fromisoformat(str(e["finished"])).astimezone(SERVER_TZ)
+        except (KeyError, TypeError, ValueError):
+            continue
+        rec = RunRecord(
+            run_id=run_id,
+            script=script,
+            user=str(e.get("user") or ""),
+            started=started,
+            finished=finished,
+            ok=True,
+            failed_tasks=[],
+            raw=dict(e.get("raw") or {}),
+            log_path=log_path,
+            duration_known=bool(e.get("duration_known")),
+        )
+        if _verify_outcome(eng, rec, recheck=True) is None:
+            if eng.state.mark_incomplete(day, run_id, ""):
+                cleared += 1
+                log.info("按现行规则复核今日账本 %s：全部核对已通过，已清除旧版遗留的未完成标记", run_id)
+    return cleared
 
 
 def _mark_no_self_exit(eng, rec: RunRecord) -> None:

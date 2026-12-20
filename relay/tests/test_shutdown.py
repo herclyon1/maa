@@ -1421,6 +1421,59 @@ def _part_causes_and_ledger_outcome():
            noted, modes.alarm_hold_info(sd_u, now=t_u(9, 38))),
           ("shift-failed", 1, "INFO", 2, "WARNING", True, True, 1, True, False, [], None))
 
+    # _plain_wait_reason 确保含英文日志词条的 shift-failed 告警不会塌缩成「程序发生运行异常」
+    from ark_relay.core import texts as _texts
+    mixed_why = "这一班有游戏任务没跑完、还没修好：鸣潮（没干完：OK-WW 这一轮有 1 项没干成：日志里没有「Daily Task Completed」）"
+    plain_why = shutdown._plain_wait_reason(mixed_why)
+    warn_msg = f"不关机（无故障留机锁但被未修失败项阻断，请排查防空转）：{plain_why}"
+    check("_plain_wait_reason 收口为纯中文且 errwatch 不塌缩为运行异常",
+          ("鸣潮" in plain_why, bool(_texts._pure_zh(warn_msg)), "程序发生运行异常" in _texts._said(warn_msg)),
+          (True, True, False))
+
+    # recheck_incomplete_entries：热更新后复核今日账本，新版规则已全过则清除旧 incomplete，真失败则保留
+    import types
+    from ark_relay.features import handle as _handle
+    hdir = Path(tmpdir()) / "hist"
+    amdir = Path(tmpdir()) / "am"
+    cfg_dir = amdir / "data" / "wuwa" / "Default" / "ConfigFile"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "DailyTask.json").write_text('{"Auto Farm all Nightmare Nest": false}', encoding="utf-8")
+    (hdir / "2026-12-20" / "rec-pass").mkdir(parents=True, exist_ok=True)
+    (hdir / "2026-12-20" / "rec-pass" / "0.log").write_text(
+        "2026-12-20 09:25:00,000 INFO TaskExecutor TacetTask:enter combat\n"
+        "2026-12-20 09:25:59,000 INFO TaskExecutor DailyTask:活跃奖励：活跃度 120\n"
+        "2026-12-20 09:25:59,000 INFO TaskExecutor DailyTask:活跃奖励：领完核对通过\n"
+        "2026-12-20 09:32:29,000 INFO TaskExecutor DailyTask:战令：页面打开了，点了领取（等级 1000/1000）\n"
+        "2026-12-20 09:32:32,000 WARNING TaskExecutor DailyTask:Daily tasks finished. Battle Pass rewards skipped because the page was not detected.\n",
+        encoding="utf-8",
+    )
+    (hdir / "2026-12-20" / "rec-fail").mkdir(parents=True, exist_ok=True)
+    (hdir / "2026-12-20" / "rec-fail" / "0.log").write_text(
+        "2026-12-20 09:25:00,000 INFO TaskExecutor TacetTask:enter combat\n",
+        encoding="utf-8",
+    )
+    sd_rc = Path(tmpdir()) / "st_rc"
+    st_rc = State(sd_rc)
+    e_rc = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(history_dir=hdir, automas_dir=amdir, maa_dir=None, maaend_dir=None, state_dir=sd_rc),
+        state=st_rc,
+    )
+    rows_rc = [
+        json.dumps({
+            "run_id": rid, "script": "OK-WW", "user": "wuwa",
+            "started": "2026-12-20T09:20:00+08:00", "finished": "2026-12-20T09:32:32+08:00",
+            "ok": True, "failed_tasks": [], "duration_known": True,
+            "raw": {"automas_record_id": aid}, "incomplete": "旧版误报",
+        }, ensure_ascii=False)
+        for rid, aid in (("2026-12-20/wuwa/OK-WW-05-19-11", "rec-pass"), ("2026-12-20/wuwa/OK-WW-05-30-00", "rec-fail"))
+    ]
+    st_rc.ledger_path("2026-12-20").write_text("\n".join(rows_rc) + "\n", encoding="utf-8")
+    n_cleared = _handle.recheck_incomplete_entries(e_rc, datetime(2026, 12, 20, 9, 59, tzinfo=SERVER_TZ))
+    after_rc = {row["run_id"]: row["outcome"]["state"] for row in st_rc.read_ledger("2026-12-20")}
+    check("recheck_incomplete_entries 仅清除新版已过项、保留真未完成项",
+          (n_cleared, after_rc["2026-12-20/wuwa/OK-WW-05-19-11"], after_rc["2026-12-20/wuwa/OK-WW-05-30-00"]),
+          (1, "done", "unfixed"))
+
 
 if __name__ == "__main__":
     sys.exit(run_parts([_part_shutdown_gates_and_modes, _part_shift_rounds_and_unfixed, _part_test_windows_and_fixtures,
