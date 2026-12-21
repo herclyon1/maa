@@ -156,6 +156,13 @@ _ESSENCE_SCALING_1 = "AutoEssenceChooseScaling1"
 _ESSENCE_AFTER_SCALING = "AutoEssenceAfterChooseScaling"
 _ESSENCE_CONFIRM = "AutoEssenceConfirmObtain"
 _NODE_PREFIX_RE = re.compile(r"^(?:\[(?:JumpBack|Anchor)\])+")
+# #281: 奖励弹窗点击关闭后的「关闭成功」判定节点，上游误把入口的 And 取反写成 inverse+Or，
+# 导致在本身也带奖励箱图标的界面（如基质领奖页）补理智后，关闭按钮虽已消失仍误判弹窗未关，卡死 20 秒。
+_REWARDS_CLOSE_PAIRS = (
+    ("SceneNoticeRewardsConfirmClick", "SceneNoticeRewardsConfirmClickSuccess"),
+    ("SceneNoticeRewardsConfirmWithAnchorClick", "SceneNoticeRewardsConfirmWithAnchorClickSuccess"),
+)
+_REWARDS_CLOSE_COND = ["InNoticeRewards", "CloseRewardsButton"]
 
 
 def _has_recognition(node: object) -> bool:
@@ -163,14 +170,58 @@ def _has_recognition(node: object) -> bool:
     return isinstance(node, dict) and isinstance(node.get("recognition"), dict) and bool(node["recognition"])
 
 
-def heal_essence_scaling_race(maaend_dir) -> tuple[bool, str]:
-    """修补 MaaEnd `resource/pipeline/nodes.json` 中基质选倍数抢跑缺陷（#265）。
+def _patch_essence_scaling_race(doc: dict) -> str:
+    """原地展开 AutoEssenceChooseScalingPre.next（#265）；结构不符或已修则返回空串。"""
+    pre, after = doc.get(_ESSENCE_SCALING_PRE), doc.get(_ESSENCE_AFTER_SCALING)
+    if not isinstance(pre, dict) or not isinstance(after, dict):
+        return ""
+    if pre.get("next") != [_ESSENCE_SCALING_1, _ESSENCE_AFTER_SCALING]:
+        return ""
+    if _has_recognition(after):
+        return ""
+    after_next = after.get("next")
+    if (not isinstance(after_next, list) or not after_next
+            or not all(isinstance(x, str) and x for x in after_next)
+            or _ESSENCE_CONFIRM not in after_next):
+        return ""
+    # 展开后的每个后续节点都必须带真实识别条件，避免引入新的无条件跳过。
+    for item in after_next:
+        target = _NODE_PREFIX_RE.sub("", item)
+        if not _has_recognition(doc.get(target)):
+            return ""
+    pre["next"] = [_ESSENCE_SCALING_1, *after_next]
+    return "终末地基质选倍数抢跑已修补（去掉选倍数前的无条件跳过，等领奖界面出来再选）"
 
-    上游 `AutoEssenceChooseScalingPre` 的 `next` 含无条件 `DirectHit` 节点
-    `AutoEssenceAfterChooseScaling`：点完「领取奖励」后若「选择领取方式」弹窗渲染超过
-    1 秒冻结等待，首帧未见单倍按钮便立刻落入后置节点，卡在「未选择」直到 20 秒超时。
-    仅当结构与该缺陷严格一致且展开目标全部带真实识别条件时，原地展开 `next` 并回读核对；
-    已修补、上游已修复或结构不符时零改动。
+
+def _patch_rewards_close_or(doc: dict) -> tuple[list[str], str]:
+    """原地修补奖励弹窗关闭成功节点 inverse+Or -> inverse+And（#281）。"""
+    fixed: list[str] = []
+    for click_name, ok_name in _REWARDS_CLOSE_PAIRS:
+        click_node, ok_node = doc.get(click_name), doc.get(ok_name)
+        if not isinstance(click_node, dict) or not isinstance(ok_node, dict):
+            continue
+        crec = click_node.get("recognition")
+        if (not isinstance(crec, dict) or crec.get("type") != "And"
+                or (crec.get("param") or {}).get("all_of") != _REWARDS_CLOSE_COND):
+            continue
+        orec = ok_node.get("recognition")
+        oparam = orec.get("param") if isinstance(orec, dict) else None
+        if (ok_node.get("inverse") is True and isinstance(orec, dict) and orec.get("type") == "Or"
+                and isinstance(oparam, dict) and set(oparam.keys()) == {"any_of"}
+                and oparam.get("any_of") == _REWARDS_CLOSE_COND):
+            orec["type"] = "And"
+            orec["param"] = {"all_of": list(_REWARDS_CLOSE_COND)}
+            fixed.append(ok_name)
+    if not fixed:
+        return [], ""
+    return fixed, "终末地奖励弹窗关闭判定已修补（改为图标与关闭按钮都还在才算没关，避免在基质领奖页补理智后卡死）"
+
+
+def heal_essence_scaling_race(maaend_dir) -> tuple[bool, str]:
+    """修补 MaaEnd `resource/pipeline/nodes.json` 中已知上游缺陷：
+    1) #265 基质选倍数抢跑（AutoEssenceChooseScalingPre 无条件跳过）；
+    2) #281 奖励弹窗关闭判定 inverse+Or 误判基质领奖页顶图标导致补理智后卡死 20 秒。
+    仅当结构与已知缺陷严格一致时原子写回并回读核对；已修补、上游已修复或结构不符时零改动。
     """
     if not maaend_dir:
         return False, ""
@@ -181,33 +232,28 @@ def heal_essence_scaling_race(maaend_dir) -> tuple[bool, str]:
         return False, ""
     if not isinstance(doc, dict):
         return False, ""
-    pre, after = doc.get(_ESSENCE_SCALING_PRE), doc.get(_ESSENCE_AFTER_SCALING)
-    if not isinstance(pre, dict) or not isinstance(after, dict):
+    notes: list[str] = []
+    expected_scaling = None
+    if note1 := _patch_essence_scaling_race(doc):
+        expected_scaling = list(doc[_ESSENCE_SCALING_PRE]["next"])
+        notes.append(note1)
+    fixed_rewards, note2 = _patch_rewards_close_or(doc)
+    if note2:
+        notes.append(note2)
+    if not notes:
         return False, ""
-    if pre.get("next") != [_ESSENCE_SCALING_1, _ESSENCE_AFTER_SCALING]:
-        return False, ""
-    if _has_recognition(after):
-        return False, ""
-    after_next = after.get("next")
-    if (not isinstance(after_next, list) or not after_next
-            or not all(isinstance(x, str) and x for x in after_next)
-            or _ESSENCE_CONFIRM not in after_next):
-        return False, ""
-    # 展开后的每个后续节点都必须带真实识别条件，避免引入新的无条件跳过。
-    for item in after_next:
-        target = _NODE_PREFIX_RE.sub("", item)
-        if not _has_recognition(doc.get(target)):
-            return False, ""
-    new_next = [_ESSENCE_SCALING_1, *after_next]
-    pre["next"] = new_next
     try:
         atomic_write_text(f, json.dumps(doc, ensure_ascii=False, indent=4))
         back = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False, ""
-    if (back.get(_ESSENCE_SCALING_PRE) or {}).get("next") != new_next:
+    if expected_scaling is not None and (back.get(_ESSENCE_SCALING_PRE) or {}).get("next") != expected_scaling:
         return False, ""
-    return True, "终末地基质选倍数抢跑已修补（去掉选倍数前的无条件跳过，等领奖界面出来再选）"
+    for ok_name in fixed_rewards:
+        rec = (back.get(ok_name) or {}).get("recognition") or {}
+        if rec.get("type") != "And" or (rec.get("param") or {}).get("all_of") != _REWARDS_CLOSE_COND:
+            return False, ""
+    return True, "；".join(notes)
 
 
 # Public names of gameupdate_games and gameupdate_maaend are re-exported; the

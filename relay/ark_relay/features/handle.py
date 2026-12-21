@@ -1018,15 +1018,18 @@ def _healed_title(eng, rec: RunRecord, day: str) -> str:
     return texts.self_healed(rec.script)
 
 
-def _judged(rec: RunRecord, checks: list, who: str, *, previous=None):
-    """开机复核时，配置变更导致旧失败项消失、跳过或待重试，都不能当作做完。"""
+def _judged(rec: RunRecord, checks: list, who: str, *, previous=None, satisfied: tuple[str, ...] = ()):
+    """开机复核时，配置变更导致旧失败项消失、跳过或待重试，都不能当作做完。
+    但若旧失败卡在「能读到日志/配置」前置检查，而复核时已成功读到并跑出真通过的核对，
+    则该前置检查视为已满足（#282）。"""
     if previous:
         passed = Counter(c.key or c.label for c in checks if c.ok and c.kind not in (outcome.SKIPPED, outcome.RETRY))
         if not passed or not isinstance(previous, (str, dict)):
             return previous
         if isinstance(previous, dict):
             failed = Counter(c.get("key") or c["label"] for c in previous["checks"] if not c["ok"])
-            if previous.get("who", rec.script) != rec.script or not failed or failed - passed:
+            covered = passed + Counter(satisfied)
+            if previous.get("who", rec.script) != rec.script or not failed or failed - covered:
                 return previous
     return outcome.verdict(checks, who)
 
@@ -1076,7 +1079,9 @@ def _verify_outcome(eng, rec: RunRecord, *, recheck: dict | str | None = None) -
                 checks = outcome.okww_checks(text, expect_nest=expect_nest, only_nest=only)
             if not recheck:
                 _activity_topup(eng, rec, text, checks)
-            return _judged(rec, checks, "OK-WW", previous=recheck)
+            sat = ("能读到 AUTO-MAS 这一轮的运行日志",) + (
+                ("能读到 OK-WW 生效中的配置",) if expect_nest is not None else ())
+            return _judged(rec, checks, "OK-WW", previous=recheck, satisfied=sat)
         if rec.script == "MAA":
             # Only MAA's own log is read: AUTO-MAS's history carries no per-
             # subtask success or failure.
@@ -1109,7 +1114,8 @@ def _verify_outcome(eng, rec: RunRecord, *, recheck: dict | str | None = None) -
                     and (short := outcome.maa_sanity_short(maa_log))):
                 _push_sanity_short(eng, rec, short, "理智作战", "没刷", booked_ok=True, annihilation=False)
             return _judged(rec, outcome.maa_checks(
-                maa_log, raw=rec.raw, expect_fight=expect_fight, stage=cfg_stage), "MAA", previous=recheck)
+                maa_log, raw=rec.raw, expect_fight=expect_fight, stage=cfg_stage), "MAA",
+                previous=recheck, satisfied=("能读到 MAA 自己的日志",))
         if rec.script == "MaaEnd":
             # AUTO-MAS closes a retry round with one more record whose whole log is
             # MAAEND_NOTHING_TO_RUN_LOG - bookkeeping, not a run: judged as one it would
@@ -1136,7 +1142,7 @@ def _verify_outcome(eng, rec: RunRecord, *, recheck: dict | str | None = None) -
             # The pictures go with the checks: machine check #29 judges this booking
             # on the very same set (runs._c29).
             return _judged(rec, outcome.maaend_checks(both, shots, own_log=own, maaend_dir=eng.cfg.maaend_dir),
-                           "MaaEnd", previous=recheck)
+                           "MaaEnd", previous=recheck, satisfied=("能读到 AUTO-MAS 这一轮的运行日志",))
     except Exception as exc:
         log.exception("结果核对本身出错")
         # None would mean "everything was done"; a check that crashed has

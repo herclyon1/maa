@@ -1435,6 +1435,41 @@ def _part_gameupdate_endfield_and_boot():
         False, False, False, False,
     ))
 
+    # 7. #281: SceneNoticeRewardsConfirm*ClickSuccess inverse+Or -> inverse+And self-heal, idempotent, guarded
+    rw_root = tmpdir("rw-close-")
+    rw_nodes = rw_root / "resource" / "pipeline" / "nodes.json"
+    rw_doc = {
+        "SceneNoticeRewardsConfirmClick": {"action": {"type": "Click"}, "recognition": {"type": "And", "param": {"all_of": ["InNoticeRewards", "CloseRewardsButton"], "box_index": 1}}},
+        "SceneNoticeRewardsConfirmClickSuccess": {"inverse": True, "recognition": {"type": "Or", "param": {"any_of": ["InNoticeRewards", "CloseRewardsButton"]}}},
+        "SceneNoticeRewardsConfirmWithAnchorClick": {"action": {"type": "Click"}, "recognition": {"type": "And", "param": {"all_of": ["InNoticeRewards", "CloseRewardsButton"], "box_index": 1}}},
+        "SceneNoticeRewardsConfirmWithAnchorClickSuccess": {"inverse": True, "recognition": {"type": "Or", "param": {"any_of": ["InNoticeRewards", "CloseRewardsButton"]}}},
+    }
+    _write_files(rw_root, {"resource/pipeline/nodes.json": json.dumps(rw_doc, ensure_ascii=False, indent=4)})
+    r1_ok, r1_note = gu.heal_essence_scaling_race(rw_root)
+    rw_after = json.loads(rw_nodes.read_text(encoding="utf-8"))
+    rw_mt1 = rw_nodes.stat().st_mtime_ns
+    r2_ok, r2_note = gu.heal_essence_scaling_race(rw_root)
+    rw_mt2 = rw_nodes.stat().st_mtime_ns
+    # 上游改了入口条件或加了额外参数时零改动
+    rw_guard = copy.deepcopy(rw_doc)
+    rw_guard["SceneNoticeRewardsConfirmClick"]["recognition"]["type"] = "Or"
+    rw_guard["SceneNoticeRewardsConfirmWithAnchorClickSuccess"]["recognition"]["param"]["extra"] = 1
+    rw_nodes.write_text(json.dumps(rw_guard), encoding="utf-8")
+    r_guard = gu.heal_essence_scaling_race(rw_root)[0]
+    check("#281 rewards close inverse+Or -> inverse+And", (
+        r1_ok, bool(r1_note), texts.plain(r1_note),
+        rw_after["SceneNoticeRewardsConfirmClickSuccess"]["recognition"],
+        rw_after["SceneNoticeRewardsConfirmWithAnchorClickSuccess"]["recognition"],
+        rw_after["SceneNoticeRewardsConfirmWithAnchorClickSuccess"]["inverse"],
+        r2_ok, r2_note, rw_mt1 == rw_mt2, r_guard,
+    ), (
+        True, True, [],
+        {"type": "And", "param": {"all_of": ["InNoticeRewards", "CloseRewardsButton"]}},
+        {"type": "And", "param": {"all_of": ["InNoticeRewards", "CloseRewardsButton"]}},
+        True,
+        False, "", True, False,
+    ))
+
 
 # ------------------------------------------------------------ 5. gameupdate: open wait, midnight & skip restoration
 

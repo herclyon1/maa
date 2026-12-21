@@ -1512,6 +1512,41 @@ def _part_causes_and_ledger_outcome():
         _handle._confirm_unreachable(e_rc, r)
     check("秒败特征和启动失败同时出现时仍查启动器版本", r.raw.get("maaend_unreachable"), True)
 
+    # #282: MAA 旧 incomplete 卡在「能读到 MAA 自己的日志」，修完轮转后复核应清除；真失败仍保留
+    maa_root = Path(tmpdir()) / "maa_rc"
+    (maa_root / "debug").mkdir(parents=True)
+    (maa_root / "debug" / "asst.bak.log").write_text(
+        '[2026-12-21 09:00:59.000][INF][Px1][Tx1] TaskChainStart {"taskchain":"Fight"}\n'
+        '[2026-12-21 09:03:40.000][INF][Px1][Tx1] TaskChainCompleted {"taskchain":"Fight"}\n',
+        encoding="utf-8",
+    )
+    (maa_root / "debug" / "asst.log").write_text(
+        "[2026-12-21 09:13:31.000][INF][Px1][Tx1] rotated\n",
+        encoding="utf-8",
+    )
+    sd_m = Path(tmpdir()) / "st_m"
+    st_m = State(sd_m)
+    e_m = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(history_dir=hdir, automas_dir=None, maa_dir=maa_root, maaend_dir=None, state_dir=sd_m),
+        state=st_m,
+    )
+    old_nolog = _handle.outcome.verdict([_handle.outcome.Check("能读到 MAA 自己的日志", False, "missing")], "MAA")
+    _ledger(sd_m, "2026-12-21", [
+        {"run_id": "2026-12-21/arknights/MAA-05-00-48", "script": "MAA", "user": "arknights",
+         "started": "2026-12-21T09:00:52+08:00", "finished": "2026-12-21T09:03:42+08:00",
+         "ok": True, "failed_tasks": [], "duration_known": True,
+         "raw": {"annihilation": True, "annihilation_done": True}, "incomplete": old_nolog},
+        {"run_id": "2026-12-21/arknights/MAA-05-10-00", "script": "MAA", "user": "arknights",
+         "started": "2026-12-21T09:10:00+08:00", "finished": "2026-12-21T09:12:00+08:00",
+         "ok": True, "failed_tasks": [], "duration_known": True,
+         "raw": {"annihilation": True}, "incomplete": old_nolog},
+    ])
+    c_m = _handle.recheck_incomplete_entries(e_m, datetime(2026, 12, 21, 12, 31, tzinfo=SERVER_TZ))
+    rows_m = {x["run_id"]: (bool(x.get("incomplete")), x["outcome"]["state"]) for x in st_m.read_ledger("2026-12-21")}
+    check("#282 MAA 缺日志旧 incomplete 复核补读轮转后清除、真缺日志仍保留",
+          (c_m, rows_m["2026-12-21/arknights/MAA-05-00-48"], rows_m["2026-12-21/arknights/MAA-05-10-00"]),
+          (1, (False, "done"), (True, "unfixed")))
+
 
 if __name__ == "__main__":
     sys.exit(run_parts([_part_shutdown_gates_and_modes, _part_shift_rounds_and_unfixed, _part_test_windows_and_fixtures,
