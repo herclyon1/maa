@@ -1,8 +1,8 @@
 {
- "version": 20261220133049,
- "ref": "relay-20261220133049",
+ "version": 20261221012413,
+ "ref": "relay-20261221012413",
  "files": {
-  "RELEASE-NOTES.md": "8846ecbb4e7d20a2ecf9d22bc294881337da2c0d",
+  "RELEASE-NOTES.md": "e30fc6c5201ba1cd683b3c8ada04b5d1a0090528",
   "app_main.py": "444419f2931ce5849747ba0a9bc67b95add79680",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -49,7 +49,7 @@
   "ark_relay/features/friend_events.py": "8b1f84792cd9128d135a774976c5cd4e7baadeed",
   "ark_relay/features/gamelog_errors.txt": "e5b4b7e15a8d22f2d880971239965ebe4e0f778e",
   "ark_relay/features/gameupdate.py": "cfb64a1aa588955fab27a845266d77687dcfe3f3",
-  "ark_relay/features/handle.py": "06a59f1508d646b5d4fb4167f0a810c45467837c",
+  "ark_relay/features/handle.py": "4b4fbd2a5a4ca4c1e03afad2b2201aeb71e9513b",
   "ark_relay/features/hardlock.py": "6389d5501fb1375604073152ab8e76ff7ea23880",
   "ark_relay/features/maa_start_watchdog.py": "a6b34ce3f8194415ce5742d791fb77dd4f44fda4",
   "ark_relay/features/maaend_launch.py": "64efa4f11f424d97bff3034408c3db1593182ff3",
@@ -94,7 +94,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "24ea7fbfb93e44a4fda8bf50772a5e8800d045493f36c6817850939cf1a871bc",
+  "RELEASE-NOTES.md": "d92061c89e7fec1b26f75ed236efb157fd1fb473077f63ea09f112d67eb9d9a8",
   "app_main.py": "537e453dc92c297b40de6892f02d187bc005fb3ad7fa775d2b62ea7af373be40",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -141,7 +141,7 @@
   "ark_relay/features/friend_events.py": "7183df4b1badc69e1a3fbb670a8cb65eb57362098f18b31e47aa93b72e78f47a",
   "ark_relay/features/gamelog_errors.txt": "6d87eee2f95b5fbee3efd175bd574e0356f33de0e0613134d81f6df7946d3ce6",
   "ark_relay/features/gameupdate.py": "3fa27a94a2391ecb337ff86720c319caf34fe78eedb9279c94ddc7b7b02657bf",
-  "ark_relay/features/handle.py": "1ac696db89f7b7938cdab1394f79c8a875ed001c462aec5e9c0371735172171a",
+  "ark_relay/features/handle.py": "217ebcf95aac549db30c1473337c83a3c0cfebc1dc9e581baae799d3f034ec7b",
   "ark_relay/features/hardlock.py": "ca4950601d3dc0bd083077f93d9b847fed9b06d27b72e372bca05c0331611108",
   "ark_relay/features/maa_start_watchdog.py": "9aaaa9a9008723eabd488d1d7bca3a326aaaf6ce456056c00fd0f5b4e67c30ff",
   "ark_relay/features/maaend_launch.py": "c3cd10583a882741bfddbde2ae3ad3bcd552abbb154a04315601c2cf81c1cdd1",
