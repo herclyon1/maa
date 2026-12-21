@@ -305,6 +305,7 @@ BATTLE_PASS_LEVEL_BOX = (0.2, 0.13, 0.32, 0.22)
 BATTLE_PASS_OK = "战令：页面打开了，点了领取（等级 "
 BATTLE_PASS_RETRY = "战令：第一次没打开，回大世界再开一次"
 BATTLE_PASS_FAILED = "战令没领到："
+BATTLE_PASS_CLOSED = "暂未开播"
 BATTLE_PASS_UNCHECKED = "战令：没有重试，"
 
 
@@ -325,17 +326,26 @@ def _battle_pass_open(task):
 
 
 def _claim_battle_pass_checked(task):
-    """领战令奖励；首次未打开时截图并回主界面重试一次，两次均未打开则记失败并留证。"""
+    """领战令奖励；若游戏明确弹窗「暂未开播」（赛季空窗）则静默跳过不报 ERROR；否则首次未打开截图回主界面重试一次，两次均未打开再记失败留证。"""
     task.log_info('battle pass')
     level = _battle_pass_open(task)
     if level is None:
+        seen = _screen_text(task)[:400]
+        if BATTLE_PASS_CLOSED in seen:
+            task.log_info(f"{BATTLE_PASS_FAILED}本期先约电台已结束（{BATTLE_PASS_CLOSED}）。整屏读到 {seen}")
+            task.ensure_main()
+            return False
         _shot(task, "battle_pass_unopened_1")
-        task.log_info(f"{BATTLE_PASS_RETRY}。整屏读到 {_screen_text(task)[:400]}")
+        task.log_info(f"{BATTLE_PASS_RETRY}。整屏读到 {seen}")
         task.ensure_main()
         level = _battle_pass_open(task)
         if level is None:
-            _shot(task, "battle_pass_unopened_2")
             seen = _screen_text(task)[:400]
+            if BATTLE_PASS_CLOSED in seen:
+                task.log_info(f"{BATTLE_PASS_FAILED}本期先约电台已结束（{BATTLE_PASS_CLOSED}）。整屏读到 {seen}")
+                task.ensure_main()
+                return False
+            _shot(task, "battle_pass_unopened_2")
             task.log_error('can not battle pass, maybe ended')
             task.log_info(f"{BATTLE_PASS_FAILED}战令页开了两次都没读到等级数字"
                           f"（这期战令已经结束，或者页面没打开；截图 battle_pass_unopened_1/2）。整屏读到 {seen}")

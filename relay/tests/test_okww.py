@@ -1588,15 +1588,22 @@ def _part_daily_chests_and_battle_pass():
     ), (True, True, [], [], f"{ns['BATTLE_PASS_OK']}37）", [(texts.OKWW_BATTLE_PASS_LABEL, True, "")]))
     g_retry = _BPGame([False, True]); ok_retry = ns["_claim_battle_pass_checked"](g_retry)
     g_miss = _BPGame([False, False]); ok_miss = ns["_claim_battle_pass_checked"](g_miss)
-    check("bp retry & both-miss", (
-        ok_retry, ok_miss,
+    g_closed = _BPGame([False, False])
+    g_closed.ocr = lambda *a, **kw: [_Box("提示"), _Box("当前先约电台各频道暂未开播，请于下期先约电台频道开启时间段内进入。")]
+    ok_closed = ns["_claim_battle_pass_checked"](g_closed)
+    check("bp retry, both-miss & closed-season (#279)", (
+        ok_retry, ok_miss, ok_closed,
         len([a for a in g_retry.acts if a[:3] == ("click_relative", 0.86, 0.05)]), g_retry.shots, g_retry.errors,
         [(x.ok, x.detail) for x in outcome.battle_pass_checks(as_log(g_retry))],
         len([a for a in g_miss.acts if a[:3] == ("click_relative", 0.86, 0.05)]), g_miss.shots, g_miss.errors,
         [(x.ok, x.detail) for x in outcome.battle_pass_checks(as_log(g_miss))],
-    ), (True, False, 2, ["battle_pass_unopened_1"], [], [(True, texts.OKWW_BATTLE_PASS_RETRIED)],
+        len([a for a in g_closed.acts if a[:3] == ("click_relative", 0.86, 0.05)]), g_closed.shots, g_closed.errors,
+        outcome.unregistered("OK-WW", as_log(g_closed)),
+        [(x.label, x.ok, x.kind) for x in outcome.battle_pass_checks(as_log(g_closed))],
+    ), (True, False, False, 2, ["battle_pass_unopened_1"], [], [(True, texts.OKWW_BATTLE_PASS_RETRIED)],
         2, ["battle_pass_unopened_1", "battle_pass_unopened_2"], ["can not battle pass, maybe ended"],
-        [(False, texts.OKWW_BATTLE_PASS_FAILED)]))
+        [(False, texts.OKWW_BATTLE_PASS_FAILED)],
+        1, [], [], [], [(texts.OKWW_BATTLE_PASS_CLOSED, True, outcome.SKIPPED)]))
     # v3.8.35 DailyTask.run logs Daily tasks finished... when claim_battle_pass returns False:
     # closed season stays clean (daily done + BP skipped), real miss still alarms on BP, upstream warning caught.
     no_bp_line = "2026-12-20 09:32:32,335 WARNING TaskExecutor DailyTask:Daily tasks finished. Battle Pass rewards skipped because the page was not detected.\n"
