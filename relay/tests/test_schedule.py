@@ -1061,6 +1061,74 @@ def _part_shiftcheck_and_missed_runs():
         len(n1.sent), handle._already_alerted(e1, yd, kmd), c2m, len(n2.sent), len(n3.sent)),
         ([1, 0, 0, 1, 0], 0, 1, 1, 0, [True], 1, 1, 1, 1, 0, 0, at8(10, 29, 40), 0, 1, [1, 0, 0], 1, True, (1, True), 2, 0))
 
+    # #280: intra-tick history.db commit / post-stop flush race must not fire false 「没有运行」
+    from ark_relay.core import collector as _col
+    from ark_relay.core.config import RunRecord
+    from ark_relay.features import runwatch as _rw
+    t21 = lambda h, m, s=0: datetime(2026, 12, 21, h, m, s, tzinfo=SERVER_TZ)
+    d21 = "2026-12-21"
+    class _FreshSrc:
+        def __init__(self, recs): self.recs = list(recs)
+        def fetch(self, seen): return [r for r in self.recs if r.run_id not in seen]
+    rec_me = RunRecord("2026-12-21/endfield/MaaEnd-06-27-14", "MaaEnd", "endfield", t21(10, 27, 55), t21(11, 32, 38), False, ["基质刷取"], {}, None)
+    rec_hand = RunRecord("2026-12-21/arknights/MAA-17-40-00", "MAA", "arknights", t21(21, 40), t21(21, 50), True, [], {"hand_started": "手动"}, None)
+    rec_maa = RunRecord("2026-12-21/arknights/MAA-17-31-00", "MAA", "arknights", t21(21, 31), t21(21, 56), True, [], {}, None)
+    try:
+        # 1) Unbooked record already on disk after tick()'s initial fetch -> hold off + 5s recheck
+        sd_a, n_a = tmpdir(), _Notes()
+        src_a = _FreshSrc([rec_me])
+        e_a = _engine(n_a, state_dir=sd_a, source=src_a, _boot_time=lambda nw: t21(8, 45), _started_at=t21(8, 45), _script_running=lambda k: False)
+        e_a.cfg.automas_dir, e_a.cfg.partial_grace, e_a.cfg.partial_window = None, 60, 240
+        _write_ledger(e_a.state, t21(9, 0), [("MAA", t21(9, 0, 31), t21(9, 19, 54)), ("OK-WW", t21(9, 20), t21(10, 26, 40))])
+        sdue("早班", t21(9, 0), ["MAA", "OK-WW", "MaaEnd"])
+        en_a = e_a.state.read_ledger(d21)
+        e_a._check_partial_queues(t21(11, 32, 52), d21, en_a)
+        hold_disk = (len(n_a.sent), e_a._missed_recheck_at, e_a.next_deadline(t21(11, 32, 52)))
+        src_a.recs.clear()
+        e_a._check_partial_queues(t21(11, 32, 58), d21, en_a)
+        fire_empty = len(n_a.sent)
+
+        # 2) Post-stop flush lag (_watch_running / _watch_stopped): defer until STOPPED_RECHECK_S elapses, then alarm if still empty
+        sd_b, n_b = tmpdir(), _Notes()
+        e_b = _engine(n_b, state_dir=sd_b, source=_NoSource(), _boot_time=lambda nw: t21(8, 45), _started_at=t21(8, 45), _script_running=lambda k: False)
+        e_b.cfg.automas_dir, e_b.cfg.partial_grace, e_b.cfg.partial_window = None, 60, 240
+        _write_ledger(e_b.state, t21(9, 0), [("MAA", t21(9, 0, 31), t21(9, 19, 54)), ("OK-WW", t21(9, 20), t21(10, 26, 40))])
+        en_b = e_b.state.read_ledger(d21)
+        _rw.next_moments(e_b, t21(11, 31, 49), True)
+        e_b._check_partial_queues(t21(11, 32, 52), d21, en_b); b_running = len(n_b.sent)
+        _rw.next_moments(e_b, t21(11, 32, 53), False)
+        e_b._check_partial_queues(t21(11, 32, 58), d21, en_b); b_grace = len(n_b.sent)
+        e_b._check_partial_queues(t21(11, 33, 4), d21, en_b); b_after = len(n_b.sent)
+
+        # 3) LocalSource with collector._put_off (waiting on 0.log) holds off without alarming
+        sd_c, n_c = tmpdir(), _Notes()
+        e_c = _engine(n_c, state_dir=sd_c, source=_col.LocalSource(e_a.cfg), _boot_time=lambda nw: t21(8, 45), _started_at=t21(8, 45), _script_running=lambda k: False)
+        e_c.cfg.automas_dir, e_c.cfg.partial_grace, e_c.cfg.partial_window = None, 60, 240
+        _write_ledger(e_c.state, t21(9, 0), [("MAA", t21(9, 0, 31), t21(9, 19, 54)), ("OK-WW", t21(9, 20), t21(10, 26, 40))])
+        saved_po = list(_col._put_off)
+        try:
+            _col._put_off[:] = [(t21(11, 34, 0)).timestamp()]
+            e_c._check_partial_queues(t21(11, 32, 52), d21, e_c.state.read_ledger(d21))
+            c_putoff = len(n_c.sent)
+        finally:
+            _col._put_off[:] = saved_po
+
+        # 4) Whole-queue _check_missed_runs also holds off for unbooked scheduled record, not hand_started
+        _plan.recent_due_queues = odue
+        sd_d, n_d = tmpdir(), _Notes()
+        src_d = _FreshSrc([rec_maa])
+        e_d = _engine(n_d, state_dir=sd_d, source=src_d, _boot_time=lambda nw: t21(21, 20), _started_at=t21(21, 20), _scripts_running=lambda: False)
+        e_d.cfg.automas_dir = amw
+        e_d._check_missed_runs(t21(21, 56)); d_hold = len(n_d.sent)
+        src_d.recs[:] = [rec_hand]
+        e_d._check_missed_runs(t21(21, 56)); d_hand = len(n_d.sent)
+    finally:
+        _plan.recent_due_queues = odue
+    check("#280 missed/partial unbooked & post-stop flush guard", (
+        hold_disk[0], hold_disk[1], hold_disk[2] and hold_disk[2][0], fire_empty,
+        (b_running, b_grace, b_after), c_putoff, (d_hold, d_hand)),
+        (0, t21(11, 32, 57), t21(11, 32, 57), 1, (0, 0, 1), 0, (0, 1)))
+
 
 def _part_dispatch_guard():
     """dispatch_guard.py: idle exit, OK-WW cmdline, live_tasks/stop_all/_wait_gone, test debug, note timing, status details."""

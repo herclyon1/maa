@@ -1219,6 +1219,60 @@ MISSED_GRACE_MIN = 25
 # startup gap when an earlier script ran past due + partial_grace, e.g. a
 # Monday OK-WW finishing at 10:24 while MaaEnd starts at 10:24:51).
 PARTIAL_SETTLE_MIN = 5
+# Short recheck wakeup when an unbooked run is already on disk after tick()'s
+# initial fetch (closes the intra-tick race with AUTO-MAS committing history.db).
+MISSED_FLUSH_RECHECK_S = 5
+
+
+def _seen_with_given_up(eng) -> set[str]:
+    """seen set plus records already given up on this code version (matches Engine.tick)."""
+    seen = set(getattr(eng.state, "seen", set()))
+    store = getattr(eng.state, "store", None)
+    if store is None:
+        return seen
+    try:
+        raw_gu = store.get("queues", "given_up") or {}
+        code = str(store.get("versions", "code") or "")
+    except Exception:  # noqa: BLE001 - best-effort exclusion of given-up records
+        return seen
+    if isinstance(raw_gu, dict):
+        seen.update(str(k) for k, v in raw_gu.items() if isinstance(v, dict) and v.get("code") == code)
+    return seen
+
+
+def _hold_for_unbooked_run(eng, now: datetime, q: dict, due: datetime,
+                           kind: str | None = None) -> str:
+    """即将报「没有运行」前复核：若脚本刚停、记录库正等待补读，或本轮 tick 开头 fetch
+    之后磁盘已落盘匹配记录，则本轮暂缓告警（不标 settled），避免与 history.db 落盘竞态。"""
+    from ark_relay.core import collector  # noqa: PLC0415
+    if getattr(eng, "_watch_running", False) or (
+            (stop := getattr(eng, "_watch_stopped", None)) is not None and stop > now):
+        return "脚本刚停，等本轮记录写完"
+    src = getattr(eng, "source", None)
+    state = getattr(eng, "state", None)
+    is_local = isinstance(src, collector.LocalSource)
+    if is_local and collector.next_moment(now) is not None:
+        return "历史记录库正在补读或日志尚未落齐"
+    if src is None or state is None or not callable(getattr(src, "fetch", None)):
+        return ""
+    try:
+        fresh = src.fetch(_seen_with_given_up(eng))
+    except Exception:  # noqa: BLE001 - unreadable source is already handled on tick()
+        _log_missed.info("漏跑前复查未入账运行记录失败，本轮暂不告警", exc_info=True)
+        return "运行记录复查失败，等下一轮重读"
+    if is_local and collector.next_moment(now) is not None:
+        return "运行记录日志尚未落齐，等下一轮补记"
+    cutoff = due - timedelta(minutes=5)
+    kinds = q.get("kinds") or ()
+    for rec in fresh or ():
+        if rec.started.astimezone(SERVER_TZ) < cutoff:
+            continue
+        if (rec.raw or {}).get("hand_started"):
+            continue
+        if (rec.script == kind) if kind is not None else (not kinds or rec.script in kinds):
+            eng._missed_recheck_at = now + timedelta(seconds=MISSED_FLUSH_RECHECK_S)
+            return f"记录 {rec.run_id} 刚写好待入账"
+    return ""
 
 
 # ---------- a run that should have happened and did not ----------
@@ -1313,6 +1367,9 @@ def _check_missed_runs(eng, now: datetime | None = None,
                 # echo farm) must NOT silence a missed shift alarm for another queue.
                 _log_missed.info("🔌 %s 还没有记录，但该队列或所属脚本在跑，先不喊（跑太久由在跑巡查报）", q["name"])
                 continue
+            if why := _hold_for_unbooked_run(eng, now, q, due):
+                _log_missed.info("🔌 %s 暂不报漏跑：%s", q["name"], why)
+                continue
             late = int((now - due).total_seconds() // 60)
             title, body = core.format_missing(texts.not_run(q['name']), due,
                                               f"已经晚了 {late} 分钟，今天没有任何该时段的运行记录。\n已交给我们这边去查三处：AUTO-MAS 有没有在跑、定时有没有触发、模拟器或游戏起没起来。")
@@ -1378,6 +1435,9 @@ def _check_partial_queues(eng, now: datetime, day: str,
             watching_since = eng._boot_time(now) or eng._started_at
             if watching_since > due:
                 _settle(eng, due_day, key)
+                continue
+            if why := _hold_for_unbooked_run(eng, now, q, due, kind=kind):
+                _log_missed.info("🔌 %s 缺项复查：%s 暂不告警（%s）", q["name"], kind, why)
                 continue
             late = int((now - due).total_seconds() // 60)
             title, body = core.format_missing(texts.not_run_in(kind, q['name']), due,

@@ -402,6 +402,7 @@ class Engine:
         self._pending_restored = self._fetch_owed = False
         self._restore_pending()
         self._missed_alerted: set[str] = set()
+        self._missed_recheck_at: datetime | None = None
         # run_id -> how many ticks _handle raised on it (tick, HANDLE_TRIES).
         self._handle_fails: dict[str, int] = {}
         self._started_at = datetime.now(tz=SERVER_TZ)
@@ -654,6 +655,7 @@ class Engine:
                     except Exception:
                         log.warning("放弃过的运行记录没能存盘", exc_info=True)
         if landed:
+            self._missed_recheck_at = None
             # On disk too: a restart on the same boot (a deploy) still knows it saw them land.
             shutdown.note_handled(self, datetime.now(tz=SERVER_TZ))
         # Every step is caught on its own; a broken one must not take the rest with
@@ -1019,6 +1021,12 @@ class Engine:
         for moment in (collector.next_moment(now), needtable.next_moment(self.cfg.state_dir, now)):
             if moment is not None:
                 out.append(moment)
+        recheck = getattr(self, "_missed_recheck_at", None)
+        if recheck is not None:
+            if recheck > now:
+                out.append((recheck, "复查刚写好的运行记录"))
+            else:
+                self._missed_recheck_at = None
         return out
 
     def _missed_moments(self, now: datetime) -> list[tuple[datetime, str]]:
