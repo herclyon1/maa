@@ -211,40 +211,56 @@ def _maa_app_log(maa_dir: "str | Path | None", started: datetime,
     """
     if not maa_dir:
         return None
-    f = Path(maa_dir) / "debug" / "asst.log"
-    if not f.is_file():
-        return None
-    try:
-        # One round alone is over 30,000 lines, so reading the whole file is
-        # unnecessary; take the tail and then cut by time.
-        size = f.stat().st_size
-        with f.open("rb") as fh:
-            if size > _MAA_LOG_TAIL:
-                fh.seek(size - _MAA_LOG_TAIL)
-            raw = fh.read().decode("utf-8", errors="replace")
-    except OSError as exc:
-        log.debug("MAA 日志 %s 读不了（%s: %s）", f, type(exc).__name__, exc)
-        log.warning("MAA 日志文件读不出来，本次核验按缺日志处理", exc_info=True)
+    dbg = Path(maa_dir) / "debug"
+    cur = dbg / "asst.log"
+    bak = dbg / "asst.bak.log"
+    if not cur.is_file() and not bak.is_file():
         return None
     # An upper bound is mandatory, or later rounds' lines are charged to this one;
     # None (untrustworthy times) sets none: taking too much beats cutting the round away.
     # 来龙去脉见 docs/CODE-HISTORY.md「handle.py:_maa_app_log」
     cut = started.strftime("%Y-%m-%d %H:%M:%S")
     top = until.strftime("%Y-%m-%d %H:%M:%S") if until else None
-    out: list[str] = []
-    keep = False
-    for line in raw.splitlines():
-        m = _MAA_TS.match(line)
-        if m:
-            # The timestamp is fixed-width, so lexical order is chronological
-            # order and it can be compared directly here.
-            ts = m.group(1)
-            keep = ts >= cut and (top is None or ts <= top)
-        # A line with no timestamp is a continuation of the previous one and
-        # follows it - do not judge it on its own, or traceback lines get pulled
-        # in unconditionally (this trap is recorded in arklog.py).
-        if keep:
-            out.append(line)
+
+    def _slice(f: Path) -> "tuple[list[str], str | None, bool]":
+        try:
+            # One round alone is over 30,000 lines, so reading the whole file is
+            # unnecessary; take the tail and then cut by time.
+            size = f.stat().st_size
+            with f.open("rb") as fh:
+                if size > _MAA_LOG_TAIL:
+                    fh.seek(size - _MAA_LOG_TAIL)
+                raw = fh.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            log.debug("MAA 日志 %s 读不了（%s: %s）", f, type(exc).__name__, exc)
+            log.warning("MAA 日志文件读不出来，本次核验按缺日志处理", exc_info=True)
+            return [], None, False
+        part: list[str] = []
+        first_ts: "str | None" = None
+        keep = False
+        for line in raw.splitlines():
+            m = _MAA_TS.match(line)
+            if m:
+                # The timestamp is fixed-width, so lexical order is chronological
+                # order and it can be compared directly here.
+                ts = m.group(1)
+                if first_ts is None:
+                    first_ts = ts
+                keep = ts >= cut and (top is None or ts <= top)
+            # A line with no timestamp is a continuation of the previous one and
+            # follows it - do not judge it on its own, or traceback lines get pulled
+            # in unconditionally (this trap is recorded in arklog.py).
+            if keep:
+                part.append(line)
+        return part, first_ts, True
+
+    cur_out, cur_first, cur_ok = _slice(cur) if cur.is_file() else ([], None, False)
+    # MAA 在 asst.log 满 64 MiB 时会轮转成 asst.bak.log；若当前文件首条时间晚于本轮开始
+    # （或当前文件无时间戳/不可读），补读 asst.bak.log 中对应时间窗并按先后顺序拼在前面。
+    bak_out: list[str] = []
+    if bak.is_file() and (not cur_ok or cur_first is None or cur_first > cut):
+        bak_out, _, _ = _slice(bak)
+    out = bak_out + cur_out
     # Not a single line inside the window = this round's log was not found,
     # which is just as uncheckable as "cannot read the file". Returning "" would
     # be read by the checks as "no errors at all", which is another false green.

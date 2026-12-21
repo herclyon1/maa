@@ -154,6 +154,17 @@ def _part_maa_verify_and_drops():
     g_hang = outcome.maa_checks(mk_asst(drop_end=("Infrast",)))
     d = tmpdir(); _write(d / "debug" / "asst.log", "[2026-08-29 21:42:19][TRC] 上一趟\n  上一趟的续行\n[2026-08-30 09:09:41][INF] 本趟\n  本趟的续行\n[2026-08-30 23:00:00][INF] 下一趟\n")
     got3 = handle._maa_app_log(d, datetime(2026, 8, 30, 9, 0), datetime(2026, 8, 30, 10, 0))
+    # 12-21 #278 回归：MAA 在 asst.log 满 64 MiB 时轮转成 asst.bak.log；同班早一趟（全在 bak）与跨轮转的一趟（bak+cur）都必须读到
+    d_rot = tmpdir()
+    _write(d_rot / "debug" / "asst.bak.log", "[2026-12-21 09:00:59][INF] 剿灭起始\n[2026-12-21 09:03:42][INF] 剿灭收尾\n[2026-12-21 09:04:00][INF] 日常前半\n")
+    _write(d_rot / "debug" / "asst.log", "[2026-12-21 09:13:31][INF] 日常后半\n[2026-12-21 09:19:53][INF] 日常收尾\n")
+    rot_first = handle._maa_app_log(d_rot, datetime(2026, 12, 21, 9, 0, 48), datetime(2026, 12, 21, 9, 8, 42))
+    rot_span = handle._maa_app_log(d_rot, datetime(2026, 12, 21, 9, 3, 42), datetime(2026, 12, 21, 9, 24, 54))
+    rot_only_cur = handle._maa_app_log(d_rot, datetime(2026, 12, 21, 9, 13, 31), datetime(2026, 12, 21, 9, 24, 54))
+    assert rot_first and "剿灭起始" in rot_first and "剿灭收尾" in rot_first and "日常后半" not in rot_first, rot_first
+    assert rot_span and "日常前半" in rot_span and "日常后半" in rot_span and rot_span.index("日常前半") < rot_span.index("日常后半"), rot_span
+    assert rot_only_cur and "日常后半" in rot_only_cur and "剿灭起始" not in rot_only_cur, rot_only_cur
+    assert handle._maa_app_log(d_rot, datetime(2026, 12, 21, 10, 0), datetime(2026, 12, 21, 10, 5)) is None
     cd_log = _fx("maa-2026-10-21", "asst-callbacks.log").read_text(encoding="utf-8"); cd_lns = cd_log.splitlines()
     cd_bad = lambda t: {c.label: c.detail for c in outcome.maa_checks(t) if not c.ok}
     aw_i = next(i for i, ln in enumerate(cd_lns) if 'TaskChainStart {"taskchain":"Award"' in ln)
