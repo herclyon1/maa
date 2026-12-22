@@ -343,6 +343,7 @@ FIELDS: dict[str, dict[str, str]] = {
         "arknights_client": "记下的明日方舟客户端版本：{version, at}",
         "arknights_prewarmed": "装完后进游戏到过登录界面的明日方舟版本：{version, at}",
         "queue_skips": "今天在队列里跳过的队列项（为更新、按队列指令，sources 记着谁要跳），记着原运行日，一项一条",
+        "update_skipped": "今天因官方维护跳过或撞维护未跑、待开服后补跑的脚本：{day, scripts}（中继停机恢复队列星期后仍凭此保留补跑资格，clear_pending 清掉）",
         "maintenance_windows": "今天各游戏的停服维护时段：{游戏: {start,end,why}}",
         "ak_activity_stages": "从 StageActivityV2.json 记下的近期明日方舟活动关卡及结束时刻（{stage: {name, end}}），用于活动表轮换后仍识别过期活动关并自动切回 1-7",
         "stagegate_skips": "关卡门为 MAA 走不到的关卡从队列里拿掉、还没放回的记录，列表（stagegate.py）",

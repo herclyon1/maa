@@ -303,6 +303,38 @@ def clear_pending(state_dir: Path, game: str) -> None:
     if game in d:
         d.pop(game)
         _store(state_dir).set("updates", "gameupdate_pending", d)
+    from ark_relay.features import maintenance  # noqa: PLC0415
+    if script := maintenance.SCRIPT_OF.get(game, ""):
+        _clear_update_skipped(state_dir, script)
+
+
+def _update_skipped_today(state_dir: Path, now: datetime) -> set[str]:
+    """今天因官方维护跳过或撞维护未跑、仍待开服补跑的脚本集合（跨热更新重启不丢）。"""
+    d = _store(state_dir).get("updates", "update_skipped")
+    if isinstance(d, dict) and d.get("day") == now.strftime("%Y-%m-%d"):
+        return {str(x) for x in (d.get("scripts") or []) if x}
+    return set()
+
+
+def _mark_update_skipped(state_dir: Path, day: str, script: str) -> None:
+    if not day or not script:
+        return
+    d = _store(state_dir).get("updates", "update_skipped")
+    scripts = set(d.get("scripts") or []) if isinstance(d, dict) and d.get("day") == day else set()
+    if script not in scripts:
+        scripts.add(script)
+        _store(state_dir).set("updates", "update_skipped", {"day": day, "scripts": sorted(scripts)})
+
+
+def _clear_update_skipped(state_dir: Path, script: str) -> None:
+    if not script:
+        return
+    d = _store(state_dir).get("updates", "update_skipped")
+    if not isinstance(d, dict):
+        return
+    scripts = [str(x) for x in (d.get("scripts") or []) if x and str(x) != script]
+    if len(scripts) != len(d.get("scripts") or []):
+        _store(state_dir).set("updates", "update_skipped", {"day": str(d.get("day") or ""), "scripts": scripts})
 
 
 def _last_today(state_dir: Path, now: datetime, script: str) -> dict | None:
@@ -400,8 +432,12 @@ def rerun_verdict(state_dir: Path, now: datetime, script: str) -> tuple[bool, st
     # A skip the user ordered through a queue command (source "queue") is his
     # choice for the day, not the update's, so it does not ask for a re-run - also
     # when the update holds the same item (both sources on one record).
-    if any(r.get("script") == script and _sources(r) == {"update"} for r in skips(state_dir)):
-        return True, ""                 # skipped in today's queue for the update
+    cur_skips = skips(state_dir)
+    if any(r.get("script") == script and "queue" in _sources(r) for r in cur_skips):
+        return False, ""
+    if (any(r.get("script") == script and _sources(r) == {"update"} for r in cur_skips)
+            or script in _update_skipped_today(state_dir, now)):
+        return (False, "") if last_run_ok(state_dir, now, script) is True else (True, "")
     last = _last_today(state_dir, now, script)   # manual stops are skipped
     if last is None or last.get("ok"):
         return False, ""
@@ -547,6 +583,13 @@ def boot_check(cfg, *, budget_s: float, now: datetime | None = None,
                     if got:
                         log.info("游戏更新：%s 维护（%s），队列「%s」今天跳过 %s", game, why, q["name"], script)
                     break
+        # 若维护覆盖了今天早些时候的排期（如早班 09:00 撞 04:00–11:00 维护、且至今未跑过），
+        # 晚班开机（21:20）同样补记 update_skipped，确保跑完晚班后自动补跑当天漏掉的那一趟。
+        if (last_run_ok(cfg.state_dir, now, script) is None
+                and not stopped_today(cfg.state_dir, now, script)
+                and _past_slot_in_window(cfg.automas_dir, cfg.state_dir, now, script, start, end)):
+            _mark_update_skipped(cfg.state_dir, day, script)
+            log.info("游戏更新：%s 维护（%s）覆盖了今天早些时候的排期，已登记待开服后补跑 %s", game, why, script)
     return notes, problems
 
 
@@ -567,6 +610,35 @@ def _register_if_due(state_dir: Path, now: datetime, game: str, script: str,
 def _skip_default(queue: str, script: str) -> list[dict]:
     from ark_relay.features import commands  # noqa: PLC0415
     return commands.skip_script_all_items(queue, script)
+
+
+def _past_slot_in_window(automas_dir, state_dir: Path, now: datetime, script: str,
+                         start: datetime, end: datetime) -> bool:
+    """今天早于 `now` 且包含 `script` 的某趟有效排期（未被有意 skip_today）是否落在维护窗内。"""
+    if not automas_dir:
+        return False
+    from ark_relay.core import config as names, plan  # noqa: PLC0415
+    from ark_relay.features import modes  # noqa: PLC0415
+    day = now.strftime("%Y-%m-%d")
+    try:
+        sat = modes.sat_out(state_dir, day)
+    except Exception:  # noqa: BLE001
+        sat = set()
+    for q in plan.schedule(automas_dir):
+        if names.canonical(q["name"]) in sat:
+            continue
+        kinds = q.get("kinds") or ()
+        if not kinds or script not in kinds:
+            continue
+        for hhmm in q.get("times", []):
+            try:
+                hh, mm = (int(x) for x in hhmm.split(":"))
+            except ValueError:
+                continue
+            due = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if due < now and plan.runs_at(q, hhmm, due) and start - timedelta(minutes=30) <= due <= end + timedelta(minutes=45):
+                return True
+    return False
 
 
 def _queues_today(automas_dir, now: datetime) -> list[dict]:
@@ -642,6 +714,8 @@ def _add_skip(state_dir: Path, rec: dict) -> None:
     else:
         lst.append(new)
     _store(state_dir).set("updates", "queue_skips", lst)
+    if "update" in _sources(new):
+        _mark_update_skipped(state_dir, str(new.get("day") or ""), str(new.get("script") or ""))
 
 
 def _drop_skip(state_dir: Path, rec: dict) -> None:

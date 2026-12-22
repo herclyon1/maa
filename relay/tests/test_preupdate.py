@@ -1526,6 +1526,38 @@ def _part_gameupdate_wait_and_restore():
           (slept.count(60), 120 in slept, disp, r3, p3, "终末地" in gu.pending(st), [r[0] for r in restored]),
           (2, False, [], [], [], True, ["MaaEnd"]))
 
+    # Maintenance skip survives hot-deploy restore_skips (stopping() -> rerun_verdict stays True),
+    # and evening boot after morning maintenance detects missed morning slot when OK-WW never ran today.
+    st_rs, cfg_rs, _ = _endfield_cfg()
+    cfg_rs.automas_dir = st_rs
+    gu.save_windows(st_rs, {"鸣潮": (T(22, 4), T(22, 11), "官方公告：4.0维护")})
+    gu.mark_pending(st_rs, "鸣潮", "官方公告：4.0维护")
+    gu._add_skip(st_rs, _skip_rec("OK-WW", "早班", day="2026-09-22"))
+    gu.restore_skips(st_rs, restorer=lambda rec: True, manual_too=False)
+    after_restore = (gu.skips(st_rs), gu.needs_rerun(st_rs, T(22, 10, 45), "OK-WW"))
+    # Manual "queue" skip still suppresses rerun even if update_skipped was recorded
+    gu._add_skip(st_rs, {**_skip_rec("OK-WW", "早班", day="2026-09-22"), "source": "queue", "sources": ["queue"]})
+    manual_blocks = gu.needs_rerun(st_rs, T(22, 10, 45), "OK-WW")
+    gu.clear_pending(st_rs, "鸣潮")
+    after_clear = gu.needs_rerun(st_rs, T(22, 10, 45), "OK-WW")
+    # Evening boot (21:20) after 04:00-11:00 maintenance when OK-WW never ran today
+    st_ev, cfg_ev, _ = _endfield_cfg()
+    cfg_ev.automas_dir = st_ev
+    ev_sched = lambda d: [  # noqa: E731
+        {"name": "早班", "times": ["09:00"], "kinds": ["MAA", "OK-WW", "MaaEnd"], "items": ["s1"]},
+        {"name": "晚班", "times": ["21:30"], "kinds": ["MAA"], "items": ["s1"]},
+    ]
+    with patched(_plan, schedule=ev_sched):
+        gu.boot_check(cfg_ev, budget_s=600, now=T(22, 21, 20),
+                      maint_sources={"鸣潮": lambda n: (T(22, 4), T(22, 11), "4.0维护")}, hint=lambda n: "")
+        ev_needs = ("鸣潮" in gu.pending(st_ev), gu.needs_rerun(st_ev, T(22, 21, 45), "OK-WW"))
+        # Already ran & succeeded today -> evening boot does NOT re-run
+        _ledger(st_ev, 22, _row("OK-WW", True, day=22, hms="11:20:00"))
+        ev_done = gu.needs_rerun(st_ev, T(22, 21, 45), "OK-WW")
+    check("maintenance skip survives hot-deploy restore & evening boot catches unrun morning slot",
+          (after_restore, manual_blocks, after_clear, ev_needs, ev_done),
+          (([], True), False, False, (True, True), False))
+
     gu.save_windows(st, {"终末地": win})
     gu.mark_pending(st, "终末地", "官方公告")
     slept.clear()
