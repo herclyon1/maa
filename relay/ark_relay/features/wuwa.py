@@ -1372,6 +1372,18 @@ def _wuwa_first_half_end(ver: str, now: datetime, read_image, tr: "Trace", kuro_
     return end
 
 
+def _wuwa_notice_start(b: Banner, maint: "tuple[str, datetime, datetime] | None") -> "datetime | None":
+    """解析游戏公告里「X.Y版本更新后」卡池的实际开启时刻：
+    当官网已有同版本且尚未结束的更新维护预告（maint[2] > now）时，返回维护结束时刻 maint[2]，
+    避免维护期间把尚未开池的新版卡池误判为「当期已开、库街区漏池」。
+    """
+    if b.start is not None:
+        return b.start
+    if maint and b.start_note and f"{maint[0]}版本更新后" in b.start_note:
+        return maint[2]
+    return None
+
+
 def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
           trace: "Trace | None" = None, read_image=None, kuro_get=None, bili_get=None,
           site_get=None
@@ -1444,7 +1456,8 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
                 log.warning("库街区条目 %s 查不到名字", eid, exc_info=e)
     synth, debut_names = [], ({w for w, _ in debut} if notice_ok else set())
     for x in notice_banners:
-        if not (now <= x.end and (x.start is None or x.start <= now)) or (debut_names and not set(x.chars) & debut_names):
+        eff_start = _wuwa_notice_start(x, maint)
+        if not (now <= x.end and (eff_start is None or eff_start <= now)) or (debut_names and not set(x.chars) & debut_names):
             continue
         tr.opened("鸣潮", x.name, "、".join(x.chars), x.start, x.end, _WW_NOTICE)
         if any(b.name == x.name or set(b.chars) & set(x.chars) for b in pools if hub.running(b, now)):
@@ -1540,6 +1553,31 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
         [f"{maint[0]} 版本更新维护 北京 {maint[1]:%m-%d %H:%M}～{maint[2]:%H:%M}"] if maint else [])
     if notes is not None and facts:
         notes["鸣潮"] = " · ".join(facts)
+    # 若游戏公告已发布本版「X.Y版本更新后」首发新池，直接以维护结束时刻 + 公告结束时刻报下期，
+    # 不必再扫前瞻长图/B站，也避免把联动池结束日误当首期结束日。
+    maint_notices = [
+        x for x in notice_banners
+        if maint and _wuwa_notice_start(x, maint) == maint[2]
+        and (not debut_names or set(x.chars) & debut_names)
+    ]
+    if maint and maint_notices:
+        m0 = maint_notices[0]
+        who0 = f"{'、'.join(m0.chars)}「{m0.name}」"
+        tr.ends |= _stamps(m0.end)
+        tr.until["鸣潮"] = m0.end
+        tr.how["鸣潮"] = f"版本更新维护 {maint[1]:%m-%d %H:%M}～{maint[2]:%H:%M} 结束后开"
+        tr.src("鸣潮", "游戏公告", _WW_NOTICE,
+               f"{m0.name} {'、'.join(m0.chars)} {m0.start_note}~{m0.end:%Y-%m-%d %H:%M}")
+        if len(maint_notices) > 1:
+            more = []
+            for mx in maint_notices[1:]:
+                wmx = f"{'、'.join(mx.chars)}「{mx.name}」"
+                tr.ends |= _stamps(mx.end)
+                tr.src("鸣潮", "游戏公告", _WW_NOTICE,
+                       f"{mx.name} {'、'.join(mx.chars)} {mx.start_note}~{mx.end:%Y-%m-%d %H:%M}")
+                more.append((maint[2], wmx, mx.end))
+            tr.also["鸣潮"] = more
+        return got, (maint[2], who0)
     prev, phases = None, []
     try:
         get_ev = kuro_get or _kuro_default

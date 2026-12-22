@@ -802,6 +802,34 @@ def _part_wuwa_live_and_calendar():
            len(cap3.warned_msgs("102 查不到名字"))),
           (True, True, 1, "锁暝「余心所向九死未悔」", [("但愿长圆如此夜", ("心",))], 1, [], True, 1))
 
+    # #283 regression: in-game notice "4.0版本更新后" during active 4.0 maintenance must NOT trigger false official_fill
+    art40 = art5282.replace("2026年8月20日", "2026年12月22日").replace("3.6版本", "4.0版本")
+    menu40 = json.dumps([{"articleId": 5929, "articleTitle": "《鸣潮》4.0版本更新维护预告", "articleType": 52, "startTime": "2026-12-18 11:00:00"}], ensure_ascii=False)
+    n40 = {
+        "game": [{"tabTitle": "「归于暮乡的旧痂」4.0版本内容说明", "content": "<p>全新角色</p><p>5星共鸣者「安娜」※可通过[沉溺猩红夜色]角色活动唤取获得。5星共鸣者「露希尔」※可通过[沙与泪的晨曲]角色活动唤取获得。</p><p>全新武器</p>"}],
+        "recommend": [{"tabTitle": "[沉溺猩红夜色]角色活动唤取", "content": "<p>5星角色「安娜」✦活动时间✦4.0版本更新后 ~ 2027年1月14日09:59（服务器时间）</p>"}],
+    }
+    hd_old = {"code": 200, "data": {"contentJson": {"sideModules": [{"title": "角色活动唤取", "content": {"tabs": [
+        {"name": "牵翎祈万声", "countDown": {"dateRange": ["2026-12-03 10:00", "2026-12-21 11:59"]}, "imgs": [{"linkConfig": {"entryId": "901"}}]},
+    ]}}]}}}
+    js40 = lambda u, *a, **k: n40 if u == _b._WW_NOTICE else (hd_old if u.endswith("/wiki/core/homepage/getPage") else ({"code": 200, "data": {"name": "旧角色"}} if u.endswith("/getEntryDetail") else ({"code": 200, "data": {"results": {"records": []}}} if u.endswith("/catalogue/item/getPage") else offline(u))))  # noqa: E731
+    txt40 = lambda u, *a, **k: menu40 if u == _b._WW_SITE_ARTICLES else (art40 if u.endswith("/5929.json") else offline(u))  # noqa: E731
+    tr_m1, tr_m2 = Trace.new(), Trace.new()
+    with patched(_b, _json=js40, _text=txt40, _pause=lambda _s: None), cap_logs(_b.log) as cap_m1:
+        gm1, nxm1 = _b._wuwa(D(2026, 12, 22, 9, 43), {}, tr_m1, None, lambda p, q: {"data": {"list": []}}, lambda u, c: {})
+        out_m1 = render(gm1, D(2026, 12, 22, 9, 43), {"鸣潮": nxm1} if nxm1 else {}, {}, tr_m1)
+    with patched(_b, _json=js40, _text=txt40, _pause=lambda _s: None), cap_logs(_b.log) as cap_m2:
+        gm2, _nxm2 = _b._wuwa(D(2026, 12, 22, 11, 5), {}, tr_m2, None, lambda p, q: {"data": {"list": []}}, lambda u, c: {})
+        out_m2 = render(gm2, D(2026, 12, 22, 11, 5), {}, {}, tr_m2)
+    from ark_relay.features.wuwa import _wuwa_notice_start
+    b40 = Banner("鸣潮", "沉溺猩红夜色", ("安娜",), None, D(2027, 1, 14, 9, 59, 59), "4.0版本更新后")
+    check("wuwa #283 maintenance window gates version-update banner",
+          (gm1, cap_m1.warned_msgs("补进当期"), nxm1, tr_m1.until.get("鸣潮"), tr_m1.withheld,
+           "· 当期无新角色卡池" in out_m1 and "· 下期：沉溺猩红夜色 · 安娜 · 北京 12-22 11:00 开（版本更新维护 12-22 04:00～11:00 结束后开） · 01-14 09:59 结束" in out_m1,
+           len(cap_m2.warned_msgs("沉溺猩红夜色")), "· 当期：沉溺猩红夜色 · 安娜 · 北京 01-14 09:59 结束" in out_m2,
+           _wuwa_notice_start(b40, ("4.1", D(2027, 2, 1, 4), D(2027, 2, 1, 11)))),
+          ([], [], (D(2026, 12, 22, 11, 0), "安娜「沉溺猩红夜色」"), D(2027, 1, 14, 9, 59, 59), [], True, 1, True, None))
+
     # Version activity calendar OCR + _wuwa_calendar_start (ok / no-OCR warning / skipped)
     cal_url = "https://aki-gm-resources-back.aki-game.com/notice/image/fYrvOmEkgCfEKFTy.png"
     cal_n = {"activity": [{"id": "50868", "tabTitle": "3.7版本活动日历", "startTimeMs": "1790712000000", "content": f'<p><img src="{cal_url}" width="1080" height="2159"></p>'},
