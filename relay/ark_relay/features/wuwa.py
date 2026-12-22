@@ -42,8 +42,35 @@ def _load_json_cache(cache_f: Path, what: str, unq_msg: str) -> "tuple[dict, boo
         return {}, False
 
 
+def _subseq_edit_within(want: str, text: str, max_miss: int) -> bool:
+    """True if `want` matches any substring of `text` within Levenshtein edit distance `<= max_miss`
+    (handles mixed substitution + deletion OCR errors like '沙与泪的晨曲' -> '沁与泪晨曲')."""
+    m = len(want)
+    if m == 0:
+        return True
+    # Semi-global DP: free start/end position in `text` (row 0 = all zeros)
+    prev = [0] * (len(text) + 1)
+    for i, wc in enumerate(want, 1):
+        cur = [i] + [0] * len(text)
+        row_min = i
+        for j, tc in enumerate(text, 1):
+            cost = 0 if wc == tc else 1
+            v = min(
+                prev[j] + 1,          # deletion from want
+                cur[j - 1] + 1,       # insertion into text
+                prev[j - 1] + cost,   # match / substitution
+            )
+            cur[j] = v
+            if v < row_min:
+                row_min = v
+        if row_min > max_miss:
+            return False
+        prev = cur
+    return min(prev) <= max_miss
+
+
 def _fuzzy_name_in(want: str, text: str, max_miss: int) -> bool:
-    """在 OCR 行里宽松匹配池名（支持最多 max_miss 个错字替换或漏字），替代跨模块私有引用 desktop._name_in。"""
+    """在 OCR 行里宽松匹配池名（支持最多 max_miss 个错字替换/漏字/多字组合），替代跨模块私有引用 desktop._name_in。"""
     if not want:
         return False
     if want in text:
@@ -53,7 +80,9 @@ def _fuzzy_name_in(want: str, text: str, max_miss: int) -> bool:
     n = len(want)
     if any(sum(a != b for a, b in zip(want, text[i:i + n], strict=True)) <= max_miss for i in range(max(0, len(text) - n + 1))):
         return True
-    return len(text) >= n - max_miss and _subseq_miss(text, want, max_miss)
+    if len(text) >= n - max_miss and _subseq_miss(text, want, max_miss):
+        return True
+    return len(text) >= max(1, n - max_miss) and _subseq_edit_within(want, text, max_miss)
 
 
 def _safe_dt(*parts: int, what: str = "时间") -> "datetime | None":
@@ -788,7 +817,7 @@ def wuwa_gacha_notice(events: list, detail_of, ver: "str | None", pool: str, now
     rows = sorted(_kuro_rows(events, lambda at, title: at <= now and "唤取" in title,
                              "库街区唤取公告列表里有 %d 条发布时间解析失败，已跳过"), reverse=True)
     tag = f"【{ver}版本】" if ver else ""
-    own = [r for r in rows if f"[{pool}]" in r[2] or (tag and tag in r[2] and "第二期" in r[2])]
+    own = [r for r in rows if f"[{pool}]" in r[2] or (tag and tag in r[2] and ("第二期" in r[2] or "第二阶段" in r[2]))]
     for at, pid, title in own[:3]:
         text = _kuro_text(detail_of(pid))
         if (f"「{pool}」" not in text and f"[{pool}]" not in title) or not (m := _WW_GACHA_SPAN.search(text)) or not m.group(1):
@@ -797,7 +826,7 @@ def wuwa_gacha_notice(events: list, detail_of, ver: "str | None", pool: str, now
         end = _safe_dt(*map(int, m.groups()[6:]), what="唤取公告结束时间")
         if start is not None and end is not None:
             return "公告原文", start, end, f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发"
-    for at, pid, title in [r for r in rows if tag and tag in r[2] and "第一期" in r[2]][:1]:
+    for at, pid, title in [r for r in rows if tag and tag in r[2] and ("第一期" in r[2] or "第一阶段" in r[2])][:1]:
         if (m := _WW_GACHA_SPAN.search(_kuro_text(detail_of(pid)))) and (end1 := _safe_dt(*map(int, m.groups()[6:]), what="第一期唤取结束时间")) is not None:
             return ("推导", end1 + timedelta(minutes=1), None,
                     f"{_KURO_POST_URL.format(id=pid)}「{title}」{at:%m-%d %H:%M} 发，第一期 {end1:%m-%d %H:%M} 结束")
@@ -833,7 +862,7 @@ def _poster_read(what: str, zh: str, page: str, title: str, imgs: list, read_ima
     appended to `failed`, in words."""
     for n, (url, w, h) in enumerate(imgs, 1):
         # only the long posters; the cover and the small cards carry no schedule
-        if h <= 2.5 * max(w, 1):
+        if h <= 1.8 * max(w, 1):
             continue
         try:
             lines = read_image(url)
@@ -1046,7 +1075,7 @@ def parse_wuwa_poster_first_end(lines: list) -> "datetime | None":
 def wuwa_first_half_notice_end(events: list, detail_of, ver: str, now: datetime
                                ) -> "tuple[datetime, str] | None":
     """(end, where) of version `ver`'s first half from its Kuro BBS banner notice."""
-    rows = _kuro_rows(events, lambda at, title: at <= now and f"【{ver}版本】" in title and "第一期" in title and "唤取" in title,
+    rows = _kuro_rows(events, lambda at, title: at <= now and f"【{ver}版本】" in title and ("第一期" in title or "第一阶段" in title) and "唤取" in title,
                       "库街区第一期唤取公告列表里有 %d 条发布时间解析失败，已跳过")
     for at, pid, title in sorted(rows, reverse=True)[:1]:
         if (m := _WW_GACHA_SPAN.search(_kuro_text(detail_of(pid)))) and (end := _safe_dt(*map(int, m.groups()[6:]), what="第一期唤取结束时间")) is not None:
@@ -1282,7 +1311,7 @@ def _wuwa_calendar_start(notice: dict, pool: str, now: datetime, end: datetime,
 
 def _wuwa_second_half(notice: dict, p: str, w: str, now: datetime, end: "datetime | None",
                       read_image, notes: "dict[str, str] | None", tr: "Trace", kuro_get, bili_get,
-                      site=_SITE_UNSET
+                      site=_SITE_UNSET, cur_ver: "str | None" = None
                       ) -> "datetime | None":
     """The second half's start (banner `p`, character `w`) when the game notice gives none."""
     # In order: the banner's own Kuro BBS notice (text, to the minute); the
@@ -1290,7 +1319,7 @@ def _wuwa_second_half(notice: dict, p: str, w: str, now: datetime, end: "datetim
     # end + 1 min (worked out, said so on the line); the version calendar
     # (date only). Each clock time names where it came from in the trace.
     cal = hub.wuwa_calendar_image(notice)
-    ver, gacha, gacha_why = (cal[0] if cal else None), None, ""
+    ver, gacha, gacha_why = ((cal[0] if cal else None) or cur_ver), None, ""
     try:
         gacha = _kuro_gacha(ver, p, now, kuro_get)
     except Exception as e:  # decided below, once the poster is read
@@ -1508,7 +1537,8 @@ def _wuwa(now: datetime, notes: "dict[str, str] | None" = None,
             tr.starts |= _stamps(at)
         tr.src("鸣潮", "预告", _WW_NOTICE, f"本版下半：{who_all}，" + (f"开 {at:%Y-%m-%d %H:%M}" if at else "开放时间公告未写"))
         if at is None and p0 and notice_ok:
-            at = _wuwa_second_half(notice, p0, w0, now, end, read_image, notes, tr, kuro_get, bili_get, site=site_arg)
+            cur_ver_str = f"{cur_ver[0]}.{cur_ver[1]}" if cur_ver else None
+            at = _wuwa_second_half(notice, p0, w0, now, end, read_image, notes, tr, kuro_get, bili_get, site=site_arg, cur_ver=cur_ver_str)
         if at is None or len(rest) == 1:
             return got, (at, who_all)
         if first is not None and "鸣潮" not in tr.until:
