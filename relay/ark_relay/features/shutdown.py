@@ -67,15 +67,18 @@ def _recent_entries(eng, now: datetime) -> list[dict]:
 
 def _missing_kinds(eng, q: dict, entries: list[dict]) -> list[str]:
     """The scripts of queue `q` not recorded since its own time."""
-    from ark_relay.features import handle as missed  # noqa: PLC0415
+    from ark_relay.features import gameupdate, handle as missed  # noqa: PLC0415
     if missed._sat_out(eng, q["due"].astimezone(SERVER_TZ).strftime("%Y-%m-%d"), q["name"]):
         return []
     # Only runs started at or after this queue's own time count -
     # otherwise the morning's MaaEnd would satisfy the evening queue.
     ran = {e["script"] for e in entries if _entry_time(e) >= q["due"] - timedelta(minutes=5)}
-    # MAA the stage gate pulled from this run is not waited for (stagegate.py).
+    # MAA the stage gate pulled from this run is not waited for (stagegate.py);
+    # scripts whose due time falls in their saved maintenance window are skipped by
+    # gameupdate.boot_check and re-run by gameupdate.run_deferred instead (#284).
     return [k for k in q["kinds"] if k not in ran
-            and not (k == "MAA" and stagegate.excused(eng.cfg.state_dir, q["name"], q["due"]))]
+            and not (k == "MAA" and stagegate.excused(eng.cfg.state_dir, q["name"], q["due"]))
+            and not gameupdate.in_maintenance(eng.cfg.state_dir, k, q["due"])]
 
 
 def _missing_scripts(eng, queues: list[dict], entries: list[dict]) -> list[str]:

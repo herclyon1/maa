@@ -1129,6 +1129,50 @@ def _part_shiftcheck_and_missed_runs():
         (b_running, b_grace, b_after), c_putoff, (d_hold, d_hand)),
         (0, t21(11, 32, 57), t21(11, 32, 57), 1, (0, 0, 1), 0, (0, 1)))
 
+    # #284: maintenance-window script restored into queue on relay restart must NOT deadlock
+    # _missing_kinds / _unfinished_queues / makeup / gameupdate or trigger false partial/missed alarm
+    from ark_relay.features import gameupdate as _gu, shutdown as _sd
+    t22 = lambda h, m=0, s=0: datetime(2026, 12, 22, h, m, s, tzinfo=SERVER_TZ)  # noqa: E731
+    d22 = "2026-12-22"
+    sd_m, n_m = tmpdir(), _Notes()
+    _gu.save_windows(sd_m, {"鸣潮": (t22(4, 0), t22(11, 0), "官方公告：4.0维护 04:00–11:00")})
+    e_m = _engine(n_m, state_dir=sd_m, source=_NoSource(), _boot_time=lambda nw: t22(8, 45), _started_at=t22(9, 53), _script_running=lambda k: False)
+    e_m.cfg.automas_dir, e_m.cfg.partial_grace, e_m.cfg.partial_window = None, 75, 240
+    _write_ledger(e_m.state, t22(9, 0), [("MAA", t22(9, 0, 56), t22(9, 21, 24)), ("MaaEnd", t22(9, 22, 51), t22(9, 43, 13))])
+    en_m = e_m.state.read_ledger(d22)
+    q_m = {"name": "早班", "due": t22(9, 0), "kinds": ["MAA", "MaaEnd", "OK-WW"]}
+    try:
+        _plan.recent_due_queues = lambda a, n, window_minutes=120: [q_m]
+        miss_maint = _sd._missing_kinds(e_m, q_m, en_m)
+        unf_maint = e_m._unfinished_queues(t22(9, 54), en_m)
+        e_m._check_partial_queues(t22(10, 15, 1), d22, en_m)
+        sent_maint = len(n_m.sent)
+        # Whole-queue missed check when only script in queue is in maintenance
+        sd_m2, n_m2 = tmpdir(), _Notes()
+        _gu.save_windows(sd_m2, {"鸣潮": (t22(4, 0), t22(11, 0), "维护")})
+        e_m2 = _engine(n_m2, state_dir=sd_m2, source=_NoSource(), _boot_time=lambda nw: t22(8, 45), _started_at=t22(8, 45), _scripts_running=lambda: False)
+        osched = _plan.schedule
+        try:
+            _plan.schedule = lambda _a: [{"name": "鸣潮班", "times": ["09:00"], "kinds": ["OK-WW"]}]
+            e_m2._check_missed_runs(t22(9, 30))
+            sent_whole_maint = len(n_m2.sent)
+        finally:
+            _plan.schedule = osched
+        # Negative control: without maintenance window, OK-WW missing STILL blocks & alarms
+        sd_nm, n_nm = tmpdir(), _Notes()
+        e_nm = _engine(n_nm, state_dir=sd_nm, source=_NoSource(), _boot_time=lambda nw: t22(8, 45), _started_at=t22(9, 53), _script_running=lambda k: False)
+        e_nm.cfg.automas_dir, e_nm.cfg.partial_grace, e_nm.cfg.partial_window = None, 75, 240
+        _write_ledger(e_nm.state, t22(9, 0), [("MAA", t22(9, 0, 56), t22(9, 21, 24)), ("MaaEnd", t22(9, 22, 51), t22(9, 43, 13))])
+        en_nm = e_nm.state.read_ledger(d22)
+        miss_nomaint = _sd._missing_kinds(e_nm, q_m, en_nm)
+        e_nm._check_partial_queues(t22(10, 15, 1), d22, en_nm)
+        sent_nomaint = len(n_nm.sent)
+    finally:
+        _plan.recent_due_queues = odue
+    check("#284 maintenance-window script excused in _missing_kinds / partial / missed",
+          (miss_maint, unf_maint, sent_maint, sent_whole_maint, miss_nomaint, sent_nomaint),
+          ([], [], 0, 0, ["OK-WW"], 1))
+
 
 def _part_dispatch_guard():
     """dispatch_guard.py: idle exit, OK-WW cmdline, live_tasks/stop_all/_wait_gone, test debug, note timing, status details."""

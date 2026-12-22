@@ -729,14 +729,27 @@ def windows(state_dir: Path) -> dict[str, tuple[datetime, datetime, str]]:
 
 def in_maintenance(state_dir: Path, script: str, at: datetime) -> str:
     """Whether `at` falls in this script's saved maintenance window, from 30 minutes
-    before it to 45 minutes after it. Returns the evidence sentence, or ''."""
+    before it to 45 minutes after it. Returns the evidence sentence, or ''.
+
+    状态库损坏或无 state_dir 时 fail-closed 返回 ''：不把缺失脚本误当成已豁免，也不中断关机/超时巡查。
+    """
+    if not state_dir:
+        return ""
+    from ark_relay.core.statestore import StateCorruptError  # noqa: PLC0415
     from ark_relay.features import maintenance  # noqa: PLC0415
     game = next((g for g, s in maintenance.SCRIPT_OF.items() if s == script), "")
-    w = windows(state_dir).get(game)
+    if not game:
+        return ""
+    try:
+        w = windows(state_dir).get(game)
+    except StateCorruptError as exc:
+        log.error("查询维护窗口时状态库损坏（%s），保守按未在维护窗处理", exc)
+        return ""
     if not w:
         return ""
     start, end, why = w
-    if start - timedelta(minutes=30) <= at.astimezone(start.tzinfo) <= end + timedelta(minutes=45):
+    at_tz = at if at.tzinfo else at.replace(tzinfo=SERVER_TZ)
+    if start - timedelta(minutes=30) <= at_tz.astimezone(start.tzinfo) <= end + timedelta(minutes=45):
         return why
     return ""
 

@@ -1346,6 +1346,11 @@ def _check_missed_runs(eng, now: datetime | None = None,
             if stagegate.settled_alone(eng.cfg.state_dir, q["name"], due):
                 _settle(eng, day, key)
                 continue
+            # 整条队列在排期时刻全在官方维护窗内（由 gameupdate 登记开服后补跑），不算漏跑（#284）。
+            from ark_relay.features import gameupdate  # noqa: PLC0415
+            if q.get("kinds") and all(gameupdate.in_maintenance(eng.cfg.state_dir, k, due) for k in q["kinds"]):
+                _settle(eng, day, key)
+                continue
             # Skipped today on purpose (phone switch / order-now skip_today): its restore after
             # the slot re-enables the queue, and this check must not read that as a missed run.
             if _sat_out(eng, day, q["name"]):
@@ -1426,6 +1431,11 @@ def _check_partial_queues(eng, now: datetime, day: str,
                 continue
             # Pulled from this run by the stage gate (and put back afterwards).
             if kind == "MAA" and stagegate.excused(eng.cfg.state_dir, q["name"], due):
+                continue
+            # 排期时刻落在该游戏官方维护窗内（boot_check 跳过，开服后由 gameupdate 补跑）；
+            # 即使中继中途重启把星期改回队列配置，也不得误报「没有运行」（#284）。
+            from ark_relay.features import gameupdate  # noqa: PLC0415
+            if gameupdate.in_maintenance(eng.cfg.state_dir, kind, due):
                 continue
             # Still running or waiting its turn: its record has not landed yet. Only
             # that script holds this back - another script running elsewhere in the

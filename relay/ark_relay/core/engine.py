@@ -850,12 +850,27 @@ class Engine:
         # the re-run (needs_rerun) would read the failure the make-up is for
         # (e.g. a never-started MAA, maa_unreachable) and dispatch the same
         # script a second time; the make-up's record decides instead.
-        has_shift_activity = bool(self.state.read_ledger(day)) or bool(gameupdate.skips(self.state.dir))
+        # 同时检查即将开跑的班次（避免 08:48 抢在 09:00 早班前起等开服线程把后续补跑堵住）
+        # 以及 makeup.waiting（让其他游戏的非维护补跑优先跑完，不被长维护等待堵死，#284）。
+        has_shift_activity = (
+            bool(self.state.read_ledger(day))
+            or bool(gameupdate.skips(self.state.dir))
+            or bool(gameupdate.windows(self.state.dir))
+        )
+        soon = [
+            q for q in plan.recent_due_queues(
+                self.cfg.automas_dir,
+                now + timedelta(minutes=shutdown.SHIFT_AHEAD_MIN),
+                window_minutes=shutdown.SHIFT_AHEAD_MIN,
+            )
+            if q["due"] > now and shutdown._missing_kinds(self, q, [])
+        ]
         why = (
             "调试模式开着" if modes.debug_active(self.cfg.state_dir, now=now)
             else "快到断电时刻" if hardlock.before_power_cut(now)
             else "有脚本在跑" if self._scripts_running()
-            else f"补跑还没跑完：{'、'.join(inflight)}" if (inflight := makeup_marker.in_flight(self.cfg.state_dir, now))
+            else f"排期 {min(q['due'] for q in soon):%H:%M} 那趟还没开始" if soon
+            else f"补跑还没跑完：{'、'.join(waiting_mu)}" if (waiting_mu := makeup_marker.waiting(self, now))
             else "今天还没有任何运行记录" if not has_shift_activity
             else f"队列没跑完：{'；'.join(unfinished)}" if (unfinished := self._unfinished_queues(now, self._recent_entries(now)))
             else ""

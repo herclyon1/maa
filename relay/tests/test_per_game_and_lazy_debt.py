@@ -269,6 +269,33 @@ def _part_modes_missed_selfupdate_and_pending():
             eng_u._gu_thread.join(timeout=3)
     check("队列后更新按游戏粒度计数不跨游戏封杀", ran_gu, [["终末地"], ["明日方舟"]])
 
+    # 4b. #284: _maybe_deferred_update 在班次未开跑前或非维护补跑待跑时不抢跑堵死补跑
+    sd_w = tmpdir()
+    eng_w = engmod.Engine(Config(state_dir=sd_w), source=types.SimpleNamespace(fetch=lambda s: []), state=State(sd_w), notifier=_Notes())
+    eng_w._scripts_running = lambda: False
+    eng_w._unfinished_queues = lambda n, e: []
+    eng_w.state.read_ledger = lambda d: [{"script": "MAA"}]
+    ran_w: list[str] = []
+    t_now = datetime(2026, 12, 22, 8, 48, tzinfo=SERVER_TZ)
+    with mock.patch.object(gameupdate, "pending", lambda _s: {"鸣潮": "维护"}), \
+         mock.patch.object(gameupdate, "skips", lambda _s: [{"script": "OK-WW"}]), \
+         mock.patch.object(gameupdate, "run_deferred", lambda *a, **k: (ran_w.append("ran"), ([], [], []))[1]), \
+         mock.patch.object(modes, "debug_active", lambda _s, now=None: False), \
+         mock.patch.object(engmod, "datetime", types.SimpleNamespace(now=lambda tz=None: t_now)), \
+         mock.patch.object(engmod.plan, "recent_due_queues", lambda *a, **k: [{"name": "早班", "due": datetime(2026, 12, 22, 9, 0, tzinfo=SERVER_TZ), "kinds": ["MAA", "MaaEnd"]}]):
+        eng_w._maybe_deferred_update()
+        why_soon = eng_w._gu_wait_note
+    with mock.patch.object(gameupdate, "pending", lambda _s: {"鸣潮": "维护"}), \
+         mock.patch.object(gameupdate, "skips", lambda _s: []), \
+         mock.patch.object(gameupdate, "run_deferred", lambda *a, **k: (ran_w.append("ran"), ([], [], []))[1]), \
+         mock.patch.object(modes, "debug_active", lambda _s, now=None: False), \
+         mock.patch.object(engmod.plan, "recent_due_queues", lambda *a, **k: []), \
+         mock.patch("ark_relay.features.makeup.waiting", lambda _e, _n: ["MaaEnd"]):
+        eng_w._maybe_deferred_update()
+        why_mu = eng_w._gu_wait_note
+    check("#284 队列后更新等排期开跑与非维护补跑完成后再起",
+          (ran_w, "还没开始" in why_soon, "MaaEnd" in why_mu), ([], True, True))
+
     # 5. echofarm 动态读取周本数量上限（OK-WW 升级到 10 个周本不硬拒绝）
     ok_root = tmpdir()
     src_dir = ok_root / "data" / "apps" / "ok-ww" / "working" / "src" / "task"
