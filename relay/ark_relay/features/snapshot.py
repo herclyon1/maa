@@ -245,12 +245,20 @@ def _okww(out: dict) -> None:
             log.warning("鸣潮母本读不了", exc_info=True)
             continue
         if f == "DailyTask.json" and isinstance(doc, dict):
+            from ark_relay.core.config import boss_material_target, no_tacet_farm  # noqa: PLC0415
+            override_note = {}
+            if str(doc.get("Which to Farm") or "") == "Tacet Suppression":
+                if bm := boss_material_target():
+                    override_note["当前体力接管"] = f"强敌·{bm['target']}{bm['row']}（无音区不刷）"
+                elif no_tacet_farm():
+                    override_note["当前体力接管"] = "无音区刷取已关闭（老无音区不刷）"
             doc = {
                 **doc,
                 **_okww_readable_fields(
                     doc.get("Which Tacet Suppression to Farm"),
                     doc.get("Which Forgery Challenge to Farm"),
                 ),
+                **override_note,
             }
         ok[f[:-5]] = doc
     out["OK-WW(母本·生效的)"] = ok
@@ -540,6 +548,11 @@ def _okww_farm_detail(cls_name: str, default_place: str) -> str:
                 sub = f"{lbl}·{rew}" if (lbl and rew) else (lbl or rew)
                 return f"凝素领域（{sub}）" if sub else default_place
         if cls_name == "TacetTask":
+            from ark_relay.core.config import boss_material_target, no_tacet_farm  # noqa: PLC0415
+            if bm := boss_material_target():
+                return f"强敌·{bm['target']}{bm['row']}"
+            if no_tacet_farm():
+                return "无音区已关（不刷）"
             idx = doc.get("Which Tacet Suppression to Farm")
             if isinstance(idx, int) and not isinstance(idx, bool):
                 lbl = wuwa_tacet.label(idx).removeprefix("无音区·").strip()
@@ -628,12 +641,18 @@ def _okww_planned_steps() -> list[tuple[str, str]]:
         if has_weekly_boss:
             out.append(("周本", f"战歌重奏第 {wb_idx} 个" if wb_idx else "战歌重奏"))
         which = str(doc.get("Which to Farm") or "")
+        from ark_relay.core.config import boss_material_target, no_tacet_farm  # noqa: PLC0415
         farm_map = {
             "Forgery Challenge": ("刷体力", "凝素领域"),
             "Tacet Suppression": ("刷体力", "无音区"),
             "Simulation Challenge": ("刷体力", "模拟领域"),
         }
-        if which in farm_map:
+        if which == "Tacet Suppression":
+            if bm := boss_material_target():
+                out.append(("刷体力", f"强敌·{bm['target']}{bm['row']}"))
+            elif not no_tacet_farm():
+                out.append(("刷体力", "无音区"))
+        elif which in farm_map:
             out.append(farm_map[which])
         extras = doc.get("Additional Tasks to Run After Daily Task") or doc.get("Additional Tasks") or []
         if not isinstance(extras, list):

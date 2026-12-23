@@ -591,6 +591,8 @@ PYTHON_HOSTS: tuple[str, ...] = ("pythonw.exe", "python.exe")
 # it is there. It is set by hand (weekly boss tests) and must be deleted afterwards;
 # while it exists, tomorrow's plan says stamina is not farmed (plan._okww_farm_bit).
 NO_STAMINA_FARM_FLAG = programdata_path("ark-relay", "state", "no-stamina-farm.flag")
+NO_TACET_FARM_FLAG = programdata_path("ark-relay", "state", "no-tacet-farm.flag")
+BOSS_MATERIAL_FILE = programdata_path("ark-okww-boss-material.json")
 
 
 # OK-WW's install root when ARK_OKWW_DIR is not set: where it is on the machine.
@@ -608,3 +610,25 @@ def okww_root() -> Path:
 def no_stamina_farm() -> bool:
     """Is the hand-set "do not spend any stamina" flag in place?"""
     return Path(NO_STAMINA_FARM_FLAG).exists()
+
+
+def no_tacet_farm() -> bool:
+    """Is the hand-set "do not farm old Tacet Suppression" flag in place?"""
+    return Path(NO_TACET_FARM_FLAG).exists()
+
+
+def boss_material_target() -> "dict[str, str] | None":
+    """Active OK-WW cultivation-target boss material override, or None."""
+    p = Path(BOSS_MATERIAL_FILE)
+    if not p.is_file():
+        return None
+    try:
+        got = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(got, dict) or not str(got.get("target") or "").strip():
+        return None
+    return {
+        "target": str(got["target"]).strip(),
+        "row": str(got.get("row") or "共鸣者突破材料").strip(),
+    }

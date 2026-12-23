@@ -2485,14 +2485,20 @@ def _part_farm_hook_and_boss_material():
     disabled = _daily(120); disabled.run()
     os.remove(no_farm)
     boss_path = Path(no_farm).with_suffix(".boss"); boss_path.touch()
-    old_boss = ns["BOSS_MATERIAL_FILE"], ns["_boss_material"]
+    no_tacet_path = Path(no_farm).with_suffix(".notacet"); no_tacet_path.touch()
+    old_boss = ns["BOSS_MATERIAL_FILE"], ns["_boss_material"], ns["NO_TACET_FLAG"]
     try:
         ns["BOSS_MATERIAL_FILE"], ns["_boss_material"] = str(boss_path), lambda t: 60
         boss = _daily(120); boss.run()
+        ns["BOSS_MATERIAL_FILE"] = str(boss_path) + ".gone"
+        ns["NO_TACET_FLAG"] = str(no_tacet_path)
+        tacet_off = _daily(120); tacet_off.run()
     finally:
-        ns["BOSS_MATERIAL_FILE"], ns["_boss_material"] = old_boss
-    check("TacetTask returns spent only for actual tacet runs", (d.claim_tacet, disabled.claim_tacet, boss.claim_tacet),
-          (True, False, False))
+        ns["BOSS_MATERIAL_FILE"], ns["_boss_material"], ns["NO_TACET_FLAG"] = old_boss
+    check("TacetTask returns spent only for actual tacet runs & no-tacet flag blocks old tacet",
+          (d.claim_tacet, disabled.claim_tacet, boss.claim_tacet, tacet_off.claim_tacet,
+           any("无音区刷取已关闭" in m for m in tacet_off.farms[TacetTask].logs)),
+          (True, False, False, False, True))
 
     # 周本优先铁律：本周周本未结清时必先打周本再刷日常体力，末尾不重复；周本未完成（失败或跳过）严禁刷日常体力与补刷体力
     def _daily_weekly(used=0, points=0, weekly_mode="ok"):

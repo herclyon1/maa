@@ -279,10 +279,15 @@ def _okww_farm_bit(daily: dict, zh: dict[str, str]) -> str:
     from ark_relay.features import outcome as collector_okww  # noqa: PLC0415 - reuse of the forgery name table, kept in one place
     # The hand-set "no stamina farm" flag wins over every configured value: the
     # patched OK-WW skips stamina entirely while it is there.
-    from ark_relay.core.config import no_stamina_farm  # noqa: PLC0415
+    from ark_relay.core.config import boss_material_target, no_stamina_farm, no_tacet_farm  # noqa: PLC0415
     if no_stamina_farm():
         return "⚠️ 今天不刷体力：「不刷体力」的开关开着，波片会一直涨到上限。关掉这个开关才恢复"
     which = daily.get("Which to Farm") or ""
+    if which == "Tacet Suppression":
+        if bm := boss_material_target():
+            return f"体力刷 强敌·{bm['target']}{bm['row']}（刷满即停，无音区已关）"
+        if no_tacet_farm():
+            return "⚠️ 无音区刷取已关闭：老无音区不刷，波片先留着等定新目标"
     # Forgery and tacet names come from the shared tables (wuwa_forgery /
     # wuwa_tacet), always 1-based like the in-game F2 list.
     from ark_relay.core.wuwa_tables import wuwa_forgery, wuwa_tacet  # noqa: PLC0415 - avoids an import cycle

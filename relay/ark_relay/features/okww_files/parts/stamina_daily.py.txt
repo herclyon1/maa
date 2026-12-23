@@ -1,5 +1,6 @@
 # -- 体力读数、日常活跃度 5 档核对、战令重试与核心钩子安装 ---------------------------
 NO_STAMINA_FLAG = r"C:\ProgramData\ark-relay\state\no-stamina-farm.flag"
+NO_TACET_FLAG = r"C:\ProgramData\ark-relay\state\no-tacet-farm.flag"
 _MAX_FARM_RETRIES = 3
 
 # 体力顶栏识别区（与上游 BaseWWTask.get_stamina 同框），把拆碎的「数/数」拼回且读不到时返 -1 而非 0。
@@ -836,6 +837,9 @@ def _install_hooks():
                         raise
                     except Exception as em:  # noqa: BLE001
                         self.log_info(f"{BOSS_LINE}出错后回主界面失败（{em!r}）")
+                return skipped
+            if cls is TacetTask and os.path.exists(NO_TACET_FLAG):
+                self.log_info("无音区刷取已关闭（标记文件在），这一趟不刷老无音区，保留波片")
                 return skipped
             return original(self, *a, **kw)
 

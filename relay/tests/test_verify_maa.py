@@ -1184,13 +1184,18 @@ def _part_monthcard_gates_and_misc():
            (True, "2026-09-26T02:30:00.123+08:00", True, "2026-09-28", True, "2026-10-28", "2026-11-27", True, "2026-10-24", True),
            (None, None, "💳 月卡快到期", "鸣潮月卡还剩 1 天，最后一次领取是 9月27日，记得续费。\n明日方舟月卡还剩 5 天，最后一次领取是 10月1日，记得续费。", "info", True, None, True, None, {}, False, "{坏", 3, True)))
 
-    # 2. NO_STAMINA_FARM_FLAG & revival gates
+    # 2. NO_STAMINA_FARM_FLAG, NO_TACET_FARM_FLAG, BOSS_MATERIAL_FILE & revival gates
     snf, fnf = tmpdir(), tmpdir() / "no-stamina-farm.flag"; os.environ["ARK_STATE_DIR"] = str(snf)
+    ntf, bmf = tmpdir() / "no-tacet-farm.flag", tmpdir() / "ark-okww-boss-material.json"
     bit = lambda: plan._okww_farm_bit({"Which to Farm": "Simulation Domain"}, {"Simulation Domain": "模拟领域"})
-    with _swap(config, NO_STAMINA_FARM_FLAG=str(fnf)):
+    tbit = lambda: plan._okww_farm_bit({"Which to Farm": "Tacet Suppression", "Which Tacet Suppression to Farm": 1}, {})
+    with _swap(config, NO_STAMINA_FARM_FLAG=str(fnf), NO_TACET_FARM_FLAG=str(ntf), BOSS_MATERIAL_FILE=str(bmf)):
         l0 = bit(); fnf.touch(); l1, onv = bit(), config.no_stamina_farm(); fnf.unlink()
         (snf / "no-stamina-farm.flag").touch(); ign = config.no_stamina_farm(); (snf / "no-stamina-farm.flag").unlink()
-        nf_res = ((l0.startswith("体力刷"), "不刷体力" in l0), (onv, l1.startswith("体力刷"), all(w in l1 for w in ("今天不刷体力", "上限", "关掉这个开关才恢复"))), (config.no_stamina_farm(), bit().startswith("体力刷"), ign))
+        ntf.touch(); lt_off = tbit()
+        bmf.write_text('{"target": "安娜", "row": "共鸣者突破材料"}', encoding="utf-8"); lt_boss = tbit()
+        bmf.unlink(); ntf.unlink()
+        nf_res = ((l0.startswith("体力刷"), "不刷体力" in l0), (onv, l1.startswith("体力刷"), all(w in l1 for w in ("今天不刷体力", "上限", "关掉这个开关才恢复"))), (config.no_stamina_farm(), bit().startswith("体力刷"), ign), ("无音区刷取已关闭" in lt_off, "强敌·安娜共鸣者突破材料" in lt_boss and "无音区已关" in lt_boss))
     nso = {}; exec(compile(okww_overlay.source_text(), "ark_overrides.py", "exec"), nso)
     psn = lambda nms: (lambda: (winproc.ProcState.ALIVE if nms else winproc.ProcState.GONE, [winproc.ProcInfo(i + 1, nm, "", (), 1.0) for i, nm in enumerate(nms)]))
     unk = lambda: (winproc.ProcState.UNKNOWN, [])
@@ -1199,9 +1204,9 @@ def _part_monthcard_gates_and_misc():
                     (unk, automas_keeper._installer_running), (unk, automas_keeper._automas_shell_running),
                     (psn(["AUTO-MAS.exe"]), automas_keeper._automas_shell_running), (psn(["explorer.exe"]), automas_keeper._automas_shell_running)):
         with _swap(winproc, snapshot=sfn): rg.append(fn())
-    check("no-stamina-farm & revival gates",
-          (nf_res, (re.findall(r'^NO_STAMINA_FLAG = r"([^"]+)"', okww_overlay.source_text(), re.M), nso.get("NO_STAMINA_FLAG")), rg, automas_keeper.SHELL_GRACE_SECONDS >= 600),
-          (((True, False), (True, False, True), (False, True, False)), ([config.NO_STAMINA_FARM_FLAG], config.NO_STAMINA_FARM_FLAG), [True, False, None, True, True, False], True))
+    check("no-stamina-farm, no-tacet-farm & revival gates",
+          (nf_res, (re.findall(r'^NO_STAMINA_FLAG = r"([^"]+)"', okww_overlay.source_text(), re.M), nso.get("NO_STAMINA_FLAG"), nso.get("NO_TACET_FLAG")), rg, automas_keeper.SHELL_GRACE_SECONDS >= 600),
+          (((True, False), (True, False, True), (False, True, False), (True, True)), ([config.NO_STAMINA_FARM_FLAG], config.NO_STAMINA_FARM_FLAG, config.NO_TACET_FARM_FLAG), [True, False, None, True, True, False], True))
 
     # 3. Kuro errors, healthcheck annihilation, setup-tasks.ps1
     ERR, NOW = {"code": 1511, "msg": "系统繁忙", "data": None}, datetime(2026, 10, 13, 12, 0)
