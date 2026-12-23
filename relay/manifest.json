@@ -1,8 +1,8 @@
 {
- "version": 20261223033926,
- "ref": "relay-20261223033926",
+ "version": 20261223035225,
+ "ref": "relay-20261223035225",
  "files": {
-  "RELEASE-NOTES.md": "1161a893b505d3647b08a894f5f3da526a031f18",
+  "RELEASE-NOTES.md": "5ff4e1c81dd5fa3e0ab50fa9aa01a019d8f7aa7e",
   "app_main.py": "444419f2931ce5849747ba0a9bc67b95add79680",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -90,13 +90,13 @@
   "ark_relay/features/task_shots.py": "6ac8fc14d4414b0b755893c014831a0a93bb78c1",
   "ark_relay/features/trigger.py": "546a4ca8a2c057a82450ea0adce93bb1f7cffc07",
   "ark_relay/features/weeklyboss.py": "08d0aa6217e925992d356bf2ad4909373978301f",
-  "ark_relay/features/wuwa.py": "10fae1b21930f1b551dce411a887e0d66038d8a7",
+  "ark_relay/features/wuwa.py": "0f30e644a0ede334b930583f27bf6579573a305c",
   "boot_stages.py": "355dcae5d445e16d8c87a3dfcc050b27aefe8a2b",
   "pkg_layout.py": "51177f4864bca314cf4e3065ff92c4c9d8b02da7",
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "f6e92827adbaf3154a7fbeeb764339398f75bd238f443c2f16cf5694a7684ad8",
+  "RELEASE-NOTES.md": "edb8fa6e54a36804e67b8a3f43710b9c6be1c29e41d8872904197ab3b1b379c9",
   "app_main.py": "537e453dc92c297b40de6892f02d187bc005fb3ad7fa775d2b62ea7af373be40",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -184,7 +184,7 @@
   "ark_relay/features/task_shots.py": "af565ecfe4427ac6f8a0898355c20b4ff257fb39d408b329cc22ea86063bde73",
   "ark_relay/features/trigger.py": "1048c11e402067db8f63ab0b46c29dcf957afd222a7c9fc52256fe30a7eb20b8",
   "ark_relay/features/weeklyboss.py": "b80d6a5b82c777cc088a9aaab99d5cf6c31b359291d17de0116c491e79ab3036",
-  "ark_relay/features/wuwa.py": "33c09d53270ac1081f06a17a40557392723be4bed82c77e90baf503b0bdfe4c5",
+  "ark_relay/features/wuwa.py": "53bedd53e4186de48ba69397e34e3f669befa2054049ae34075ededf0bf486ba",
   "boot_stages.py": "3d33135bbb460c4958dbd411fac10551bec9c1ffd46993fac22ea6df382bfead",
   "pkg_layout.py": "8fd5cc7e13050fad99700573e42c85c986915c708ee841e7f62a43b4cfdaacd4",
   "run.py": "bf247ffd725365af6c76b061da886fdf06b1856d627a030b8672a2b722f685b6"
