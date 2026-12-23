@@ -62,13 +62,21 @@ DEFAULT_ACTIVITY_SPAN_DAYS = 14
 
 _REUSABLE_STAGE_KEYS = frozenset({"ssreopen", "reopen", "rerun", "sidestoryreopen"})
 _EXCLUDE_TITLE_HINTS = (
-    "创作征集", "征集活动", "周边", "音乐会", "音律联觉",
+    "创作征集", "征集活动", "网页活动", "周边", "音乐会", "音律联觉",
     "漫展", "线下", "前瞻特别节目", "特别节目", "直播", "问卷", "壁纸", "表情包",
 )
 _ACTIVITY_TITLE_HINTS = (
     "[活动预告]", "sidestory", "故事集", "限时活动", "主题活动", "主题曲",
     "危机合约", "生息演算", "集成战略", "保全派驻", "矢量突破",
     "引航者试炼", "联锁竞赛", "多维合作", "感谢庆典", "嘉年华", "特别活动",
+)
+# 只有真正开放可打关卡或作战玩法的活动才推「请留意调整刷图关卡与理智安排」；
+# 纯签到（如跨年纪念签到、恒远津梁签到）、视频播放量里程碑与邮件赠礼（如玲珑心愿、小马宝莉、轻松小熊）
+# 虽也挂着 [活动预告] 或「限时活动」，但第一节既无关卡也无作战玩法（注意奖励名含「作战记录」不代表有作战），不发刷图提醒。
+_GAMEPLAY_SECTION_RE = re.compile(
+    r"关卡|通关\s*主线|sidestory|故事集|主题曲|危机合约|生息演算|集成战略|保全派驻|"
+    r"矢量突破|引航者试炼|联锁竞赛|多维合作|卫戍协议|促融共竞|纷争演绎|尖灭测试",
+    re.I,
 )
 
 _QUOTE_NAME = re.compile(r"「([^」]+)」")
@@ -259,6 +267,11 @@ def _span_parts(m: re.Match[str], posted: datetime) -> tuple[datetime, datetime,
     return start, end, note or ""
 
 
+def has_gameplay_stages(title: str, sec1: str) -> bool:
+    """公告第一节是否确实包含可打关卡或作战玩法（排除纯签到、播放量解锁、邮件赠礼、时装礼包）。"""
+    return bool(_GAMEPLAY_SECTION_RE.search(f"{title or ''}\n{sec1 or ''}"))
+
+
 def parse_activity_bulletin(cid: str, title: str, body_html_or_text: str,
                             posted: datetime) -> AkActivity | None:
     """Parse one official Arknights activity bulletin into an AkActivity, or None."""
@@ -269,6 +282,8 @@ def parse_activity_bulletin(cid: str, title: str, body_html_or_text: str,
     text = "\n".join(line.strip() for line in txt.splitlines() if line.strip())
     sub = text[m1.start():] if (m1 := _SECTION_ONE.search(text)) else text
     sec1 = sub[:m2.start()] if (m2 := _SECTION_TWO.search(sub)) else sub
+    if not has_gameplay_stages(title, sec1):
+        return None
     # Prefer the activity stage window (e.g. 11-22 04:00 ~ 12-02 03:59) when published.
     anchor = _STAGE_TIME_ANCHOR.search(sec1)
     span_match = (_TIME_SPAN.search(sec1[anchor.start():]) if anchor else None) or _TIME_SPAN.search(sec1) or _TIME_SPAN.search(text)

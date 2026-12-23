@@ -1502,6 +1502,122 @@ def _part_sidestory_early_stage_autonav_and_expiry_1203():
           (True, "1-7", 0))
 
 
+def _part_r14_rejects_non_gameplay_bulletins_1223():
+    """Real 2026 official non-stage bulletins (PV milestone, cumulative sign-in, mail gift, web H5)
+    must never trigger R-14 farming reminders, even when rewards mention '作战记录' or '理智';
+    real stage/combat bulletins continue to parse cleanly.
+    """
+    from ark_relay.core.config import SERVER_TZ
+    from ark_relay.features import ak_activity
+
+    posted = datetime(2026, 12, 23, 20, 0, tzinfo=SERVER_TZ)
+
+    # 1. Exact 12-23 false-positive culprit: cid=0782 「玲珑心愿」纪念活动 (PV milestone + mail gift + skin in sec 2)
+    linglong_html = (
+        "<p><strong>一、「玲珑心愿」纪念活动开启</strong></p>"
+        "<p>活动时间：2026年12月23日 20:30 - 2027年01月02日 03:59</p>"
+        "<p>活动说明：活动期间，全平台PV累计播放量达到50万解锁特辑/吉时溶月、兔兔礼品盒、高级作战记录*20；"
+        "达到200万解锁可交互家具【兔兔投影灯】、龙门币*50000、高级作战记录*30。</p>"
+        "<p><strong>二、【忒斯特收藏】系列，新装限时上架</strong></p>"
+        "<p>活动时间：12月23日 20:30 - 01月06日 03:59</p>"
+    )
+    check("cid=0782 玲珑心愿（PV播放量+含道具名作战记录）不误判为刷图活动",
+          ak_activity.parse_activity_bulletin("0782", "[活动预告]「玲珑心愿」纪念活动即将开启", linglong_html, posted),
+          None)
+
+    # 2. Upcoming 12-30 cumulative sign-in: cid=7359 跨年纪念限时活动
+    newyear_signin_html = (
+        "<p><strong>一、跨年纪念限时签到活动开启</strong></p>"
+        "<p>活动时间：12月30日 04:00 - 2027年01月09日 03:59</p>"
+        "<p>活动说明：活动期间内，玩家累计活动签到7日可获得应急理智浓缩液、跨年纪念头像、合成玉等活动奖励。</p>"
+        "<p><strong>二、跨年纪念限时礼包上架</strong></p>"
+        "<p>售卖时间：12月30日 04:00 - 2027年01月09日 03:59</p>"
+    )
+    check("cid=7359 跨年纪念累计签到（含应急理智浓缩液）不误判为刷图活动",
+          ak_activity.parse_activity_bulletin("7359", "[活动预告]跨年纪念限时活动即将开启", newyear_signin_html, posted),
+          None)
+
+    # 3. Collab sign-in / PV milestone / web H5 events
+    non_stage_samples = [
+        ("1454", "【明日方舟×国家图书馆】「恒远津梁」限时活动即将开启",
+         "<p>一、「恒远津梁」限时登录活动开启</p><p>活动时间：04月23日 16:00 - 05月07日 03:59</p>"
+         "<p>活动期间累计签到3日可获得联动限定家具与高级作战记录。</p>"),
+        ("7363", "【明日方舟×小马宝莉】魔法与友谊合作活动即将开启",
+         "<p>一、魔法与友谊纪念活动开启</p><p>活动时间：08月15日 16:00 - 08月29日 03:59</p>"
+         "<p>全平台合作PV播放量达标即可通过邮件领取合作头像与养成素材。</p>"),
+        ("3025", "《星愿入笺》网页活动开启",
+         "<p>活动时间：12月20日 12:00 - 12月31日 23:59</p><p>参与网页活动即可领取奖励，关卡体验请见活动页。</p>"),
+    ]
+    for cid, title, html_body in non_stage_samples:
+        check(f"非刷图活动 cid={cid} 被干净过滤",
+              ak_activity.parse_activity_bulletin(cid, title, html_body, posted),
+              None)
+    check("网页活动标题直接由 is_activity_news_title 排除",
+          ak_activity.is_activity_news_title("《星愿入笺》网页活动开启"),
+          False)
+
+    # 4. Real playable stage / mainline bulletins must still parse accurately
+    vignette_html = (
+        "<p><strong>一、「逐影集趣」限时活动开启</strong></p>"
+        "<p>关卡开放时间：09月10日 16:00 - 09月17日 03:59</p>"
+        "<p>解锁条件：通关主线 1-10</p>"
+        "<p>活动说明：活动期间将开放「逐影集趣」活动关卡，玩家可通过活动关卡作战收集活动道具。</p>"
+    )
+    act_vig = ak_activity.parse_activity_bulletin(
+        "2819", "[活动预告]「逐影集趣」限时活动即将开启", vignette_html,
+        datetime(2026, 9, 5, 16, 0, tzinfo=SERVER_TZ),
+    )
+    check("真关卡活动 cid=2819 逐影集趣正常解析",
+          (act_vig is not None, getattr(act_vig, "name", ""), getattr(act_vig, "start", None), getattr(act_vig, "end", None)),
+          (True, "逐影集趣", datetime(2026, 9, 10, 16, 0, tzinfo=SERVER_TZ), datetime(2026, 9, 17, 3, 59, tzinfo=SERVER_TZ)))
+
+    mainline_html = (
+        "<p><strong>一、全新主题曲【相变临界】开放</strong></p>"
+        "<p>开放时间：05月01日 16:00 - 05月15日 03:59</p>"
+        "<p>解锁条件：通关 主线3-8</p>"
+    )
+    act_ep = ak_activity.parse_activity_bulletin(
+        "3046", "[活动预告]《明日方舟》七周年庆典即将开启", mainline_html,
+        datetime(2026, 4, 26, 20, 0, tzinfo=SERVER_TZ),
+    )
+    check("真主题曲庆典 cid=3046 相变临界正常解析",
+          (act_ep is not None, getattr(act_ep, "kind", "")),
+          (True, "主题活动"))
+
+    # 5. End-to-end step() with cid=0782 & cid=7359 on page 1 emits 0 group notices and 0 friend events
+    tmp = tmpdir("r14-nonstage-step-")
+    notifier = _FakeNotifier()
+    eng = _make_engine(tmp, notifier)
+    delivered: list[dict] = []
+
+    def fake_get(url: str) -> str:
+        if "category=ACTIVITY" in url:
+            return json.dumps({
+                "code": 0,
+                "data": {
+                    "end": True,
+                    "list": [
+                        {"cid": "0782", "displayTime": int(posted.timestamp()),
+                         "title": "[活动预告]「玲珑心愿」纪念活动即将开启"},
+                        {"cid": "7359", "displayTime": int(posted.timestamp()),
+                         "title": "[活动预告]跨年纪念限时活动即将开启"},
+                    ],
+                },
+            }, ensure_ascii=False)
+        body_html = linglong_html if "/bulletin/0782" in url else newyear_signin_html
+        return json.dumps({"code": 0, "data": {"cid": "0782" if "0782" in url else "7359", "data": body_html}},
+                          ensure_ascii=False)
+
+    got = ak_activity.step(
+        eng, now=datetime(2026, 12, 23, 20, 57, tzinfo=SERVER_TZ),
+        get=fake_get, force_news=True,
+        friend_post=lambda ev: (delivered.append(ev) or ("ok", "")), friend_sync=True,
+    )
+    check("step() 对纯播放量纪念与纯签到活动零推群、零推好友",
+          (got, notifier.group_msgs, delivered),
+          ([], [], []))
+
+
 if __name__ == "__main__":
     raise SystemExit(run_parts([
         _part_r14_replay_snow_mountain,
@@ -1514,4 +1630,5 @@ if __name__ == "__main__":
         _part_multipool_ef_ww_1201,
         _part_expired_stage_fallback_and_restore_1203,
         _part_sidestory_early_stage_autonav_and_expiry_1203,
+        _part_r14_rejects_non_gameplay_bulletins_1223,
     ]))
