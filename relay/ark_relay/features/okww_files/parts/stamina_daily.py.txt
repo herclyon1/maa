@@ -830,7 +830,8 @@ def _install_hooks():
                 except TaskDisabledException:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    self.log_error(f"{BOSS_LINE}出错，剩下的体力不刷（无音区关着）: {exc}", exception=exc)
+                    err_txt = str(exc).strip() or type(exc).__name__
+                    self.log_error(f"{BOSS_LINE}出错，剩下的体力不刷（无音区关着）: {err_txt}", exception=exc)
                     try:
                         self.ensure_main(time_out=180)
                     except TaskDisabledException:

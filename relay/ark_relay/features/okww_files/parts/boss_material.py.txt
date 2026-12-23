@@ -156,25 +156,145 @@ def _read_boss_row_smart(task, found, row_name):
     return owned, need, btn
 
 
-def _enter_boss_challenge(task, btn):
-    """点击「直接挑战」后兼容直进编队页（team_start_challenge）与限时提前开放强敌的中转详情页（单人挑战）。"""
-    task.click_box(btn, after_sleep=1.5)
+def _safe_find_one(task, feat, **kw):
     find_one = getattr(task, "find_one", None)
-    if callable(find_one):
-        for _ in range(15):
-            if find_one("team_start_challenge"):
-                break
+    if not callable(find_one):
+        return None
+    try:
+        return find_one(feat, **kw) if kw else find_one(feat)
+    except TypeError:
+        return find_one(feat)
+
+
+def _enter_boss_challenge(task, btn):
+    """点击「直接挑战」后完整适配 4 类落点：
+    1) 4.0「目标区域限时提前开放，提前到达可能影响剧情体验，是否确认前往？」确认弹窗；
+    2) 直进编队挑战页（team_start_challenge / team_close）；
+    3) 限时提前开放中转详情页（单人挑战 -> 开启挑战）；
+    4) 大世界快速旅行传送（fast_travel_custom）或确认后直接落入强敌场地（in_team_and_world）。
+    返回 'instance' 或 'overworld'。
+    """
+    task.click_box(btn, after_sleep=1.5)
+    if not callable(getattr(task, "find_one", None)):
+        task.click_team_challenge()
+        return "instance"
+
+    early_confirmed = False
+    solo_clicked = False
+    world_ticks = 0
+    for _ in range(30):
+        # 1) 优先检测居中的「目标区域限时提前开放…是否确认前往？」提示弹窗
+        if not early_confirmed:
+            dlg_boxes = _crop_ocr(task, 0.20, 0.32, 0.80, 0.64)
+            dlg_txt = "".join(_compact_ocr(b) for b in dlg_boxes)
+            if any(k in dlg_txt for k in ("确认前往", "剧情体验", "限时提前开放")):
+                task.log_info(f"{BOSS_LINE}弹出限时提前开放提示框，点击确认前往")
+                task.click_dialog_right_button()
+                early_confirmed = True
+                world_ticks = 0
+                task.sleep(1.5)
+                continue
+
+        # 2) 编队挑战页（开启挑战 / 单人编队页）
+        if _safe_find_one(task, "team_start_challenge") or _safe_find_one(task, "team_close"):
+            task.click_team_challenge()
+            return "instance"
+
+        # 3) 中转关卡详情页（右下「单人挑战」）
+        if not solo_clicked:
             btns = _crop_ocr(task, 0.55, 0.80, 0.96, 0.98)
             solo = next((b for b in btns if _compact_ocr(b) == "单人挑战"), None)
             if solo is not None:
+                task.log_info(f"{BOSS_LINE}进入强敌详情页，点击单人挑战")
                 task.click_box(solo, after_sleep=1.2)
-                for _ in range(15):
-                    if find_one("team_start_challenge"):
-                        break
-                    task.sleep(1)
+                skip_fn = getattr(task, "wait_click_skip_dialog_confirm", None)
+                if callable(skip_fn):
+                    skip_fn(time_out=1)
+                solo_clicked = True
+                world_ticks = 0
+                continue
+
+        # 4) 大世界地图传送页（快速旅行）
+        travel_fn = getattr(task, "wait_click_travel", None)
+        if callable(travel_fn):
+            on_map = any(_safe_find_one(task, f, threshold=0.7) for f in ("fast_travel_custom", "gray_teleport", "remove_custom"))
+            if not on_map:
+                map_btns = _crop_ocr(task, 0.65, 0.80, 0.98, 0.98)
+                on_map = any("快速旅行" in _compact_ocr(b) for b in map_btns)
+            if on_map:
+                task.log_info(f"{BOSS_LINE}进入大世界传送地图，点击快速旅行")
+                travel_fn()
+                return "overworld"
+
+        # 5) 限时提前开放点确认后直接切入强敌场地（无编队页）
+        in_tw = getattr(task, "in_team_and_world", None)
+        if early_confirmed and callable(in_tw) and in_tw():
+            world_ticks += 1
+            if world_ticks >= 2:
+                in_rm = getattr(task, "in_realm", None)
+                is_inst = bool(callable(in_rm) and in_rm())
+                task.log_info(f"{BOSS_LINE}限时提前开放确认后直接落入强敌场地（副本={is_inst}）")
+                return "instance" if is_inst else "overworld"
+        else:
+            world_ticks = 0
+
+        task.sleep(1)
+
+    _shot(task, "boss_material_enter_timeout")
+    raise RuntimeError(f"{BOSS_LINE}点了直接挑战后没进到编队页或强敌场地。整屏读到 {_screen_text(task)[:300]}")
+
+
+def _approach_boss_if_needed(task):
+    """传送或入场后若强敌站在前方尚未仇恨进战，主动向前走并锁定触发战斗（兼容被动强敌与副本门口 F 交互）。"""
+    in_c = getattr(task, "in_combat", None)
+    kd = getattr(task, "send_key_down", None)
+    ku = getattr(task, "send_key_up", None)
+    if not (callable(in_c) and callable(kd) and callable(ku)):
+        return
+    mc = getattr(task, "middle_click", None)
+    for _ in range(4):
+        if in_c():
+            return
+        if callable(mc):
+            try:
+                mc()
+            except Exception:
+                pass
+        task.sleep(0.4)
+    if in_c():
+        return
+    find_f = getattr(task, "find_f_with_text", None)
+    task.log_info(f"{BOSS_LINE}入场后尚未进战，向前走靠近强敌触发战斗")
+    hit_f = False
+    kd("w")
+    try:
+        for step in range(75):
+            if in_c():
+                return
+            if callable(find_f) and find_f():
+                hit_f = True
                 break
-            task.sleep(1)
-    task.click_team_challenge()
+            if step % 3 == 0 and callable(mc):
+                try:
+                    mc()
+                except Exception:
+                    pass
+            task.sleep(0.2)
+    finally:
+        try:
+            ku("w")
+        except Exception:
+            pass
+    if hit_f and not in_c() and callable(getattr(task, "send_key", None)):
+        task.log_info(f"{BOSS_LINE}走到强敌副本入口，按 F 进入挑战")
+        task.send_key("f", after_sleep=2.5)
+        btns = _crop_ocr(task, 0.55, 0.80, 0.96, 0.98)
+        solo = next((b for b in btns if _compact_ocr(b) == "单人挑战"), None)
+        if solo is not None:
+            task.click_box(solo, after_sleep=1.2)
+        if _safe_find_one(task, "team_start_challenge"):
+            task.click_team_challenge()
+        task.wait_in_team_and_world(time_out=120)
 
 
 def _collect_optional_boss_echo(task):
@@ -307,9 +427,10 @@ def _boss_material(task):
             task.log_error(f"{BOSS_LINE}已经打了 {lap} 圈还没停，停下，剩下的体力不刷")
             task.back(after_sleep=1)
             return "laps"
-        _enter_boss_challenge(task, btn)
+        entry_mode = _enter_boss_challenge(task, btn)
         try:
             task.wait_in_team_and_world(time_out=120)
+            _approach_boss_if_needed(task)
             try:
                 task.combat_once(wait_combat_time=30, target=True)
             finally:
@@ -349,14 +470,14 @@ def _boss_material(task):
             except Exception as heal:  # noqa: BLE001
                 task.log_info(f"{BOSS_LINE}回塔回血没成（{heal!r}），照样重进")
             continue
-        used = _boss_claim(task, owned, need)
+        used = _boss_claim(task, owned, need, entry_mode)
         if not used:
             return "short"
     return "laps"
 
 
-def _boss_claim(task, owned, need):
-    """强敌打完按 F 后的领奖与退出副本，返回消耗波片数（不够领返回 0）。"""
+def _boss_claim(task, owned, need, entry_mode="instance"):
+    """强敌打完按 F 后的领奖与退场（兼容副本结算『退出副本』与大世界强敌『获得物品/点击空白处关闭』），返回消耗波片数。"""
     if not task.wait_until(lambda: "领取奖励" in _screen_text(task), time_out=6, raise_if_not_found=False):
         _shot(task, "boss_material_no_claim")
         raise RuntimeError(f"{BOSS_LINE}打完走到宝箱按 F，没出「领取奖励」框。整屏读到 {_screen_text(task)[:400]}")
@@ -397,8 +518,30 @@ def _boss_claim(task, owned, need):
     task.info_incr("used stamina", _CLAIM_COST)
     _shot(task, "boss_material_claimed")
     task.log_info(f"{BOSS_LINE}领了一次，花 {_CLAIM_COST} 波片（领之前 {owned}/{need}）")
-    if not task.wait_click_ocr(match=re.compile("退出副本"), time_out=15, raise_if_not_found=False, after_sleep=2):
-        _shot(task, "boss_material_no_settlement")
-        raise RuntimeError(f"{BOSS_LINE}点了确认后没等到结算页的「退出副本」。整屏读到 {_screen_text(task)[:400]}")
-    task.wait_in_team_and_world(time_out=120)
-    return _CLAIM_COST
+    exit_timeout = 15 if entry_mode == "instance" else 5
+    if task.wait_click_ocr(match=re.compile("退出副本"), time_out=exit_timeout, raise_if_not_found=False, after_sleep=2):
+        task.wait_in_team_and_world(time_out=120)
+        return _CLAIM_COST
+    stxt = _screen_text(task)
+    in_tw = getattr(task, "in_team_and_world", None)
+    if entry_mode == "overworld" or any(k in stxt for k in ("获得物品", "空白处", "点击空白")) or (callable(in_tw) and in_tw()):
+        task.log_info(f"{BOSS_LINE}大世界强敌领奖弹窗收尾，关闭获得物品展示并回信标休整")
+        for _ in range(4):
+            if callable(in_tw) and in_tw():
+                break
+            if callable(getattr(task, "click_relative", None)):
+                task.click_relative(0.50, 0.92, after_sleep=0.8)
+            else:
+                task.back(after_sleep=0.8)
+        task.wait_in_team_and_world(time_out=120)
+        heal_fn = getattr(task, "teleport_to_heal", None)
+        if callable(heal_fn):
+            try:
+                heal_fn()
+            except TaskDisabledException:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                task.log_info(f"{BOSS_LINE}大世界领完回信标未跳（{exc!r}），直接进入下一轮")
+        return _CLAIM_COST
+    _shot(task, "boss_material_no_settlement")
+    raise RuntimeError(f"{BOSS_LINE}点了确认后没等到结算页的「退出副本」。整屏读到 {stxt[:400]}")

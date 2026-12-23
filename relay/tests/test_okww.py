@@ -2644,21 +2644,48 @@ def _part_farm_hook_and_boss_material():
         return _orig_crop_ocr(box=box, **k)
     bt_crop.ocr = _ocr_crop_full
     solo_state = [False]
+    early_dlg_state = [True]
+    def _ocr_crop_with_early(*args, box=None, **k):
+        if bt_crop.st["sc"] == "early_dlg":
+            if len(args) == 4 and args[0] <= 0.25 and args[2] >= 0.75:
+                return [_Box("目标区域限时提前开放，提前到达可能影响剧情体验，是否确认前往？", 500, 480, 620, 40)]
+            return []
+        return _ocr_crop_full(*args, box=box, **k)
+    bt_crop.ocr = _ocr_crop_with_early
     bt_crop.find_one = lambda feat: solo_state[0] if feat == "team_start_challenge" else None
     _orig_cbox = bt_crop.click_box
+    _orig_right = bt_crop.click_dialog_right_button
+    def _right_with_early():
+        if bt_crop.st["sc"] == "early_dlg":
+            bt_crop.steps.append("early_confirm")
+            early_dlg_state[0] = False
+            bt_crop.st["sc"] = "solo_detail"
+            return "btn"
+        return _orig_right()
+    bt_crop.click_dialog_right_button = _right_with_early
     def _cbox_solo(b, **k):
         _orig_cbox(b, **k)
         if b.name == "直接挑战":
-            bt_crop.st["sc"] = "solo_detail"
+            bt_crop.st["sc"] = "early_dlg" if early_dlg_state[0] else "solo_detail"
         elif b.name == "单人挑战":
             solo_state[0] = True
             bt_crop.st["sc"] = "world"
     bt_crop.click_box = _cbox_solo
 
-    # #293 回归：TacetTask 下输出的中文「强敌领奖：出错...」直接归口为「培养目标强敌：...」，绝不误报未登记无音区英文错
+    # #293 1-to-N 全覆盖回归：覆盖层全部中文报错前缀均直接归口，0 条落入 _OKWW_UNTRANSLATED
     from ark_relay.features import outcome as _out_mod
     unreg_before = len(_out_mod._OKWW_UNTRANSLATED)
     said_boss_err = _out_mod._okww_say("TacetTask", "强敌领奖：出错，剩下的体力不刷（无音区关着）: 培养目标页异常。整屏读到 a | b", "RuntimeError")
+    for _t, _m, _e in (
+        ("DailyTask", "周本优先执行未完成（超时），按铁律禁止刷日常体力", "RuntimeError"),
+        ("DailyTask", "补刷体力出错，照常领日常奖励: RuntimeError", "RuntimeError"),
+        ("FarmEchoTask", "限时提前开放确认后是传送地图，周本不走", "RuntimeError"),
+        ("FarmEchoTask", "限时提前开放确认后画面认不出，停下", "RuntimeError"),
+        ("FarmEchoTask", "周本领奖：这一圈打完没看到结晶，停下。整屏读到 x", "RuntimeError"),
+        ("NightmareNestTask", "nightmare nest: 读取「只刷指定点位」设置失败（损坏），本轮拒绝刷残象聚落", ""),
+        ("NightmareNestTask", "nightmare nest: 指定点位的名字读到了，计数没读到（名字所在行 [420]）", ""),
+    ):
+        _out_mod._okww_say(_t, _m, _e)
     unreg_after = len(_out_mod._OKWW_UNTRANSLATED)
 
     check("强敌领奖 scenarios", (
@@ -2671,11 +2698,11 @@ def _part_farm_hook_and_boss_material():
         real_boss(bt_gone),
         (real_boss(bt_no_tab), "fight" in bt_no_tab.steps),
         (real_boss(bt_flaky), bt_flaky.steps.count("heal")),
-        (real_boss(bt_crop), bt_crop.info.get("used stamina"), any(s[0] == "box" and s[1] == "单人挑战" for s in bt_crop.steps if isinstance(s, tuple))),
+        (real_boss(bt_crop), bt_crop.info.get("used stamina"), "early_confirm" in bt_crop.steps, any(s[0] == "box" and s[1] == "单人挑战" for s in bt_crop.steps if isinstance(s, tuple))),
         (said_boss_err.startswith("培养目标强敌："), "整屏读到" not in said_boss_err, unreg_after == unreg_before),
     ), (("complete", 60, True), ("short", 300), ("off", False, True), ("short", [], True),
         True, True, "complete", ("complete", False), ("complete", 1),
-        ("complete", 60, True), (True, True, True)))
+        ("complete", 60, True, True), (True, True, True)))
     os.remove(bf)
 
 

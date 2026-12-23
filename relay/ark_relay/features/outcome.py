@@ -1605,6 +1605,7 @@ _OKWW_EXC_ZH = {
     "WaitFailedException": "等一个画面没等到", "CannotFindException": "画面上找不到要点的东西",
     "NotInCombatException": "没有进入战斗", "CharDeadException": "角色倒下了",
     "TimeoutError": "超时", "TaskDisabledException": "任务被关掉了",
+    "CultivationError": "培养目标步骤没走通",
 }
 _OKWW_MSG_ZH = (
     ("Teleport to boss failed", "传送去打 Boss 没成（图鉴传送、选关卡、进本其中一步没过），没进本，一次没打"),
@@ -1621,6 +1622,13 @@ _OKWW_MSG_ZH = (
      "开跑时游戏不在大世界、或者没有出战队伍，OK-WW 不肯开工"),
     ("Redemption code dialog did not open", "点完兑换按钮没等到输入框弹出来"),
     ("Code redemption failed", "兑换码领取失败"),
+    ("Cultivation target page did not open", "培养目标页没打开"),
+    ("The map opened instead of the challenge", "点完前往打开了地图而不是挑战页"),
+    ("Team page did not open", "没等到编队挑战页打开"),
+    ("Claim dialog did not open", "走到领奖处没等到领取奖励弹窗"),
+    ("Leaving the challenge timed out", "退出副本回大世界超时"),
+    ("Could not verify the Rechallenge button", "没认出重新挑战按钮"),
+    ("Rechallenge did not finish loading", "点完重新挑战后加载超时"),
 )
 _OKWW_WRAPPER = "Daily Task exception stopped"
 _OKWW_WAIT_SEC = re.compile(r"wait_until timeout .*? (\d+(?:\.\d+)?) seconds")
@@ -1796,6 +1804,19 @@ def _okww_say(task: str, msg: str, exc: str, text: str = "", at: "int | None" = 
     if msg.startswith("强敌领奖："):
         why = without_screen_dump(msg.removeprefix("强敌领奖：").strip())
         return f"培养目标强敌：{why}"
+    if msg.startswith("周本领奖："):
+        why = without_screen_dump(msg.removeprefix("周本领奖：").strip())
+        return f"周本：{why}"
+    if msg.startswith("周本优先执行未完成"):
+        return f"{task_zh or '日常清单'}：{without_screen_dump(msg)}"
+    if msg.startswith("补刷体力出错，照常领日常奖励"):
+        why = without_screen_dump(msg.split(":", 1)[0].strip())
+        return f"{task_zh or '日常清单'}：{why}"
+    if msg.startswith("限时提前开放确认后"):
+        return f"{task_zh or '周本'}：{without_screen_dump(msg)}"
+    if msg.startswith("nightmare nest:") and re.search(r"[\u4e00-\u9fff]", msg):
+        why = without_screen_dump(msg.split("nightmare nest:", 1)[1].strip())
+        return f"{task_zh or '残象聚落'}：{why}"
     msg_zh, exc_zh = next((zh for en, zh in _OKWW_MSG_ZH if en in msg), ""), _OKWW_EXC_ZH.get(exc)
     if not _unwrapped and not (msg_zh or exc_zh) and _OKWW_WRAPPER in msg:
         # 只抓到最外层「Daily Task exception stopped」时，无论 task 是否登记中文名，一律先拆壳找真错：

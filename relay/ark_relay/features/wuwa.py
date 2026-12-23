@@ -1007,7 +1007,7 @@ def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
                     return (span, f"{pool} {span[0]:%Y-%m-%d %H:%M}~{span[1]:%Y-%m-%d %H:%M}（服务器时间）")
             _mds |= _poster_overview_pool_dates(lines, pool)
             if _mds and (p2 := _poster_phase2_header_span(lines)) and p2[1] > now and (p2[0].month, p2[0].day) in _mds:
-                return (p2, f"{pool} {p2[0]:%Y-%m-%d %H:%M}~{p2[1]:%Y-%m-%d %H:%M}（总览图日历+第二阶段结构化时刻）")
+                return (p2, f"{pool} {p2[0]:%Y-%m-%d %H:%M}~{p2[1]:%Y-%m-%d %H:%M}（总览图日历+第二阶段唤取时刻）")
             return None
 
         span = _poster_read(what, zh, page, title, imgs, read_image, tr, failed, _extract_with_overview)
