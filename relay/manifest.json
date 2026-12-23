@@ -1,8 +1,8 @@
 {
- "version": 20261223032811,
- "ref": "relay-20261223032811",
+ "version": 20261223033926,
+ "ref": "relay-20261223033926",
  "files": {
-  "RELEASE-NOTES.md": "382bc38aa1b0e9a66ecc7673e7a9f6b55f7420e0",
+  "RELEASE-NOTES.md": "1161a893b505d3647b08a894f5f3da526a031f18",
   "app_main.py": "444419f2931ce5849747ba0a9bc67b95add79680",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -31,7 +31,7 @@
   "ark_relay/features/automas_files/zz_automas_job_fix.pth.txt": "43dbf3533a133013c78e55aad9244b0a20ffbf8d",
   "ark_relay/features/automas_files/zz_automas_job_fix.py.txt": "4966e0de58b3446cea4d4498ab15ff6972f8b4dd",
   "ark_relay/features/automas_files/zz_automas_launcher_popup.pth.txt": "3b959b44b56e973481e07a18e10c82890cb606a8",
-  "ark_relay/features/automas_files/zz_automas_launcher_popup.py.txt": "2b34faaa2a87ba42af8840c14bebcba8567f385b",
+  "ark_relay/features/automas_files/zz_automas_launcher_popup.py.txt": "9d850677cf723e7ed54fd5005f58b44c70461c9c",
   "ark_relay/features/automas_files/zz_automas_training_first.pth.txt": "fe0464eea5a04784a14b1e5a9cd7ecf1d9941677",
   "ark_relay/features/automas_files/zz_automas_training_first.py.txt": "4efa94280301bd7b50898f1ca5b1e2a8d3fb706d",
   "ark_relay/features/automas_keeper.py": "b0931901fbbf8dc21f90676ac849c23b958c57ed",
@@ -96,7 +96,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "44d25cbecff4da560866e82f947c80a8fbfb0645e5c7a5d2d218b1acc80b5954",
+  "RELEASE-NOTES.md": "f6e92827adbaf3154a7fbeeb764339398f75bd238f443c2f16cf5694a7684ad8",
   "app_main.py": "537e453dc92c297b40de6892f02d187bc005fb3ad7fa775d2b62ea7af373be40",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -125,7 +125,7 @@
   "ark_relay/features/automas_files/zz_automas_job_fix.pth.txt": "e41dd891cbf7cc4ab9fb33ca38edd1f37ff0e719eb35fe61975e78a3a9538721",
   "ark_relay/features/automas_files/zz_automas_job_fix.py.txt": "ae909e99f639eb6d69622010ffe5be0e9b2b29c627852c18a4e6f8666a907a58",
   "ark_relay/features/automas_files/zz_automas_launcher_popup.pth.txt": "94f4a454e11b4caffe33703cdc70e0cd72d11d5486bf865313d45ae94177a9c9",
-  "ark_relay/features/automas_files/zz_automas_launcher_popup.py.txt": "1e2ac701dfc1983903b788c16d354249ef4c88e228f5d43f38d737431574c7ec",
+  "ark_relay/features/automas_files/zz_automas_launcher_popup.py.txt": "3ce50115f0ef5ad153d4b4fd854fe0cad24b5818190bae2a60128a39f0fe45a8",
   "ark_relay/features/automas_files/zz_automas_training_first.pth.txt": "018b10efa113276ea8d30b4e502c8418b51723e6b462fdb96eb1a9f47b7ecdec",
   "ark_relay/features/automas_files/zz_automas_training_first.py.txt": "4e674df40de97fafdd6fa1ae1bdf19f851b803430d91b26b15d131d3a996fc85",
   "ark_relay/features/automas_keeper.py": "95fcd3a35ca29661f8340ac8e32507129fddc0f8deb5928119db968f651405e2",
