@@ -27,7 +27,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ark_relay.core import texts, winproc
+from ark_relay.core import config, texts, winproc
 from ark_relay.core.config import SERVER_TZ, both_clocks
 
 # The module logger, so tests can capture it as <module>.log (scripts/mac/lib/loggernames.py).
@@ -598,6 +598,12 @@ def _automas_jobfix(cfg, log, when: str) -> None:
         from ark_relay.features import automas_keeper as automas_jobfix  # noqa: PLC0415
         if put := automas_jobfix.heal(automas_dir):
             log.info("%s：AUTO-MAS 的兜底文件补回去了：%s（AUTO-MAS 后端下次启动时生效）", when, "、".join(put))
+            if config.IS_WINDOWS and when == "开机":
+                from ark_relay.core import engine as engine_mod  # noqa: PLC0415
+                if shell_running() and not engine_mod.Engine._scripts_running():
+                    log.info("开机：AUTO-MAS 已在运行且当前无任务在跑，重启一次让新补丁本轮立即生效")
+                    _revive_automas()
+                    _wait_for_api(time.monotonic() + 120)
         elif automas_dir and automas_jobfix.site_dir(automas_dir) is None:
             log.debug("%s：AUTO-MAS 自带的 Python 目录不在（%s），补丁文件没地方放", when,
                       Path(automas_dir).joinpath(*automas_jobfix.SITE_PACKAGES))

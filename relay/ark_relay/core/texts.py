@@ -226,6 +226,8 @@ ACTIVITY_TOPUP = "🔁 鸣潮早班活跃没满，晚班补"
 ACTIVITY_TOPUP_WAIT = "鸣潮活跃晚班补还没完"
 AK_ACTIVITY_OPEN = "🎉 明日方舟活动开启"
 AK_STAGE_EXPIRED_FALLBACK = "🔁 活动结束已切回 1-7"
+AK_CHIP_PRIORITY_SWITCH = "🔁 芯片不足优先补刷"
+AK_CHIP_PRIORITY_RESTORE = "🔁 芯片已达标恢复原关卡"
 # The daily report's banner section, a game whose banners could not be read: its block
 # stays with this line and the reason (banners.render), or the whole section is this one
 # line when building it failed (banner_not_read_section). The reason also goes to the
@@ -805,7 +807,7 @@ _RELAY_PARTS = {
     "ark.gamelog_errors": "游戏日志报错核对", "ark.outcome": "核对干没干成", "ark.logfile": "中继日志文件",
     "ark.macpush": "报警直送", "ark.shiftcheck": "收工体检",
     "ark.stagegate": "关卡能不能去的检查", "ark.techlog": "技术日志", "ark.weekgate": "鸣潮周常开关",
-    "ark.procwatch": "关机防护", "ark.winproc": "程序管理", "ark.ak_activity": "明日方舟活动提醒", "ark.friend_events": "好友微信提醒",
+    "ark.procwatch": "关机防护", "ark.winproc": "程序管理", "ark.ak_activity": "明日方舟活动提醒", "ark.chip_guard": "明日方舟芯片保底", "ark.friend_events": "好友微信提醒",
     "ark.app": "中继主程序", "ark.app.stop": "中继停止命令", "ark.app.stop_push": "关机前状态推送", "ark.watchdog_guard": "看门守护",
 }
 

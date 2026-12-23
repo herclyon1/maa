@@ -101,9 +101,12 @@ MUTATING = {"set_stage", "set_medicine", "set_wait_time",
 
 ALLOWED = REVERSIBLE | MUTATING
 
-# Stage codes look like TO-5 / CE-6 / 1-7 / LS-6. Refuse anything else outright
-# rather than trusting a model not to invent one.
-_STAGE_RE = re.compile(r"^[A-Za-z0-9]{1,4}-[A-Za-z0-9]{1,3}$")
+# Stage codes look like TO-5 / CE-6 / 1-7 / LS-6 / PR-A-1..PR-D-2 / 12-17-HARD / DS-EX-8.
+# Refuse anything else outright rather than trusting a model not to invent one.
+_STAGE_RE = re.compile(
+    r"^(?:[A-Za-z0-9]{1,4}-[A-Za-z0-9]{1,3}|PR-[ABCD]-[12]|[A-Za-z]{2,4}-(?:EX|MO|TR|S)-\d{1,2}|[A-Za-z0-9]{1,4}-\d{1,2}-(?:HARD|NORMAL))$",
+    re.I,
+)
 
 
 _CFG_OVERRIDE = threading.local()

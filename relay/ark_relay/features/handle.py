@@ -2576,6 +2576,12 @@ def _book(eng, rec: RunRecord) -> None:
     # top-up)? Booked before anything below can return early (a red-button stop returns
     # right away).
     _book_own_run(eng, rec)
+    if rec.script == "MAA":
+        try:
+            from ark_relay.features import chip_guard  # noqa: PLC0415
+            chip_guard.on_record(eng, rec)
+        except Exception:
+            log.exception("明日方舟芯片掉落记账出错")
     if rec.script == "MaaEnd":
         # Target mode found every ticked weapon's essence owned: switch to filler mode
         # at the next safe moment (essence.step, an engine tick step).

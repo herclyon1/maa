@@ -805,6 +805,11 @@ class Engine:
                 ak_activity.fallback_expired_stage(self.cfg, self.notifier, now=now)
             except Exception:
                 log.exception("检查并自动切回过期明日方舟活动关卡时出错")
+            try:
+                from ark_relay.features import chip_guard  # noqa: PLC0415
+                chip_guard.enforce(self.cfg, self.notifier, now=now)
+            except Exception:
+                log.exception("检查并切换明日方舟芯片第一优先级保底关卡时出错")
         from ark_relay.features import stagegate  # noqa: PLC0415
         stagegate.step(self.cfg, self.notifier, now, busy=maa_busy,
                        lead_min=lead_min or stagegate.LEAD_MIN)

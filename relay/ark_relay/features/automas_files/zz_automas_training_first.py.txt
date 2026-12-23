@@ -32,6 +32,7 @@ from datetime import datetime
 IO_MODULES = ("app.utils.common.io", "app.utils.io")
 CALLERS = (".AutoProxy", ".auto_proxy")
 NAME = "训练室先续练"
+CHIP_PREFIX = "芯片优先-"
 
 
 def _training_room(room) -> bool:
@@ -82,8 +83,119 @@ def add_training_first(gui_new_set, why=None) -> bool:
     return no("；".join(seen) if seen else "任务队列里没有基建任务")
 
 
+def _load_chip_fight_plan():
+    """读取中继写下的当日芯片第一优先级作战计划；不存在、已过换日时刻或格式不对均返回 None。"""
+    path = os.environ.get("ARK_CHIP_PLAN_FILE") or ""
+    if not path:
+        pd = os.environ.get("ProgramData") or ""
+        if pd:
+            path = os.path.join(pd, "ark-relay", "state", "chip_fight_plan.json")
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        import json
+
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if not isinstance(doc, dict):
+            return None
+        exp = float(doc.get("expires_at") or 0.0)
+        if exp <= datetime.now().timestamp():
+            return None
+        tasks = doc.get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            return None
+        return doc
+    except Exception:
+        return None
+
+
+def _is_annihilation_fight(task) -> bool:
+    plan = task.get("StagePlan")
+    if isinstance(plan, list) and any("annihilation" in str(s or "").lower() for s in plan):
+        return True
+    return "annihilation" in str(task.get("Stage") or "").lower()
+
+
+def apply_chip_fight_plan(gui_new_set, plan=None, why=None) -> bool:
+    """按 chip_fight_plan.json 在常规理智作战前插入「指定芯片刷够数量即停 + 按需吃药」任务，
+    并将末尾原任务还原为用户原关卡设置以消化最后一瓶药剩下的零头理智（绝不碰剿灭任务）。"""
+    def no(reason):
+        if isinstance(why, list) and reason:
+            why.append(reason)
+        return False
+
+    doc = plan if isinstance(plan, dict) else _load_chip_fight_plan()
+    if not isinstance(doc, dict):
+        return False
+    tasks = doc.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        return no("芯片作战计划为空")
+    try:
+        queue = gui_new_set["Configurations"]["Default"]["TaskQueue"]
+    except Exception:
+        return no("任务配置里没有 Default 方案的任务队列")
+    if not isinstance(queue, list):
+        return no("Default 方案的任务队列不是列表")
+    if any(isinstance(t, dict) and str(t.get("Name") or "").startswith(CHIP_PREFIX) for t in queue):
+        return no("任务队列里已经有芯片优先任务")
+
+    for i, task in enumerate(queue):
+        if not isinstance(task, dict):
+            continue
+        if task.get("$type") != "FightTask" and task.get("TaskType") != "Fight":
+            continue
+        if not task.get("IsEnable", True) or _is_annihilation_fight(task):
+            continue
+        injected = []
+        for item in tasks:
+            if not isinstance(item, dict):
+                continue
+            stage = str(item.get("stage") or "").strip().upper()
+            drop_id = str(item.get("drop_id") or "").strip()
+            drop_cnt = int(item.get("drop_count") or 0)
+            if not stage or not drop_id or drop_cnt <= 0:
+                continue
+            med = max(0, int(item.get("medicine") or 0))
+            ft = deepcopy(task)
+            ft["Name"] = CHIP_PREFIX + stage
+            ft["IsEnable"] = True
+            ft["StagePlan"] = [stage]
+            ft["UseOptionalStage"] = False
+            ft["UseWeeklySchedule"] = False
+            ft["EnableTargetDrop"] = True
+            ft["DropId"] = drop_id
+            ft["DropCount"] = drop_cnt
+            ft["EnableTimesLimit"] = False
+            ft["Series"] = int(item.get("series") or 1)
+            ft["UseMedicine"] = bool(med > 0)
+            ft["MedicineCount"] = med
+            ft["UseExpiringMedicine"] = True
+            ft["UseStone"] = False
+            ft["StoneCount"] = 0
+            injected.append(ft)
+        if not injected:
+            return no("芯片作战计划没有有效关卡项")
+        base = doc.get("base")
+        if isinstance(base, dict):
+            b_stages = [str(s).strip() for s in (base.get("stage_plan") or []) if str(s).strip()]
+            if b_stages:
+                task["StagePlan"] = b_stages
+                task["UseOptionalStage"] = bool(base.get("use_optional", len(b_stages) > 1))
+                task["EnableTargetDrop"] = False
+                task["DropId"] = ""
+                task["DropCount"] = 0
+                b_med = max(0, int(base.get("medicine") or 0))
+                task["UseMedicine"] = bool(base.get("use_medicine", b_med > 0))
+                task["MedicineCount"] = b_med
+                task["Series"] = int(base.get("series") or 0)
+        queue[i:i] = injected
+        return True
+    return no("任务队列里没有启用的常规理智作战任务")
+
+
 def _strip_training_first(gui_new_set) -> bool:
-    """写回母本 ConfigFile/gui.new.json 前剥离临时注入的「训练室先续练」，防止污染用户母本。"""
+    """写回母本 ConfigFile/gui.new.json 前剥离临时注入的「训练室先续练」与「芯片优先-*」，防止污染用户母本。"""
     try:
         queue = gui_new_set["Configurations"]["Default"]["TaskQueue"]
     except Exception:
@@ -91,7 +203,13 @@ def _strip_training_first(gui_new_set) -> bool:
     if not isinstance(queue, list):
         return False
     before = len(queue)
-    queue[:] = [t for t in queue if not (isinstance(t, dict) and t.get("Name") == NAME)]
+    queue[:] = [
+        t for t in queue
+        if not (
+            isinstance(t, dict)
+            and (t.get("Name") == NAME or str(t.get("Name") or "").startswith(CHIP_PREFIX))
+        )
+    ]
     return len(queue) != before
 
 
@@ -180,11 +298,20 @@ def _install(module):
                     _note("没插「" + NAME + "」：写给 MAA 的 gui.new.json 内容不是字典")
                 else:
                     work = deepcopy(payload)
+                    changed_any = False
                     if add_training_first(work, why):
-                        out = work
+                        changed_any = True
                         _note("基建换班前面插了「训练室先续练」：先收练完的专精、马上续下一级，再跑常规换班")
                     else:
                         _note("没插「" + NAME + "」：" + ("；".join(why) or "原因不明"))
+                    chip_why = []
+                    if apply_chip_fight_plan(work, why=chip_why):
+                        changed_any = True
+                        _note("理智作战前面插了芯片第一优先级指定掉落任务：刷够缺口数量即停，剩余理智回原关卡")
+                    elif chip_why:
+                        _note("没插芯片优先任务：" + "；".join(chip_why))
+                    if changed_any:
+                        out = work
             elif name == "gui.new.json" and parent.lower() == "configfile" and isinstance(payload, dict):
                 work = deepcopy(payload)
                 if _strip_training_first(work):

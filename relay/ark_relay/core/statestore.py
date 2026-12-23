@@ -346,6 +346,7 @@ FIELDS: dict[str, dict[str, str]] = {
         "update_skipped": "今天因官方维护跳过或撞维护未跑、待开服后补跑的脚本：{day, scripts}（中继停机恢复队列星期后仍凭此保留补跑资格，clear_pending 清掉）",
         "maintenance_windows": "今天各游戏的停服维护时段：{游戏: {start,end,why}}",
         "ak_activity_stages": "从 StageActivityV2.json 记下的近期明日方舟活动关卡及结束时刻（{stage: {name, end}}），用于活动表轮换后仍识别过期活动关并自动切回 1-7",
+        "chip_guard": "明日方舟芯片第一优先级保底状态：{saved_base, active_override, last_depot, last_depot_at, recent_runs}（chip_guard.py）",
         "stagegate_skips": "关卡门为 MAA 走不到的关卡从队列里拿掉、还没放回的记录，列表（stagegate.py）",
         "stagegate_dues": "关卡门最近几天每一班查过的结论：{日期: {队列/HH:MM: {verdict, stage, why, pulled, others}}}",
         "essence_filler_pending": "基质刷取目标都齐了、等没有任务在跑时切成刷垫子的那趟记录：{run_id, day, at, sanity_left}（essence.on_record 写，essence.step 切完或切不成清掉）",
