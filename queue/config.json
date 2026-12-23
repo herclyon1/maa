@@ -1,16 +1,16 @@
 {
-  "version": 2026121602,
+  "version": 2026122301,
   "name": "set_stage、set_medicine",
   "note": "从电脑发来的指令：set_stage、set_medicine",
   "commands": [
     {
       "action": "set_stage",
-      "value": "UR-5",
+      "value": "1-7",
       "confirmed": true
     },
     {
       "action": "set_medicine",
-      "value": 999,
+      "value": 0,
       "confirmed": true
     }
   ]
