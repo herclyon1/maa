@@ -1,8 +1,8 @@
 {
- "version": 20261223044640,
- "ref": "relay-20261223044640",
+ "version": 20261223150116,
+ "ref": "relay-20261223150116",
  "files": {
-  "RELEASE-NOTES.md": "c900ea33d295a9ab2bb31c90b9fbdaf60779b3f0",
+  "RELEASE-NOTES.md": "87600d64f4f4025e6ad91a45b76e56f3ce7ff109",
   "app_main.py": "444419f2931ce5849747ba0a9bc67b95add79680",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -25,7 +25,7 @@
   "ark_relay/core/wuwa_tables.py": "5ffa8afa837576d7e47053136c6f400b3f1f380d",
   "ark_relay/features/__init__.py": "f91a193f98f05ad0cf4ab63460b783c1e61bc745",
   "ark_relay/features/activity.py": "f9d4fa75457cf9f6608d712f904c0cd5fec625f5",
-  "ark_relay/features/ak_activity.py": "5bebe53535ec4ec8a69ce717ffb8d71c9476ce22",
+  "ark_relay/features/ak_activity.py": "ccb122830e32ffb8d1425e8046cd2a1f025661e3",
   "ark_relay/features/annihilation.py": "dd7b79a5bce77be402d8cc7e93452f0244faa0c8",
   "ark_relay/features/arknights.py": "2b1be0cc05dc6971255138802c28338ce29b50d2",
   "ark_relay/features/automas_files/zz_automas_job_fix.pth.txt": "43dbf3533a133013c78e55aad9244b0a20ffbf8d",
@@ -96,7 +96,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "f56e406b653ce263c34cde3430a91a66bc02b1de95dbbeb469195fcd145e5479",
+  "RELEASE-NOTES.md": "e6f0343783fb50a19f20fbb3299892e281306dee5ae4f6ff83ce2008fa2b97e1",
   "app_main.py": "537e453dc92c297b40de6892f02d187bc005fb3ad7fa775d2b62ea7af373be40",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -119,7 +119,7 @@
   "ark_relay/core/wuwa_tables.py": "93690c9f69f80df715161de3c606b1cb5c781ce08bbb23e3faea08cbc41f73e7",
   "ark_relay/features/__init__.py": "23b431ebefb41c4707eff27282125fc08bca77ae81fbf39a0b7f2c4ac76dfe8f",
   "ark_relay/features/activity.py": "3e50d2e6f64f674e76c0c057ed6f7c94d26b29b087421f2ba00bf8d459706c93",
-  "ark_relay/features/ak_activity.py": "880a299e9141beee96e1ebdf59cdc9e5bd9f1e9cea351f55fbf0f932854471c2",
+  "ark_relay/features/ak_activity.py": "850874e0c554593e26f83319a8ebdc1d61e04466fb67c6efd7b518e033deb13e",
   "ark_relay/features/annihilation.py": "f88213ce05c478be7eaff23cc27705c2229086057db1b3e6145eacdc79ad2fb8",
   "ark_relay/features/arknights.py": "390e016a81853ea4e45cd8196dfb544412e8aa165436b3f8bc8ff03ee31aa10c",
   "ark_relay/features/automas_files/zz_automas_job_fix.pth.txt": "e41dd891cbf7cc4ab9fb33ca38edd1f37ff0e719eb35fe61975e78a3a9538721",
