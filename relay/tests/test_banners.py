@@ -974,6 +974,17 @@ def _part_wuwa_posters_bili_and_history():
 
     now, now38 = D(2026, 10, 1, 2, 30), D(2026, 11, 20, 12)
     span37, span36, span38 = (D(2026, 10, 22, 10), D(2026, 11, 11, 11, 59)), (D(2026, 9, 10, 10), D(2026, 9, 29, 11, 59)), (D(2026, 12, 3, 10), D(2026, 12, 24, 11, 59))
+    span40 = (D(2027, 1, 14, 10), D(2027, 2, 1, 11, 59))
+    win40 = [
+        Line("：第二阶段角色/武器活动唤取．", 260, 8223, 541, 37),
+        Line("2027年1月14日10：00、2027年2月1日11：59（服务器时间）", 195, 8282, 673, 25),
+        Line("角色活动唤取", 658, 8415, 208, 37),
+        Line("．露希尔", 145, 8946, 75, 24),
+    ]
+    win40_shop = [
+        Line("2027年1月14日10：00、2027年2月1日11：59（服务器时间）", 195, 1874, 673, 25),
+        Line("「酣眠喵喵」露希尔饰品", 344, 6222, 361, 54),
+    ]
     events, lines = fxj("ww-news-events.json")["data"]["list"], ocr("ww-3.7-news-3-ocr.json")
     win37, win36 = ocr("ww-3.7-news-4-winocr.json"), ocr("ww-3.6-news-4-winocr.json")
     garbled = [Line("余心所向九死未啊角色活动典取", o.x, o.y, o.w, o.h) if o.text == "余心所向九死未悔" else o for o in lines]
@@ -985,6 +996,7 @@ def _part_wuwa_posters_bili_and_history():
         (lines, "身赴三途", "", None), (win37, "余心所向九死未悔", "锁暝", span37), (win37, "但愿长圆如此夜", "心", None),
         (win36, "身赴三途", "景燃", span36), (win36, "雪色所映千般未来", "绯雪", span36), (win36, "纵使星光于无穷远", "莫宁", span36),
         (win36, "仙风玉影水天清", "清宵", None), (win36, "予明日以谎言", "达妮娅", None),
+        (win40, "沙与泪的晨曲", "露希尔", span40), (win40_shop, "沙与泪的晨曲", "露希尔", None),
     ]
     sc, pl = _b.strip_plan(733, 10000)
     buf, seen_sz = io.BytesIO(), []

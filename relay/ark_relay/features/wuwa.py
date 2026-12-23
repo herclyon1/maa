@@ -475,12 +475,25 @@ def _rows(lines: list) -> "list[tuple[int, str]]":
     return [(r[0].y, "".join(x.text for x in sorted(r, key=lambda x: x.x)).replace(" ", "")) for r in rows]
 
 
+def _char_badge_match(char: str, txt: str) -> bool:
+    """卡池卡片角色角标匹配：兼容『锁暝UP!』与 Windows OCR 漏识斜体 UP! 后的独立角色角标（如 4.0『．露希尔』）。"""
+    if not char:
+        return False
+    if f"{char}U" in txt.upper():
+        return True
+    if len(char) >= 2:
+        cleaned = re.sub(r"^[^A-Za-z\u4e00-\u9fff]+|[^A-Za-z\u4e00-\u9fff]+$", "", txt)
+        if cleaned == char:
+            return True
+    return False
+
+
 def parse_wuwa_poster(lines: list, pool: str, char: str = "") -> "tuple[datetime, datetime] | None":
     """(start, end) of `pool` from a version-news poster."""
     want = pool.replace(" ", "")
     miss, rows = (2 if len(want) >= 6 else 1 if len(want) >= 4 else 0), _rows(lines)
     for i, (_y, txt) in enumerate(rows):
-        if not (_fuzzy_name_in(want, txt, miss) or (char and f"{char}U" in txt.upper())):
+        if not (_fuzzy_name_in(want, txt, miss) or _char_badge_match(char, txt)):
             continue
         if (k := next((j for j in range(i - 1, -1, -1) if "服务器时间" in rows[j][1]), None)) is None:
             continue
