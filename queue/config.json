@@ -1,7 +1,7 @@
 {
-  "version": 2026122401,
-  "name": "set_stage、set_medicine、改打第几个周本",
-  "note": "从电脑发来的指令：set_stage、set_medicine、改打第几个周本",
+  "version": 2026122402,
+  "name": "set_stage、set_medicine、改打第几个周本、改脚本自己的设置、改脚本自己的设置",
+  "note": "从电脑发来的指令：set_stage、set_medicine、改打第几个周本、改脚本自己的设置、改脚本自己的设置",
   "commands": [
     {
       "action": "set_stage",
@@ -18,6 +18,22 @@
       "index": 1,
       "name": "划定时代之锚·战歌重奏",
       "domain": "划定时代之锚"
+    },
+    {
+      "action": "set_master",
+      "game": "OK-WW",
+      "path": "DailyTask.json/Which to Farm",
+      "value": "Tacet Suppression",
+      "clear_stamina_locks": true,
+      "confirmed": true
+    },
+    {
+      "action": "set_master",
+      "game": "OK-WW",
+      "path": "DailyTask.json/Which Tacet Suppression to Farm",
+      "value": 1,
+      "clear_stamina_locks": true,
+      "confirmed": true
     }
   ]
 }
