@@ -1,7 +1,7 @@
 {
-  "version": 2026122301,
-  "name": "set_stage、set_medicine",
-  "note": "从电脑发来的指令：set_stage、set_medicine",
+  "version": 2026122401,
+  "name": "set_stage、set_medicine、改打第几个周本",
+  "note": "从电脑发来的指令：set_stage、set_medicine、改打第几个周本",
   "commands": [
     {
       "action": "set_stage",
@@ -12,6 +12,12 @@
       "action": "set_medicine",
       "value": 0,
       "confirmed": true
+    },
+    {
+      "action": "weekly_boss",
+      "index": 1,
+      "name": "划定时代之锚·战歌重奏",
+      "domain": "划定时代之锚"
     }
   ]
 }
