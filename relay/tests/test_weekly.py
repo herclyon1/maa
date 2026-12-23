@@ -2026,10 +2026,16 @@ def _part_weeklyboss_plan():
     check("W05 母本已恢复第 1 个", _rjson(FARM)["Which Weekly Boss to Teleport"], 1)
     check("W05 目标核对文件已恢复定序诸理之律", _rjson(STATE / W.TARGET_FILE)["domain"], "定序诸理之律")
 
-    # 手动 configure 应清除自动计划与目标核对文件
+    # 手动 configure 应清除自动计划与目标核对文件；带 name/domain 时同时锁定副本名核对文件
     g.set_plan([{"index": 3, "name": "达妮娅", "domain": "虚妄诞生之种", "weeks": 2}], now=W05)
     g.configure(index=2)
     check("手动改周本后清掉计划且删目标文件", ("plan" not in g._load(), (STATE / W.TARGET_FILE).exists()), (True, False))
+    g.set_plan([{"index": 3, "name": "达妮娅", "domain": "虚妄诞生之种", "weeks": 2}], now=W05)
+    ok_named, msg_named = g.configure(index=1, name="划定时代之锚·战歌重奏", domain="划定时代之锚")
+    tf_named = _rjson(STATE / W.TARGET_FILE)
+    check("带副本名改周本清计划并写目标核对文件",
+          (ok_named, "划定时代之锚·战歌重奏" in msg_named, "plan" not in g._load(), tf_named["domain"], tf_named["index"]),
+          (True, True, True, "划定时代之锚", 1))
 
     # 覆盖层按副本名定位回归（含向下滚轮 1 次命中辛吉勒姆同排前往按钮）
     src = okww_overlay.source_text()
@@ -2070,6 +2076,18 @@ def _part_weeklyboss_plan():
     ft = _FakeTask()
     res = ns["_click_weekly_by_domain"](ft, "星海迷途之扉")
     check("覆盖层滚轮后精准点中星海迷途之扉对应按钮", (res, ft.clicked, ft.scrolled < 0), (True, "btn4", True))
+
+    class _DirectChallengeTask(_FakeTask):
+        def ocr(self, box=None):
+            if box and box[0] >= 0.60:
+                return [_Box("直接挑战", 302)]
+            return [_Box("划定时代之锚·战歌重奏", 300)]
+        def _book_proceed_buttons(self):
+            return []
+
+    dt = _DirectChallengeTask()
+    res_dc = ns["_click_weekly_by_domain"](dt, "划定时代之锚")
+    check("覆盖层 _book_proceed_buttons 漏识时兜底点中同排「直接挑战」", (res_dc, dt.clicked), (True, "直接挑战"))
 
 
 if __name__ == "__main__":

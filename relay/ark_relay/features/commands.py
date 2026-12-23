@@ -899,7 +899,11 @@ def apply_command(cmd: dict) -> tuple[bool, str]:
             from ark_relay.features.weeklyboss import WeeklyBossGate  # noqa: PLC0415
             gate = WeeklyBossGate(_state_dir(), _automas_dir())
             before = gate.current_index()
-            ok, msg = gate.configure(index=cmd.get("index"))
+            ok, msg = gate.configure(
+                index=cmd.get("index"),
+                name=cmd.get("name"),
+                domain=cmd.get("domain"),
+            )
             if ok:
                 gate.enforce()
                 if gate.last_error:

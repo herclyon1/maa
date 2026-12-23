@@ -303,7 +303,8 @@ class WeeklyBossGate(WeekGate):
             out["轮换计划"] = _plan_summary(s["plan"])
         return out
 
-    def configure(self, *, index: "int | None" = None) -> tuple[bool, str]:
+    def configure(self, *, index: "int | None" = None,
+                  name: "str | None" = None, domain: "str | None" = None) -> tuple[bool, str]:
         s = self._load()
         limit = weekly_boss_count(automas_dir=self.automas_dir)
         if index is not None:
@@ -319,9 +320,23 @@ class WeeklyBossGate(WeekGate):
             s.pop("plan", None)
             s.pop("domain", None)
             s.pop("expected_name", None)
+        if name is not None:
+            clean_name = str(name).strip()
+            if clean_name:
+                s["name"] = clean_name
+                s["expected_name"] = clean_name
+                s.pop("plan", None)
+        if domain is not None:
+            clean_domain = str(domain).strip()
+            if clean_domain:
+                s["domain"] = clean_domain
+                s.pop("plan", None)
         self._save(s)
         _sync_target_file(self.state_dir, s)
-        return True, f"周本：打第 {self.settings()['第几个周本']} 个"
+        idx = self.settings()["第几个周本"]
+        if nm := str(s.get("name") or "").strip():
+            return True, f"周本：打 {nm}（第 {idx} 个）"
+        return True, f"周本：打第 {idx} 个"
 
     def set_plan(self, steps: list[dict], *, return_to: "dict | None" = None,
                  start_next_week: bool = False, now: "datetime | None" = None) -> tuple[bool, str]:

@@ -408,7 +408,8 @@ def _after_confirm(task):
 
 
 WEEKLY_TARGET_FILE = r"C:\ProgramData\ark-relay\state\weekly-boss-target.json"
-_WEEKLY_BOOK_SCAN_BOX = (0.32, 0.20, 0.72, 0.87)
+_WEEKLY_BOOK_SCAN_BOX = (0.26, 0.20, 0.72, 0.87)
+_WEEKLY_BOOK_BTN_BOX = (0.68, 0.20, 0.96, 0.88)
 _WEEKLY_BOOK_SCROLL_STEPS = 6
 
 
@@ -430,7 +431,7 @@ def _weekly_target():
 
 
 def _click_weekly_by_domain(task, domain):
-    """在「战歌重奏」列表里按副本中文名 OCR 定位目标行并点击同排「直接挑战」，
+    """在「战歌重奏」列表里按副本中文名 OCR 定位目标行并点击同排「直接挑战」/「前往」，
     彻底规避版本新增周本或地区分组标题导致的滚动条下标偏移；未找到返回 None 并滚回顶部。"""
     want = _norm_zh(domain)
     if not want:
@@ -449,13 +450,17 @@ def _click_weekly_by_domain(task, domain):
         hits = [b for b in found if want in _norm_zh(getattr(b, "name", b)) or short in _norm_zh(getattr(b, "name", b))]
         if not hits:
             continue
-        buttons = task._book_proceed_buttons() or []
-        if not buttons:
-            continue
         hit = hits[0]
         hit_cy = hit.y + hit.height / 2
-        best = min(buttons, key=lambda b: abs((b.y + b.height / 2) - hit_cy))
-        if abs((best.y + best.height / 2) - hit_cy) > task.height * 0.09:
+        buttons = task._book_proceed_buttons() or []
+        best = min(buttons, key=lambda b: abs((b.y + b.height / 2) - hit_cy)) if buttons else None
+        if best is None or abs((best.y + best.height / 2) - hit_cy) > task.height * 0.09:
+            ocr_btns = [
+                b for b in (task.ocr(box=task.box_of_screen(*_WEEKLY_BOOK_BTN_BOX)) or [])
+                if any(lbl in _norm_zh(getattr(b, "name", b)) for lbl in ("直接挑战", "前往"))
+            ]
+            best = min(ocr_btns, key=lambda b: abs((b.y + b.height / 2) - hit_cy)) if ocr_btns else None
+        if best is None or abs((best.y + best.height / 2) - hit_cy) > task.height * 0.09:
             continue
         task.log_info(f"周本定位：按副本名「{domain}」命中目标行（滚轮 {step} 次），点击同排前往")
         task.draw_boxes(boxes=best, color="red")
