@@ -874,12 +874,13 @@ def _part_collector_verdicts_and_tables():
         return "".join(out) + ln("00:59", "NightmareNestTask", "enter combat None")
     _scope = lambda txt, only: [c.ok for c in co.nest_filter_checks(txt, only) if c.label == "残象聚落没进别的点位"]
     check("nest name & cap filter", (
-        _scope(_nlines(("name", "梦枢天罗残象聚落"), ("click", 48), ("name", "落渊南丘残象聚落"), ("click", 41), only=",".join(ONLY_NESTS)), ",".join(ONLY_NESTS)),
+        _scope(_nlines(("name", "荒弃平原残象聚落"), ("click", 48), only=",".join(ONLY_NESTS)), ",".join(ONLY_NESTS)),
+        _scope(_nlines(("name", "梦枢天罗残象聚落"), ("click", 48), ("name", "落渊南丘残象聚落"), ("click", 41), only="梦枢天罗,落渊南丘"), "梦枢天罗,落渊南丘"),
         _scope(_nlines(("name", "梦枢天罗残象聚落"), ("click", 48), ("name", "落渊南丘残象聚落"), ("click", 41), ("name", "落渊南丘残象聚落"), ("click", 48), only="梦枢天罗,落渊南丘"), "梦枢天罗,落渊南丘"),
         _scope(_nlines(("name", "落渊南丘残象聚落"), ("click", 41), ("name", "?"), ("click", 48)), "落渊南丘"),
         _scope(_nlines(("click", 48), ("click", 48)), "落渊南丘"),
         _scope(_nlines(("click", 48), ("click", 41)), "落渊南丘"),
-    ), ([True], [False], [False], [True], [False]))
+    ), ([True], [True], [False], [False], [True], [False]))
     lib = Path(__file__).resolve().parents[2] / "scripts" / "mac" / "lib"
     lit = re.compile(r"nest_filter_checks\(\s*[^,()]+,\s*([\"'])[^\"']*\1\s*\)")
     for fn in ("okww_effective.py", "healthcheck.py"):
@@ -1961,6 +1962,34 @@ def _part_nest_overrides():
     check("first travel fail uncaches key & drops stamp", ("go_nest:48:18" in tu._unreachable_nests, tu._ark_nest_tried), (False, set()))
     # Outcome checks agree with overlay constants
     check("outcome constants match overlay", (ns["NEST_COUNT_UNREAD"], ns["NEST_ADAPTED"]), (outcome._NEST_COUNT_UNREAD, outcome._NEST_ADAPTED))
+    # 4.0 新联邦「荒弃平原残像聚落」(48/48, 直接挑战) + 开机同步母本 sync_only_nests
+    P40 = lambda hp: [
+        _Box("荒弃平原残象聚落", 887, 304, 218, 34), _Box(f"已击败残象：{hp}", 890, 380, 195, 28),
+        _Box("梦枢天罗残象聚落", 890, 525, 215, 33), _Box("已击败残象：0/48", 890, 600, 195, 28),
+        _Box("落渊南丘残象聚落", 887, 678, 218, 31), _Box("已击败残象：0/41", 890, 753, 193, 26),
+    ]
+    t40 = _fake(Nest, [P40("0/48"), PAGE2], ns, only="荒弃平原")
+    t40._init_queue()
+    got40 = Nest.find_nest(t40)
+    t40_full = _fake(Nest, [P40("48/48"), PAGE2], ns, only="荒弃平原"); t40_full.run()
+    am40 = tmpdir("sync-nests-"); cfg40 = am40 / "data" / "s_ww" / "Default" / "ConfigFile"; cfg40.mkdir(parents=True)
+    (cfg40 / "DailyTask.json").write_text("{}", encoding="utf-8")
+    nf40 = cfg40 / "NightmareNestTask.json"
+    nf40.write_text(json.dumps({"Which to Farm": ["Tacet Discord Nest"], "Only Farm These Nests": "梦枢天罗,落渊南丘"}, ensure_ascii=False), encoding="utf-8")
+    from ark_relay.core import engine as _eng40
+    with _patched(_eng40, script_config_open=lambda: False):
+        note40 = okww_overlay.sync_only_nests(am40)
+        again40 = okww_overlay.sync_only_nests(am40)
+        doc40 = json.loads(nf40.read_text(encoding="utf-8"))
+        nf40.write_text("{broken", encoding="utf-8")
+        bad40 = _caught(okww_overlay.OverlayTrouble, okww_overlay.sync_only_nests, am40)
+    check("4.0 荒弃平原定位与开机同步母本", (
+        got40 is not None and got40.cache_key == "go_nest:48:18" and round(got40.box.x) == 1728 and 350 <= got40.box.y <= 360,
+        t40_full.fought, any("指定点位都已打满" in m for m in t40_full.infos),
+        "荒弃平原" in note40 and not texts.plain(note40), again40,
+        doc40.get("Only Farm These Nests"), doc40.get("Which to Farm"),
+        bad40 is not None and not texts.plain(str(bad40)),
+    ), (True, [], True, True, "", "荒弃平原", ["Tacet Discord Nest"], True))
 
 
 # =============================================================================

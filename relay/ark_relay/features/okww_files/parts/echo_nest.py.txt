@@ -1,4 +1,4 @@
-# -- 残象聚落（梦枢天罗 + 落渊南丘）：只刷指定点位、动态读分母与防死循环拉黑 --------
+# -- 残象聚落（按母本 Only Farm These Nests，现行仅刷荒弃平原）：只刷指定点位、动态读分母与防死循环拉黑 --------
 ONLY_NESTS = "Only Farm These Nests"
 KNOWN_DENOMINATORS_KEY = "Known Nest Denominators"
 # 中继写入的母本指路文件路径：ok-script 启动加载 configs/ 时会清掉非默认键，必须回读母本。

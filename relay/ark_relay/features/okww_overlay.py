@@ -13,12 +13,13 @@ from __future__ import annotations
 import ast
 import hashlib
 import inspect
+import json
 import logging
 import re
 from pathlib import Path
 
 from ark_relay.core import config as _config, texts
-from ark_relay.core.config import atomic_write_text, master_config_dir, programdata_path, read_json_loud
+from ark_relay.core.config import atomic_write_text, backup_file, master_config_dir, programdata_path, read_json_loud
 
 log = logging.getLogger("ark.okww_overlay")
 
@@ -169,7 +170,7 @@ def target(okww_dir) -> "Path | None":
 
 
 class OverlayTrouble(Exception):
-    """install() 或 write_master_pointer() 失败时抛出；str(exc) 为白话中文告警句。"""
+    """install()、write_master_pointer() 或 sync_only_nests() 失败时抛出；str(exc) 为白话中文告警句。"""
 
 
 def install(okww_dir) -> str:
@@ -282,6 +283,50 @@ def write_master_pointer(automas_dir) -> str:
         log.debug("写出母本指路文件 %s 失败：%s: %s", MASTER_POINTER, type(exc).__name__, exc)
         raise OverlayTrouble(f"母本目录的指路文件写不了（{cause}），「只刷指定残象聚落」这项设置 OK-WW 跑的时候读不到") from exc
     return ""
+
+
+def sync_only_nests(automas_dir) -> str:
+    """将母本 NightmareNestTask.json 的 Only Farm These Nests 同步为 mastercfg.ONLY_NESTS。
+
+    幂等：已一致或未找到母本文件时直接返回空串；AUTO-MAS 正开着「设置脚本」时暂不覆写；
+    读取损坏、写入失败或读回不一致时抛 OverlayTrouble 触发群报警。
+    """
+    if not automas_dir:
+        return ""
+    d = master_config_dir(automas_dir, "DailyTask.json")
+    if d is None:
+        return ""
+    nest_f = d / "NightmareNestTask.json"
+    if not nest_f.is_file():
+        return ""
+    from ark_relay.core import engine as engine_mod, mastercfg  # noqa: PLC0415
+    want_list = list(mastercfg.ONLY_NESTS)
+    want_val = ",".join(want_list)
+    try:
+        doc = json.loads(nest_f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        cause = _overlay_exc_cn(exc) if isinstance(exc, OSError) else "数据格式坏了"
+        log.debug("读取残象聚落母本 %s 失败：%s: %s", nest_f, type(exc).__name__, exc)
+        raise OverlayTrouble(f"残象聚落设置文件读不了（{cause}），只刷指定点位名单没能同步") from exc
+    if not isinstance(doc, dict):
+        raise OverlayTrouble("残象聚落设置文件格式不对，只刷指定点位名单没能同步")
+    cur_raw = doc.get("Only Farm These Nests")
+    if mastercfg.nest_names(cur_raw) == want_list and str(cur_raw or "").strip() == want_val:
+        return ""
+    if engine_mod.script_config_open():
+        return "AUTO-MAS 正在「设置脚本」，残象聚落点位先不改，下次启动再同步"
+    doc["Only Farm These Nests"] = want_val
+    try:
+        backup_file(nest_f, "nests")
+        atomic_write_text(nest_f, json.dumps(doc, ensure_ascii=False, indent=2))
+        got = json.loads(nest_f.read_text(encoding="utf-8")).get("Only Farm These Nests")
+    except (OSError, ValueError) as exc:
+        cause = _overlay_exc_cn(exc) if isinstance(exc, OSError) else "数据格式坏了"
+        log.debug("写入残象聚落母本 %s 失败：%s: %s", nest_f, type(exc).__name__, exc)
+        raise OverlayTrouble(f"残象聚落设置文件写不进去（{cause}），只刷指定点位名单没能同步") from exc
+    if got != want_val:
+        raise OverlayTrouble("残象聚落设置文件写下去了，但读出来和写的不一样，只刷指定点位名单没能同步")
+    return f"残象聚落只刷点位已改为：{'、'.join(want_list)}"
 
 
 _CORRUPT_REPORT_ERR = "覆盖层启动报告损坏，读不出来"

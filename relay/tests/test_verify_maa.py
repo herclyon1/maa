@@ -865,7 +865,7 @@ def _part_okww_outcome_nest_and_m6():
            (r21.get("okww_error"), [s for s in r21.get("okww_steps", []) if "周本" in s], [s for s in r21.get("okww_step_errors", []) if "周本" in s],
             [(k.label, k.ok, k.detail) for k in okww_checks(t21, expect_nest=False) if "周本" in k.label],
             [s for s in r22.get("okww_steps", []) if "周本" in s], all(k.ok for k in okww_checks(t22, expect_nest=False) if "周本" in k.label), (rt.get("okww_stamina_left"), rt.get("okww_stamina_left_exact")))),
-          ((True, True, True, True, [], []), (False, False, True, True, False, True), (False, False, True, False, False, [True], (True, False, False), (["梦枢天罗", "落渊南丘"], ["梦枢天罗", "落渊南丘"])),
+          ((True, True, True, True, [], []), (False, False, True, True, False, True), (False, False, True, False, False, [True], (True, False, False), (["荒弃平原"], ["梦枢天罗", "落渊南丘"])),
            ((True, False, True, True, []), (False, True, False), (1, True), ([(False, "日志里只有这一句，没写原因")], True), ["Teleport to boss failed"], [(False, "连续 3 次失败，退出本次任务，不再重试")], None),
            ("周本：选了等级后没等到「开启挑战」，没进本，一次没打（等了 10 秒）", [], ["周本（没进本，一次没打，原因见失败于）"], [("周本", False, "没进本，一次没打：选了等级后没等到「开启挑战」")], ["周本（已完成：进本前读到本周 0/3，早已领满，这一趟没领）"], True, (0, False))))
 

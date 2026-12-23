@@ -937,7 +937,9 @@ def _parse_live_step(script: str, log_text: str) -> dict:
                     continue
             elif cls_name == "NightmareNestTask":
                 title = "刷聚落"
-                detail = next((n for n in ("梦枢天罗", "落渊南丘") if n in msg), "")
+                detail = next((n for n in mastercfg.ONLY_NESTS if n in msg), "")
+                if not detail and (nm := re.search(r"nest name:\s*([^\s（(]+)", msg)):
+                    detail = nm.group(1).removesuffix("残象聚落")
             elif cls_name in _OKWW_TASK_UNIFIED:
                 title, place = _OKWW_TASK_UNIFIED[cls_name]
                 if title == "刷体力":

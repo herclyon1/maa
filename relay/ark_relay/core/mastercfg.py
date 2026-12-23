@@ -616,7 +616,7 @@ OKWW_SHOWN: dict[str, tuple[str, ...]] = {
 }
 OKWW_READONLY: dict[str, tuple[str, ...]] = {"NightmareNestTask.json": ("Only Farm These Nests",)}
 # The nests that order names, in list order; the master's value is these joined by ",".
-ONLY_NESTS: tuple[str, ...] = ("梦枢天罗", "落渊南丘")
+ONLY_NESTS: tuple[str, ...] = ("荒弃平原",)
 
 
 def nest_names(raw) -> list[str]:
@@ -736,7 +736,7 @@ def write_okww(automas_dir, path: str, value, okww_dir=None) -> tuple[bool, str]
     is written."""
     name, _, key = str(path).partition("/")
     if key in OKWW_READONLY.get(name, ()):
-        return False, f"{key} 在手机上是只读的（死命令：残象聚落只刷梦枢天罗、落渊南丘）"
+        return False, f"{key} 在手机上是只读的（死命令：残象聚落只刷{'、'.join(ONLY_NESTS)}）"
     if key not in OKWW_SHOWN.get(name, ()):
         return False, f"{path} 不在手机可改的清单里，已拒绝"
     f = okww_file(automas_dir, name)

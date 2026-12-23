@@ -557,7 +557,8 @@ def _stage_patch_okww(cfg, notifier, log) -> None:
         # which is a failure by construction (the ⚠️ title, the group), whatever its
         # words - and must not skip the steps after it or the push.
         for step, arg in ((_overlay.install, okww_at_boot),
-                          (_overlay.write_master_pointer, cfg.automas_dir)):
+                          (_overlay.write_master_pointer, cfg.automas_dir),
+                          (_overlay.sync_only_nests, cfg.automas_dir)):
             try:
                 if line := step(arg):
                     notes.append(line)
