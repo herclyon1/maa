@@ -1547,6 +1547,7 @@ def _part_gameupdate_wait_and_restore():
         {"name": "早班", "times": ["09:00"], "kinds": ["MAA", "OK-WW", "MaaEnd"], "items": ["s1"]},
         {"name": "晚班", "times": ["21:30"], "kinds": ["MAA"], "items": ["s1"]},
     ]
+    from ark_relay.core import plan as _plan
     with patched(_plan, schedule=ev_sched):
         gu.boot_check(cfg_ev, budget_s=600, now=T(22, 21, 20),
                       maint_sources={"鸣潮": lambda n: (T(22, 4), T(22, 11), "4.0维护")}, hint=lambda n: "")
@@ -2137,12 +2138,12 @@ def _part_automas_venv_hooks():
         boot_stages._contract_after_update(types.SimpleNamespace(automas_dir=root), None, lg, "v5.2.0")
     check("payload hashes/imports, heal lifecycle & _stage_automas_jobfix", (
         hashlib.sha256(jf.payload("zz_automas_job_fix.py")).hexdigest(),
-        [jf.payload(f"zz_automas_{n}.pth") for n in ("job_fix", "training_first")],
+        [jf.payload(f"zz_automas_{n}.pth") for n in ("job_fix", "training_first", "launcher_popup")],
         all(sorted(["_virtualenv.pth", "pywin32.pth", f"zz_automas_{n}.pth"])[-1] == f"zz_automas_{n}.pth"
-            for n in ("job_fix", "training_first")),
+            for n in ("job_fix", "training_first", "launcher_popup")),
         [sorted([n.names[0].name for n in ast.parse(jf.payload(fn).decode()).body if isinstance(n, ast.Import)]
                 + [n.module for n in ast.parse(jf.payload(fn).decode()).body if isinstance(n, ast.ImportFrom)])
-         for fn in ("zz_automas_job_fix.py", "zz_automas_training_first.py")],
+         for fn in ("zz_automas_job_fix.py", "zz_automas_training_first.py", "zz_automas_launcher_popup.py")],
         (jf.site_dir(None), jf.heal(None), jf.site_dir(bare), jf.heal(bare)), w_all,
         [(site / n).read_bytes() == jf.payload(n) for n in jf.FILES], w_id, mt_ok, w_one, "读回来不一样" in err_rb,
         [(lv, "补回去了" in m and "zz_automas_job_fix.py" in m) for lv, m in r_heal], r_sil,
@@ -2150,9 +2151,9 @@ def _part_automas_venv_hooks():
         (site / "zz_automas_job_fix.py").read_bytes() == jf.payload("zz_automas_job_fix.py"),
         any("调度程序升级到 v5.2.0 后" in m for _, m in lines),
     ), ("ae909e99f639eb6d69622010ffe5be0e9b2b29c627852c18a4e6f8666a907a58",
-        [b"import zz_automas_job_fix\n", b"import zz_automas_training_first\n"], True,
-        [["datetime", "os", "sys"], ["copy", "datetime", "os", "sys"]],
-        (None, [], None, []), list(jf.FILES), [True] * 4, [], True, ["zz_automas_job_fix.pth"], True,
+        [b"import zz_automas_job_fix\n", b"import zz_automas_training_first\n", b"import zz_automas_launcher_popup\n"], True,
+        [["datetime", "os", "sys"], ["copy", "datetime", "os", "sys"], ["datetime", "os", "re", "shutil", "sys", "time"]],
+        (None, [], None, []), list(jf.FILES), [True] * 6, [], True, ["zz_automas_job_fix.pth"], True,
         [(logging.INFO, True)], [], [(logging.WARNING, True)], [(logging.WARNING, True)], True, True))
 
     # 2. zz_automas_training_first: add_training_first, _install(io) & meta_path finder
@@ -2257,6 +2258,87 @@ def _part_automas_venv_hooks():
     ), ([], [YES, YES, YES, YES, NO, NO, NO], ["已挂上：", "基建换班"], {"训练室先续练"},
         "没插「训练室先续练」：基建任务「基建换班」的房间里没勾训练室", YES, (str(maa_cfg), {"a": 1}), True,
         "没挂上：app.utils.io 里找不到 write_file，这一趟不会插「训练室先续练」", (True, True, False, YES, ["已挂上：", "基建换班"])))
+
+    # 3. zz_automas_launcher_popup (#290): 鸣潮 4.0 更新游戏提醒(全量/精简)自动确认 + 进度条遮字防掉帧 + 真实进度心跳
+    lp_src = jf.payload("zz_automas_launcher_popup.py").decode()
+    ns_lp: dict = {}
+    exec(compile(lp_src.split("\ntry:\n    for _m in LAUNCHER_MODULES:")[0], "zz_automas_launcher_popup.py", "exec"), ns_lp)
+    ocr_0948 = [
+        ("更新游戏提醒", (565, 317, 158, 23)),
+        ("游戏已支持全量/精简资源更新，", (564, 394, 298, 20)),
+        ("下载资源", (566, 452, 82, 20)),
+        ("全量", (587, 512, 52, 26)),
+        ("30.34GB", (826, 512, 103, 27)),
+        ("精简", (990, 510, 55, 30)),
+        ("16.84GB", (1232, 513, 101, 23)),
+        ("开始更新", (1249, 754, 81, 24)),
+        ("高清", (1770, 887, 42, 18)),
+        ("更新", (1626, 940, 64, 33)),
+    ]
+    ocr_busy_1 = [("高清=", (1766, 884, 70, 24)), ("下载中", (1591, 937, 145, 40)), ("11.3MB/s(1.1GB/30.3GB)3.75%", (1521, 1008, 323, 23))]
+    ocr_busy_drop = [("高清=", (1767, 883, 69, 25)), ("00:43:153.88%", (1685, 1010, 159, 19))]
+    ocr_busy_2 = [("高清=", (1766, 884, 70, 24)), ("下载中", (1591, 937, 145, 40)), ("11.2MB/s(3.5GB/30.3GB)11.61%", (1510, 1010, 334, 19))]
+
+    plan_full = ns_lp["find_update_confirm_plan"](ocr_0948, free_bytes=int(116.69 * (1024 ** 3)))
+    plan_lite = ns_lp["find_update_confirm_plan"](ocr_0948, free_bytes=int(24.0 * (1024 ** 3)))
+    plan_none = ns_lp["find_update_confirm_plan"]([("高清", (1770, 887, 42, 18)), ("更新", (1626, 940, 64, 33))], free_bytes=10 ** 11)
+
+    lp_clock = [100.0]
+    lp_free = [int(116.69 * (1024 ** 3))]
+    lp_clicks, lp_logs, lp_frames = [], [], [ocr_0948, ocr_busy_1, ocr_busy_drop, ocr_busy_1, ocr_busy_2]
+    fake_ls = types.ModuleType("app.task.Okww.tools.launcher_start")
+    fake_ls._ACTION_ROI = (1240, 820, 1920, 1080)
+    fake_ls._items_in_roi = lambda items, roi: [it for it in items if roi[0] <= it[1][0] + it[1][2] / 2 <= roi[2] and roi[1] <= it[1][1] + it[1][3] / 2 <= roi[3]]
+    fake_ls._find_busy_box = lambda items: next((b for t, b in items if "预" not in t and any(k in t for k in ("下载中", "下载", "校验解压"))), None)
+    fake_ls._download_progress_texts = lambda items: tuple(re.sub(r"\d{1,}:\d{2}(?::\d{2})*", "", t) for t, _ in items if any(k in t for k in ("%", "MB", "GB", "KB")))
+    fake_ls._read_texts = lambda hwnd: lp_frames.pop(0) if len(lp_frames) > 1 else lp_frames[0]
+    fake_ls._click_box = lambda hwnd, box, **kw: lp_clicks.append((hwnd, box))
+    ns_lp["_install"](fake_ls, clock=lambda: lp_clock[0], disk_free_fn=lambda _p: lp_free[0])
+
+    def start_game_via_launcher(launcher_path, on_log=None, stop_event=None, client_path=None):
+        return fake_ls._read_texts(722314)
+
+    got_after_click = start_game_via_launcher("D:/Wuthering Waves/launcher.exe", on_log=lp_logs.append)
+    # 进度掉帧帧（无「下载中」，仅 00:43:153.88%）仍应被包裹后的 _find_busy_box 判为忙碌，且带按钮或预下载不误判
+    busy_drop_hit = fake_ls._find_busy_box(ocr_busy_drop)
+    busy_preload_hit = fake_ls._find_busy_box([("预下载 50%", (1500, 940, 100, 30))])
+    busy_with_start = fake_ls._find_busy_box([("进入游戏", (1600, 940, 100, 30)), ("100%", (1500, 1000, 60, 20))])
+    # 进度停滞（仍为 ocr_busy_1 的 3.75%）即使过 200s 也不发心跳；进度推进到 11.61% 且满 180s 发一行心跳
+    lp_clock[0] = 310.0
+    start_game_via_launcher("D:/Wuthering Waves/launcher.exe", on_log=lp_logs.append)  # consumes ocr_busy_drop (3.88% -> 推进心跳 1)
+    lp_clock[0] = 520.0
+    lp_frames[:] = [ocr_busy_drop, ocr_busy_2]
+    start_game_via_launcher("D:/Wuthering Waves/launcher.exe", on_log=lp_logs.append)  # same 3.88% -> 零心跳
+    lp_clock[0] = 530.0
+    start_game_via_launcher("D:/Wuthering Waves/launcher.exe", on_log=lp_logs.append)  # 11.61% -> 推进心跳 2
+
+    # 磁盘不足全量包时自动先点「精简」再点「开始更新」
+    lp_free[0] = int(24.0 * (1024 ** 3))
+    lp_clock[0] = 900.0
+    lp_frames[:] = [ocr_0948, ocr_busy_1]
+    start_game_via_launcher("D:/Wuthering Waves/launcher.exe", on_log=lp_logs.append)
+
+    check("launcher_popup (#290): 4.0 full/lite modal, progress-bar OCR drop & 180s progress heartbeat", (
+        (plan_full["tier"], plan_full["tier_box"], plan_full["confirm_box"], plan_full["full_gb"], plan_full["lite_gb"]),
+        (plan_lite["tier"], plan_lite["tier_box"], plan_lite["confirm_box"]),
+        plan_none,
+        got_after_click == ocr_busy_1,
+        busy_drop_hit,
+        busy_preload_hit,
+        busy_with_start,
+        lp_clicks,
+        [("资源更新确认弹窗（全量 30.34GB）" in m, "推进中" in m, "切换为「精简」" in m) for m in lp_logs],
+    ), (
+        ("全量", None, (1249, 754, 81, 24), 30.34, 16.84),
+        ("精简", (990, 510, 55, 30), (1249, 754, 81, 24)),
+        None,
+        True,
+        (1685, 1010, 159, 19),
+        None,
+        None,
+        [(722314, (1249, 754, 81, 24)), (722314, (990, 510, 55, 30)), (722314, (1249, 754, 81, 24))],
+        [(True, False, False), (False, True, False), (False, True, False), (False, False, True), (False, False, False)],
+    ))
 
 
 # ------------------------------------------------------------ 9. mastercfg YAML, masuser pick & beta.3 layout

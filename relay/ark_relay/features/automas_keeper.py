@@ -130,7 +130,8 @@ def _tasklist() -> "bytes | None":
 # 注：旧雷电 ADB 端口兜底补丁 zz_automas_ld_adb 已随 AUTO-MAS v5.10 切至官方 ldplayer_adapter 归档移除。
 SITE_PACKAGES = ("runtime", "environment", "venv", "Lib", "site-packages")
 FILES = ("zz_automas_job_fix.py", "zz_automas_job_fix.pth",
-         "zz_automas_training_first.py", "zz_automas_training_first.pth")
+         "zz_automas_training_first.py", "zz_automas_training_first.pth",
+         "zz_automas_launcher_popup.py", "zz_automas_launcher_popup.pth")
 _PAYLOAD = Path(__file__).with_name("automas_files")
 
 

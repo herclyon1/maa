@@ -1,0 +1,383 @@
+# AUTO-MAS 本机兜底（2026-12-23，#290）：鸣潮 4.0「更新游戏提醒（全量/精简资源）」弹窗自动放行 + 启动器长下载防掉帧与心跳。
+# 起因（2026-12-23 09:19–09:54 早班一手日志 okww-launcher-start/launcher-detail-20261223-091906-577734.log）：
+#   1. 鸣潮 4.0 官方启动器点击右下角「更新」后，居中弹出新版「更新游戏提醒」遮罩框（默认选中「全量 30.34GB」，
+#      右侧「精简 16.84GB」，底部按钮「开始更新」位于 1080p 坐标 (1249, 754 81x24)，在右下角 _ACTION_ROI 之外）。
+#      上游 app.task.Okww.tools.launcher_start 仅识别标题为「提示」的确定/忽略框，漏识该弹窗，导致空等 510+ 轮卡住早班。
+#   2. 下载进行中（如 09:54:23 第 615 轮），绿色进度条填充底色变化会导致单帧 OCR 漏识「下载中」、仅识出「00:43:153.88%」，
+#      上游 _find_busy_box 返回 None 会误清空 busy_since 与进度基准。
+#   3. 30GB+ 大版本下载与校验解压常超 20 分钟，上游仅在进入忙碌态首帧写一行 on_log 便全程静默 continue，
+#      易令中继 runwatch 满 20 分钟误判日志停滞；此处仅在剥离计时后的真实进度（百分比/体积/速度）推进时每 180 秒补一行进度日志，
+#      若真实卡死 0 进展则绝不发心跳，保留原有卡死告警。
+# 为什么放 venv site-packages：auto-mas-runtime 每次启动都会还原 D:\ark\automas\repo，直接改 repo 会被冲掉。
+import os
+import re
+import shutil
+import sys
+import time
+from datetime import datetime
+
+LAUNCHER_MODULES = (
+    "app.task.Okww.tools.launcher_start",
+    "app.task.MaaEnd.tools.launcher_start",
+    "app.task.OkNte.tools.launcher_start",
+)
+# 居中弹窗识别区（1080p 客户端坐标空间），严格避开右下角动作区 (1240, 820, 1920, 1080) 的「更新」主按钮。
+MODAL_ROI = (420, 200, 1520, 830)
+MODAL_HEADER_CUES = ("更新游戏提醒", "选择更新资源", "全量/精简", "选择合适的资源")
+MODAL_CONFIRM_EXACT = ("开始更新", "确认更新", "继续更新", "立即更新")
+MODAL_REJECT_WORDS = ("取消", "暂不", "退出", "关闭")
+ACTION_BUTTON_WORDS = ("进入游戏", "开始游戏", "更新")
+
+MODAL_CLICK_COOLDOWN_SECONDS = 10.0
+MODAL_CLICK_LIMIT = 4
+FULL_DISK_MARGIN_GB = 5.0
+LITE_DISK_MARGIN_GB = 2.0
+HEARTBEAT_INTERVAL_SECONDS = 180.0
+
+_SIZE_GB_RE = re.compile(r"(\d+(?:\.\d+)?)\s*GB", re.IGNORECASE)
+_PCT_RE = re.compile(r"\d+(?:\.\d+)?%")
+
+# hwnd -> [点击次数, 上次点击 monotonic 秒]
+_modal_state = {}
+# hwnd -> [上次剥离计时后的进度元组, 上次写日志 monotonic 秒]
+_progress_state = {}
+
+
+def _diag_fallback(text):
+    """宿主日志尚未就绪时的诊断兜底输出（stderr + ProgramData/ark-relay/automas-hooks.log）。"""
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [zz_automas_launcher_popup] {text}\n"
+    try:
+        sys.stderr.write(line)
+    except Exception:
+        pass
+    try:
+        base = os.environ.get("ProgramData") or ""
+        if base:
+            log_dir = os.path.join(base, "ark-relay")
+            if os.path.isdir(log_dir):
+                with open(os.path.join(log_dir, "automas-hooks.log"), "a", encoding="utf-8") as fh:
+                    fh.write(line)
+    except Exception:
+        pass
+
+
+def _log_host(text, warning=False):
+    """优先写入 AUTO-MAS 宿主日志，失败退回本地诊断日志。"""
+    try:
+        from app.utils import get_logger
+
+        lg = get_logger("启动器更新弹窗兜底")
+        (lg.warning if warning else lg.info)(text)
+    except Exception:
+        _diag_fallback(text)
+
+
+def _box_center(box):
+    x, y, w, h = box
+    return x + w / 2.0, y + h / 2.0
+
+
+def _in_roi(box, roi):
+    cx, cy = _box_center(box)
+    left, top, right, bottom = roi
+    return left <= cx <= right and top <= cy <= bottom
+
+
+def _disk_free_bytes(target_path):
+    """读取游戏或启动器所在磁盘分区可用字节数；路径尚不存在时向上找已存在父目录。"""
+    if not target_path:
+        return None
+    try:
+        cur = os.path.abspath(str(target_path))
+        while cur and not os.path.exists(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return int(shutil.disk_usage(cur).free)
+    except Exception:
+        return None
+
+
+def find_update_confirm_plan(items, free_bytes=None):
+    """在 1080p OCR 条目列表里识别资源选择/更新确认弹窗与点击方案。
+
+    命中时返回字典：
+        {"confirm_box": box, "confirm_text": str, "tier": "全量"|"精简",
+         "tier_box": box|None, "full_gb": float|None, "lite_gb": float|None}
+    未命中返回 None。默认保持启动器预选的「全量」，仅在磁盘空间不足全量包但够精简包时先点「精简」。
+    """
+    if not items:
+        return None
+    modal_items = [(str(t or ""), box) for t, box in items if _in_roi(box, MODAL_ROI)]
+    if not modal_items:
+        return None
+    texts = [t.strip() for t, _ in modal_items if t and t.strip()]
+    has_cue = (
+        any(cue in t for t in texts for cue in MODAL_HEADER_CUES)
+        or (any("下载资源" in t for t in texts) and any(("全量" in t or "精简" in t) for t in texts))
+        or (any(t == "全量" for t in texts) and any(t == "精简" for t in texts))
+    )
+    if not has_cue:
+        return None
+
+    confirm_box = None
+    confirm_text = ""
+    for raw_t, box in modal_items:
+        t = raw_t.strip()
+        _, cy = _box_center(box)
+        if cy < 480 or any(bad in t for bad in MODAL_REJECT_WORDS):
+            continue
+        if t in MODAL_CONFIRM_EXACT:
+            confirm_box, confirm_text = box, t
+            break
+        if confirm_box is None and any(k in t for k in MODAL_CONFIRM_EXACT):
+            confirm_box, confirm_text = box, t
+    if confirm_box is None:
+        return None
+
+    lite_box = None
+    full_gb = None
+    lite_gb = None
+    for raw_t, box in modal_items:
+        t = raw_t.strip()
+        cx, cy = _box_center(box)
+        if lite_box is None and ("精简" in t) and cx >= 880 and 430 <= cy <= 640:
+            lite_box = box
+        if 430 <= cy <= 620:
+            m = _SIZE_GB_RE.search(t)
+            if m:
+                val = float(m.group(1))
+                if cx < 960 and full_gb is None:
+                    full_gb = val
+                elif cx >= 960 and lite_gb is None:
+                    lite_gb = val
+
+    tier = "全量"
+    tier_box = None
+    if free_bytes is not None and full_gb is not None:
+        free_gb = float(free_bytes) / float(1024 ** 3)
+        if (
+            free_gb < full_gb + FULL_DISK_MARGIN_GB
+            and lite_box is not None
+            and (lite_gb is None or free_gb >= lite_gb + LITE_DISK_MARGIN_GB)
+        ):
+            tier = "精简"
+            tier_box = lite_box
+
+    return {
+        "confirm_box": confirm_box,
+        "confirm_text": confirm_text,
+        "tier": tier,
+        "tier_box": tier_box,
+        "full_gb": full_gb,
+        "lite_gb": lite_gb,
+    }
+
+
+def _caller_context():
+    """从调用栈提取 start_game_via_launcher 的局部变量（on_log / stop_event / 路径）。"""
+    for depth in (1, 2, 3, 4):
+        try:
+            frame = sys._getframe(depth)
+        except ValueError:
+            break
+        if frame.f_code.co_name == "start_game_via_launcher":
+            loc = frame.f_locals
+            return (
+                loc.get("on_log"),
+                loc.get("stop_event"),
+                loc.get("client_path") or loc.get("launcher_path"),
+            )
+    return None, None, None
+
+
+def _emit(on_log, text):
+    if callable(on_log):
+        try:
+            on_log(text)
+            return
+        except Exception:
+            pass
+    _log_host(text)
+
+
+def _action_items_of(module, items):
+    fn_action = getattr(module, "_items_in_action_roi", None)
+    if callable(fn_action):
+        return fn_action(items)
+    fn_roi = getattr(module, "_items_in_roi", None)
+    roi = getattr(module, "_ACTION_ROI", None)
+    if callable(fn_roi) and roi is not None:
+        return fn_roi(items, roi)
+    return []
+
+
+def _maybe_log_progress(module, hwnd, items, on_log, now):
+    """忙碌下载/校验期间仅当真实进度文本变化且满 180 秒时打一行进度心跳。"""
+    find_busy = getattr(module, "_find_busy_box", None)
+    dl_texts = getattr(module, "_download_progress_texts", None)
+    if not callable(find_busy) or not callable(dl_texts):
+        return
+    action_items = _action_items_of(module, items)
+    if find_busy(action_items) is None:
+        _progress_state.pop(hwnd, None)
+        return
+    prog = tuple(str(s).strip() for s in dl_texts(action_items) if str(s).strip())
+    if not prog:
+        return
+    prev = _progress_state.get(hwnd)
+    if prev is None:
+        _progress_state[hwnd] = [prog, now]
+        return
+    last_prog, last_ts = prev
+    if prog != last_prog and (now - last_ts) >= HEARTBEAT_INTERVAL_SECONDS:
+        _progress_state[hwnd] = [prog, now]
+        _emit(on_log, "官方启动器下载/校验推进中: " + " / ".join(prog[:3]))
+
+
+def _wrap_find_busy_box(orig_find_busy):
+    """进度条动画遮住「下载中」字样但右下角仍有非预下载真实百分比时，继续视为忙碌下载态。"""
+    if getattr(orig_find_busy, "_ark_popup_busy", False):
+        return orig_find_busy
+
+    def find_busy_box(items):
+        box = orig_find_busy(items)
+        if box is not None or not items:
+            return box
+        if any(w in str(t or "") for t, _ in items for w in ACTION_BUTTON_WORDS):
+            return None
+        for raw_t, item_box in items:
+            t = str(raw_t or "")
+            if "预" in t:
+                continue
+            if _PCT_RE.search(t):
+                return item_box
+        return None
+
+    find_busy_box._ark_popup_busy = True
+    return find_busy_box
+
+
+def _install(module, clock=time.monotonic, disk_free_fn=_disk_free_bytes):
+    """向单个 launcher_start 模块挂载更新确认弹窗自动点击、进度掉帧保护与真实进度心跳。"""
+    where = getattr(module, "__name__", "?")
+    orig_read = getattr(module, "_read_texts", None)
+    click_box = getattr(module, "_click_box", None)
+    if not callable(orig_read) or not callable(click_box):
+        _log_host(f"没挂上：{where} 缺少 _read_texts 或 _click_box", warning=True)
+        return False
+    if getattr(orig_read, "_ark_launcher_popup", False):
+        return True
+
+    orig_busy = getattr(module, "_find_busy_box", None)
+    if callable(orig_busy):
+        module._find_busy_box = _wrap_find_busy_box(orig_busy)
+
+    def read_texts(hwnd):
+        items = orig_read(hwnd)
+        try:
+            now = float(clock())
+            on_log, stop_event, target_path = _caller_context()
+            free_b = disk_free_fn(target_path) if callable(disk_free_fn) else None
+            plan = find_update_confirm_plan(items, free_bytes=free_b)
+            if plan is not None:
+                clicks, last_ts = _modal_state.get(hwnd, (0, None))
+                if clicks < MODAL_CLICK_LIMIT and (
+                    last_ts is None or (now - last_ts) >= MODAL_CLICK_COOLDOWN_SECONDS
+                ):
+                    if plan["tier_box"] is not None:
+                        _emit(on_log, "磁盘剩余空间不足全量包，切换为「精简」资源包...")
+                        click_box(hwnd, plan["tier_box"], after_sleep=0.8, stop_event=stop_event)
+                    size_note = (
+                        f"（{plan['tier']} {plan['lite_gb' if plan['tier'] == '精简' else 'full_gb']}GB）"
+                        if plan.get("lite_gb" if plan["tier"] == "精简" else "full_gb") is not None
+                        else f"（{plan['tier']}）"
+                    )
+                    _emit(
+                        on_log,
+                        f"检测到启动器资源更新确认弹窗{size_note}，点击「{plan['confirm_text']}」开始下载...",
+                    )
+                    click_box(hwnd, plan["confirm_box"], after_sleep=2.5, stop_event=stop_event)
+                    _modal_state[hwnd] = (clicks + 1, float(clock()))
+                    _progress_state.pop(hwnd, None)
+                    items = orig_read(hwnd)
+            else:
+                _modal_state.pop(hwnd, None)
+            _maybe_log_progress(module, hwnd, items, on_log, float(clock()))
+        except Exception as exc:
+            # 业务停止信号（如 _LaunchCancelled）必须原样透传，不能吞掉取消动作
+            if type(exc).__name__ == "_LaunchCancelled":
+                raise
+            _log_host(f"处理启动器弹窗兜底时出错 {type(exc).__name__}: {exc}", warning=True)
+        return items
+
+    read_texts._ark_launcher_popup = True
+    module._read_texts = read_texts
+    _log_host(f"已挂上：{where} 启动器资源更新确认弹窗放行与长下载进度心跳")
+    return True
+
+
+def _all_installed():
+    return all(
+        getattr(getattr(sys.modules.get(m), "_read_texts", None), "_ark_launcher_popup", False)
+        for m in LAUNCHER_MODULES
+    )
+
+
+class _WhenImported:
+    """目标 launcher_start 模块尚未导入时挂在 sys.meta_path，首次导入时自动包裹。"""
+
+    def find_spec(self, name, path=None, target=None):
+        if name not in LAUNCHER_MODULES:
+            return None
+        if getattr(getattr(sys.modules.get(name), "_read_texts", None), "_ark_launcher_popup", False):
+            return None
+        try:
+            sys.meta_path.remove(self)
+            import importlib.util
+
+            spec = importlib.util.find_spec(name)
+        except Exception as exc:
+            _diag_fallback(f"查找模块 {name} 失败：{type(exc).__name__}: {exc}")
+            return None
+        finally:
+            if self not in sys.meta_path and not _all_installed():
+                sys.meta_path.insert(0, self)
+        if spec is None or spec.loader is None:
+            return spec
+        real = spec.loader
+
+        class _Loader:
+            def create_module(self, s):
+                return real.create_module(s)
+
+            def exec_module(self, module):
+                real.exec_module(module)
+                try:
+                    _install(module)
+                except Exception as exc:
+                    _log_host(f"挂载 {getattr(module, '__name__', '?')} 失败：{type(exc).__name__}: {exc}", warning=True)
+                if _all_installed():
+                    try:
+                        sys.meta_path.remove(_finder)
+                    except ValueError:
+                        pass
+
+            def __getattr__(self, attr):
+                return getattr(real, attr)
+
+        spec.loader = _Loader()
+        return spec
+
+
+_finder = _WhenImported()
+
+try:
+    for _m in LAUNCHER_MODULES:
+        if _m in sys.modules:
+            _install(sys.modules[_m])
+    if not _all_installed() and _finder not in sys.meta_path:
+        sys.meta_path.insert(0, _finder)
+except Exception as _exc:
+    _diag_fallback(f"启动初始化失败：{type(_exc).__name__}: {_exc}")
