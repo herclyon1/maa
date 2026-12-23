@@ -997,7 +997,28 @@ def _part_wuwa_posters_bili_and_history():
         (win36, "身赴三途", "景燃", span36), (win36, "雪色所映千般未来", "绯雪", span36), (win36, "纵使星光于无穷远", "莫宁", span36),
         (win36, "仙风玉影水天清", "清宵", None), (win36, "予明日以谎言", "达妮娅", None),
         (win40, "沙与泪的晨曲", "露希尔", span40), (win40_shop, "沙与泪的晨曲", "露希尔", None),
+        ([Line("2027年1月14日10：00、2027年2月1日11：59（服务器时间）", 195, 8282, 673, 25), Line("露希尓UP!R", 158, 8946, 128, 30)], "沙与泪的晨曲", "露希尔", span40),
     ]
+    # 跨图结构化根治回归：即使卡池长图上的艺术字池名漏识、二字角色名被 OCR 误识为「清舀UP!R」，凭首张总览图日历列（沙与泪的晨曲 / 仙风玉影水天清 + 2027·01·14）+ 第二张『第二阶段角色/武器活动唤取』结构化标题也能精准定位，且绝不误配他版池名或把「安可」误配成「安娜」
+    ov40_card1 = [
+        Line("沙与泪的晨曲", 1270, 510, 257, 41),
+        Line("仙风玉影水天清", 1270, 560, 257, 41),
+        Line("2027·01·14", 1238, 340, 138, 24),
+        Line("1月14日后开放", 1275, 2515, 185, 21),
+    ]
+    ov40_card2_blind = [
+        Line("：第二阶段角色/武器活动唤取．", 260, 8223, 541, 37),
+        Line("2027年1月14日10：00、2027年2月1日11：59（服务器时间）", 195, 8282, 673, 25),
+        Line("清舀UP!R", 158, 10031, 108, 30),
+    ]
+    tr_ov = Trace.new()
+    fake_post_ov = lambda *a, **k: ("https://www.kurobbs.com/mc/post/1", "4.0版本资讯", [("https://kuro/1.jpg", 1000, 4000), ("https://kuro/2.jpg", 1000, 20000)])
+    no_bili_ov = lambda u, c: {"code": 0, "data": {"items": [], "has_more": False, "offset": ""}}
+    rd_ov = lambda u: ov40_card1 if u.endswith("1.jpg") else ov40_card2_blind
+    with patched(_b, _kuro_poster=fake_post_ov):
+        assert wuwa._wuwa_poster_span("4.0", "沙与泪的晨曲", "露希尔", D(2026, 12, 23, 12), rd_ov, tr_ov, bili=no_bili_ov, site=False) == span40
+        assert wuwa._wuwa_poster_span("4.0", "仙风玉影水天清", "清宵", D(2026, 12, 23, 12), rd_ov, Trace.new(), bili=no_bili_ov, site=False) == span40
+        assert wuwa._wuwa_poster_span("4.0", "身赴三途", "景燃", D(2026, 12, 23, 12), rd_ov, Trace.new(), bili=no_bili_ov, site=False) is None
     sc, pl = _b.strip_plan(733, 10000)
     buf, seen_sz = io.BytesIO(), []
     Image.new("RGB", (733, 3000), "white").save(buf, format="PNG")

@@ -2625,6 +2625,42 @@ def _part_farm_hook_and_boss_material():
         bt_flaky.steps.append("fight")
         if fl[0]: fl[0] -= 1; raise RuntimeError("not in combat")
     bt_flaky.combat_once = _fl_fight; bt_flaky.teleport_to_heal = lambda: bt_flaky.steps.append("heal")
+
+    # 4.0 根治回归：整屏 OCR 漏掉小号角标（.:）时，自动切 4 参数局部行带高分裁剪读出 14/46，兼容提前开放「单人挑战」详情页与详情弹窗「拥有」兜底
+    bt_crop = _btask(owned=44)
+    _orig_crop_ocr = bt_crop.ocr
+    def _ocr_crop_full(*args, box=None, **k):
+        sc = bt_crop.st["sc"]
+        if sc == "page":
+            if len(args) == 4:
+                x1, _y1, x2, _y2 = args
+                if x1 >= 0.45 and x2 <= 0.85:
+                    return [_Box(f"{bt_crop.st['owned']}/46", 220, 40, 68, 22)]
+                if x1 >= 0.78:
+                    return [_Box("直接挑战", 60, 28, 120, 33)]
+            return [b for b in PAGE if b.name not in ("1/46", "莉莉")] + [_Box("莉莉", 288, 190, 120, 33), _Box(".:", 1430, 455, 20, 20)]
+        if sc == "solo_detail":
+            return [_Box("单人挑战", 1620, 960, 140, 38)]
+        return _orig_crop_ocr(box=box, **k)
+    bt_crop.ocr = _ocr_crop_full
+    solo_state = [False]
+    bt_crop.find_one = lambda feat: solo_state[0] if feat == "team_start_challenge" else None
+    _orig_cbox = bt_crop.click_box
+    def _cbox_solo(b, **k):
+        _orig_cbox(b, **k)
+        if b.name == "直接挑战":
+            bt_crop.st["sc"] = "solo_detail"
+        elif b.name == "单人挑战":
+            solo_state[0] = True
+            bt_crop.st["sc"] = "world"
+    bt_crop.click_box = _cbox_solo
+
+    # #293 回归：TacetTask 下输出的中文「强敌领奖：出错...」直接归口为「培养目标强敌：...」，绝不误报未登记无音区英文错
+    from ark_relay.features import outcome as _out_mod
+    unreg_before = len(_out_mod._OKWW_UNTRANSLATED)
+    said_boss_err = _out_mod._okww_say("TacetTask", "强敌领奖：出错，剩下的体力不刷（无音区关着）: 培养目标页异常。整屏读到 a | b", "RuntimeError")
+    unreg_after = len(_out_mod._OKWW_UNTRANSLATED)
+
     check("强敌领奖 scenarios", (
         (real_boss(bt1), bt1.info.get("used stamina"), ("f", False) in bt1.steps),
         (real_boss(bt2), bt2.info.get("used stamina")),
@@ -2635,8 +2671,11 @@ def _part_farm_hook_and_boss_material():
         real_boss(bt_gone),
         (real_boss(bt_no_tab), "fight" in bt_no_tab.steps),
         (real_boss(bt_flaky), bt_flaky.steps.count("heal")),
+        (real_boss(bt_crop), bt_crop.info.get("used stamina"), any(s[0] == "box" and s[1] == "单人挑战" for s in bt_crop.steps if isinstance(s, tuple))),
+        (said_boss_err.startswith("培养目标强敌："), "整屏读到" not in said_boss_err, unreg_after == unreg_before),
     ), (("complete", 60, True), ("short", 300), ("off", False, True), ("short", [], True),
-        True, True, "complete", ("complete", False), ("complete", 1)))
+        True, True, "complete", ("complete", False), ("complete", 1),
+        ("complete", 60, True), (True, True, True)))
     os.remove(bf)
 
 

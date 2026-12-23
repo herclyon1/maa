@@ -1,13 +1,60 @@
 # -- 培养目标强敌突破材料专刷（仅当标记文件存在时接管日常体力） ---------------------
 # 每圈回到 F2「素材获取 → 培养目标」读取已有/需求数量，刷满即自动停手且不误刷无音区。
+import unicodedata as _unicodedata
+
 BOSS_MATERIAL_FILE = r"C:\ProgramData\ark-okww-boss-material.json"
 BOSS_LINE = "强敌领奖："
 _BOSS_ROW_DEFAULT = "共鸣者突破材料"
-_COUNT_RE = re.compile(r"(\d{1,3})\s*[/／]\s*(\d{1,3})")
+_COUNT_RE = re.compile(r"(\d{1,4})\s*[/／]\s*(\d{1,4})")
+_OWNED_DETAIL_RE = re.compile(r"拥有[:：]?\s*(\d{1,6})")
 _BOSS_MAX_LAPS = 12         # 单趟最大圈数上限，防死循环
 _BOSS_MAX_REVIVES = 3       # 倒地复活上限，与 TacetTask 保持一致
 _BOOK_MENU = ("讨伐强敌", "无音清剿", "凝素领域", "模拟领域")
 _BOSS_MAX_RETRIES = 2       # 进页或未到宝箱前的最大重进次数
+
+
+def _compact_ocr(val) -> str:
+    return re.sub(r"\s+", "", _unicodedata.normalize("NFKC", str(getattr(val, "name", val) or "")))
+
+
+def _screen_dims(task) -> "tuple[int, int]":
+    sw = int(getattr(task, "width", 0) or 0)
+    sh = int(getattr(task, "height", 0) or 0)
+    if sh <= 0 and callable(getattr(task, "height_of_screen", None)):
+        try:
+            sh = int(task.height_of_screen(1.0) or 0)
+        except Exception:
+            sh = 0
+    if sw <= 0 and callable(getattr(task, "width_of_screen", None)):
+        try:
+            sw = int(task.width_of_screen(1.0) or 0)
+        except Exception:
+            sw = 0
+    return (sw or 1920), (sh or 1080)
+
+
+def _crop_ocr(task, x1: float, y1: float, x2: float, y2: float) -> list:
+    """按归一化区域做原生高分辨率局部 OCR（避免整屏 1080p 缩放压糊图标角标 14/46）；兼容单参测试桩。"""
+    x1, y1 = max(0.0, float(x1)), max(0.0, float(y1))
+    x2, y2 = min(1.0, float(x2)), min(1.0, float(y2))
+    try:
+        return list(task.ocr(x1, y1, x2, y2) or [])
+    except TypeError:
+        box = None
+        if callable(getattr(task, "box_of_screen", None)):
+            try:
+                box = task.box_of_screen(x1, y1, x2, y2)
+            except TypeError:
+                box = None
+        raw = list((task.ocr(box=box) if box is not None else task.ocr()) or [])
+        if box is not None:
+            return raw
+        sw, sh = _screen_dims(task)
+        return [
+            b for b in raw
+            if (x1 * sw - 24) <= getattr(b, "x", 0) <= (x2 * sw + 24)
+            and (y1 * sh - 24) <= getattr(b, "y", 0) <= (y2 * sh + 24)
+        ]
 
 
 def _boss_material_want():
@@ -26,14 +73,14 @@ def _boss_material_want():
 
 def _row_listed(found, row_name):
     """培养目标右侧列表是否仍显示精确名称 `row_name`（避免左侧菜单「产出共鸣者突破材料」误匹配）。"""
-    return any(str(getattr(b, "name", b)).strip() == row_name for b in found)
+    want_c = _compact_ocr(row_name)
+    return any(_compact_ocr(b) == want_c for b in found)
 
 
 def _boss_row(found, row_name):
-    """解析培养目标页上 `row_name` 对应行的 (已有数量, 需求数量, 直接挑战按钮框)。"""
-    def name(b):
-        return str(getattr(b, "name", b)).strip()
-    label = next((b for b in found if name(b) == row_name), None)
+    """解析培养目标页已给出的 OCR 框中 `row_name` 对应行的 (已有数量, 需求数量, 直接挑战按钮框)。"""
+    want_c = _compact_ocr(row_name)
+    label = next((b for b in found if _compact_ocr(b) == want_c), None)
     if label is None:
         return None, None, None
     h = max(getattr(label, "height", 0) or 0, 1)
@@ -41,8 +88,11 @@ def _boss_row(found, row_name):
     def on_line(b, below):
         return b.x > label.x and label.y - h * 1.5 <= b.y <= label.y + h * below
 
-    counts = [(b, m) for b in found if (m := _COUNT_RE.fullmatch(name(b))) and on_line(b, 3.0)]
-    btns = [b for b in found if "直接挑战" in name(b) and on_line(b, 1.5)]
+    counts = [
+        (b, m) for b in found
+        if (m := _COUNT_RE.fullmatch(_compact_ocr(b))) and int(m.group(2)) > 0 and on_line(b, 3.0)
+    ]
+    btns = [b for b in found if "直接挑战" in _compact_ocr(b) and on_line(b, 1.8)]
     owned = need = btn = None
     if counts:
         _, m = min(counts, key=lambda c: abs(c[0].y - label.y))
@@ -50,6 +100,106 @@ def _boss_row(found, row_name):
     if btns:
         btn = min(btns, key=lambda b: abs(b.y - label.y))
     return owned, need, btn
+
+
+def _read_boss_row_smart(task, found, row_name):
+    """两级结构化行解析：整屏未识出小号角标（如 4.0 紫色底纹上 14/46）时自动切行带高分裁剪 OCR，再兜底点开物品详情读『拥有』。"""
+    owned, need, btn = _boss_row(found, row_name)
+    if owned is not None and btn is not None:
+        return owned, need, btn
+
+    want_c = _compact_ocr(row_name)
+    label = next((b for b in found if _compact_ocr(b) == want_c), None)
+    if label is None:
+        lbl_boxes = _crop_ocr(task, 0.35, 0.16, 0.65, 0.80)
+        label = next((b for b in lbl_boxes if _compact_ocr(b) == want_c), None)
+    if label is None:
+        return owned, need, btn
+
+    _, sh = _screen_dims(task)
+    lh = max(getattr(label, "height", 0) or 0, 1)
+    cy = (float(label.y) + lh / 2.0) / float(sh)
+    if not (0.05 <= cy <= 0.95):
+        return owned, need, btn
+
+    if owned is None:
+        q_boxes = _crop_ocr(task, 0.50, max(0.0, cy - 0.045), 0.83, min(1.0, cy + 0.078))
+        q_hits = [
+            (b, m) for b in q_boxes
+            if (m := _COUNT_RE.fullmatch(_compact_ocr(b))) and int(m.group(2)) > 0
+        ]
+        if q_hits:
+            _, m = q_hits[-1]
+            owned, need = int(m.group(1)), int(m.group(2))
+
+    if btn is None:
+        b_boxes = _crop_ocr(task, 0.80, max(0.0, cy - 0.055), 0.98, min(1.0, cy + 0.055))
+        b_hits = [b for b in b_boxes if "直接挑战" in _compact_ocr(b)]
+        if b_hits:
+            btn = b_hits[0]
+
+    # 第二级兜底：若未来某版图标底画彻底遮住斜杠 `/` 导致局部裁剪仍读不出 X/Y，点开图标详情卡读纯文本「拥有：X」
+    if btn is not None and owned is None and callable(getattr(task, "click_relative", None)):
+        task.click_relative(0.76, cy, after_sleep=0.5)
+        try:
+            det_boxes = _crop_ocr(task, 0.20, 0.08, 0.80, 0.90)
+            if any(_compact_ocr(b) == want_c for b in det_boxes):
+                for db in det_boxes:
+                    if m_own := _OWNED_DETAIL_RE.search(_compact_ocr(db)):
+                        owned = int(m_own.group(1))
+                        # 鸣潮「所需材料」仅在尚未凑齐（owned < need）时才列出该行，凑齐后整行自动移除
+                        need = max(46, owned + 1)
+                        break
+        finally:
+            task.click_relative(0.50, 0.94, after_sleep=0.4)
+
+    return owned, need, btn
+
+
+def _enter_boss_challenge(task, btn):
+    """点击「直接挑战」后兼容直进编队页（team_start_challenge）与限时提前开放强敌的中转详情页（单人挑战）。"""
+    task.click_box(btn, after_sleep=1.5)
+    find_one = getattr(task, "find_one", None)
+    if callable(find_one):
+        for _ in range(15):
+            if find_one("team_start_challenge"):
+                break
+            btns = _crop_ocr(task, 0.55, 0.80, 0.96, 0.98)
+            solo = next((b for b in btns if _compact_ocr(b) == "单人挑战"), None)
+            if solo is not None:
+                task.click_box(solo, after_sleep=1.2)
+                for _ in range(15):
+                    if find_one("team_start_challenge"):
+                        break
+                    task.sleep(1)
+                break
+            task.sleep(1)
+    task.click_team_challenge()
+
+
+def _collect_optional_boss_echo(task):
+    """强敌击败后顺手吸收掉在原地的 4C 首领声骸（非阻断兜底，失败不影响领突破材料）。"""
+    pick_echo = getattr(task, "pick_echo", None)
+    if not callable(pick_echo):
+        return
+    try:
+        if pick_echo():
+            return
+        walk_find = getattr(task, "walk_find_echo", None)
+        if callable(walk_find):
+            walk_find(time_out=3.5, backward_time=1.5)
+    except TaskDisabledException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        task.log_info(f"{BOSS_LINE}顺手捡首领声骸未捡到，继续领突破材料（{exc!r}）")
+    finally:
+        send_up = getattr(task, "send_key_up", None)
+        if callable(send_up):
+            for k in ("w", "a", "s", "d"):
+                try:
+                    send_up(k)
+                except Exception:
+                    pass
 
 
 def _boss_material(task):
@@ -129,8 +279,8 @@ def _boss_material(task):
             task.log_error(f"{BOSS_LINE}培养目标不是{want['target']}，不刷强敌，体力这趟不刷。整屏读到 {_names(found) or text[:300]}")
             task.back(after_sleep=1)
             return "off"
-        owned, need, btn = _boss_row(found, want["row"])
-        if not _row_listed(found, want["row"]) and "所需材料" in text:
+        owned, need, btn = _read_boss_row_smart(task, found, want["row"])
+        if not _row_listed(found, want["row"]) and owned is None and btn is None and "所需材料" in text:
             task.log_info(f"{BOSS_LINE}{want['target']}的{want['row']}已经够了（培养目标页上不再列这一行），"
                           f"体力先留着不刷（无音区关着，等定下一个刷什么）")
             task.back(after_sleep=1)
@@ -157,13 +307,21 @@ def _boss_material(task):
             task.log_error(f"{BOSS_LINE}已经打了 {lap} 圈还没停，停下，剩下的体力不刷")
             task.back(after_sleep=1)
             return "laps"
-        task.click_box(btn, after_sleep=3)
-        task.click_team_challenge()
+        _enter_boss_challenge(task, btn)
         try:
             task.wait_in_team_and_world(time_out=120)
-            task.combat_once(target=True)
-            task.walk_to_treasure()
-            task.pick_f(handle_claim=False)
+            try:
+                task.combat_once(wait_combat_time=30, target=True)
+            finally:
+                reset_cs = getattr(task, "reset_combat_state", None)
+                if callable(reset_cs):
+                    reset_cs("boss_material combat ended")
+            _collect_optional_boss_echo(task)
+            for try_idx in range(2):
+                task.walk_to_treasure()
+                task.pick_f(handle_claim=False)
+                if try_idx == 1 or task.wait_until(lambda: "领取奖励" in _screen_text(task), time_out=3, raise_if_not_found=False):
+                    break
         except TaskDisabledException:
             raise
         except CharRevivedException as revived:

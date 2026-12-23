@@ -1793,6 +1793,9 @@ def _okww_say(task: str, msg: str, exc: str, text: str = "", at: "int | None" = 
         # The overlay ended the run as failed and logged why in Chinese.
         why, who = without_screen_dump(msg.split(FAILED_MARK, 1)[1]), task_zh or "某个任务"
         return why if why.startswith(who) else f"{who}：{why}"
+    if msg.startswith("强敌领奖："):
+        why = without_screen_dump(msg.removeprefix("强敌领奖：").strip())
+        return f"培养目标强敌：{why}"
     msg_zh, exc_zh = next((zh for en, zh in _OKWW_MSG_ZH if en in msg), ""), _OKWW_EXC_ZH.get(exc)
     if not _unwrapped and not (msg_zh or exc_zh) and _OKWW_WRAPPER in msg:
         # 只抓到最外层「Daily Task exception stopped」时，无论 task 是否登记中文名，一律先拆壳找真错：

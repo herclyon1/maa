@@ -475,17 +475,68 @@ def _rows(lines: list) -> "list[tuple[int, str]]":
     return [(r[0].y, "".join(x.text for x in sorted(r, key=lambda x: x.x)).replace(" ", "")) for r in rows]
 
 
+_WW_P2_GACHA_HDR = re.compile(r"第[二2](?:阶段|階段|期).{0,10}(?:角色|武器|活动).{0,10}唤取")
+_WW_SHOP_ROW = re.compile(r"饰品|服饰|衣装|涂装|礼包|商城|限购|特惠")
+_WW_CAL_OPEN_MD = re.compile(r"(?:20\d{2}[·./\-年])?0?(\d{1,2})[·./\-月]0?(\d{1,2})日?(?:后开放)?")
+
+
 def _char_badge_match(char: str, txt: str) -> bool:
-    """卡池卡片角色角标匹配：兼容『锁暝UP!』与 Windows OCR 漏识斜体 UP! 后的独立角色角标（如 4.0『．露希尔』）。"""
-    if not char:
+    """卡池卡片角色角标匹配：兼容『锁暝UP!』、OCR 近形字『清舀UP!R』及漏识 UP! 后的独立角标『．露希尔』，排除商城饰品行。"""
+    if not char or _WW_SHOP_ROW.search(txt):
         return False
-    if f"{char}U" in txt.upper():
+    up = txt.upper()
+    if f"{char}U" in up:
         return True
     if len(char) >= 2:
+        if "UP" in up and _fuzzy_name_in(char, up.split("UP", 1)[0], 1 if len(char) >= 3 else 0):
+            return True
         cleaned = re.sub(r"^[^A-Za-z\u4e00-\u9fff]+|[^A-Za-z\u4e00-\u9fff]+$", "", txt)
         if cleaned == char:
             return True
     return False
+
+
+def _poster_phase2_header_span(lines: list) -> "tuple[datetime, datetime] | None":
+    """从长图『第二阶段角色/武器活动唤取』结构化标题下方直接提取第二期服务器起止时刻（零依赖卡池立绘艺术字 OCR）。"""
+    rows = _rows(lines)
+    for idx, (_y, txt) in enumerate(rows):
+        if not _WW_P2_GACHA_HDR.search(txt):
+            continue
+        for k in range(idx + 1, min(idx + 4, len(rows))):
+            if "服务器时间" not in rows[k][1]:
+                continue
+            m = _WW_POSTER_SPAN.search(rows[k][1]) or (_WW_POSTER_SPAN.search(rows[k - 1][1]) if k else None)
+            if not m:
+                continue
+            try:
+                g = [int(x) for x in m.groups()]
+                return datetime(*g[:5]), datetime(*g[5:])
+            except ValueError:
+                continue
+    return None
+
+
+def _poster_overview_pool_dates(lines: list, pool: str) -> "set[tuple[int, int]]":
+    """从版本资讯总览日历图（首张总览长图）提取池名对应卡列的开放月/日集合，如『沙与泪的晨曲』-> {(1, 14)}。"""
+    want = pool.replace(" ", "")
+    if not want:
+        return set()
+    miss = 2 if len(want) >= 6 else 1 if len(want) >= 4 else 0
+    pool_boxes = [ln for ln in lines if _fuzzy_name_in(want, str(ln.text or "").replace(" ", ""), miss)]
+    if not pool_boxes:
+        return set()
+    out: "set[tuple[int, int]]" = set()
+    for pb in pool_boxes:
+        col_tol = max(getattr(pb, "w", 0) or 200, 180)
+        for ln in lines:
+            if abs(getattr(ln, "x", 0) - getattr(pb, "x", 0)) > col_tol:
+                continue
+            t = str(ln.text or "").replace(" ", "")
+            if ("后开放" in t or re.search(r"20\d{2}[·./\-]", t)) and (m := _WW_CAL_OPEN_MD.search(t)):
+                mo, da = int(m.group(1)), int(m.group(2))
+                if 1 <= mo <= 12 and 1 <= da <= 31:
+                    out.add((mo, da))
+    return out
 
 
 def parse_wuwa_poster(lines: list, pool: str, char: str = "") -> "tuple[datetime, datetime] | None":
@@ -946,10 +997,20 @@ def _wuwa_poster_span(ver: "str | None", pool: str, char: str, now: datetime,
     if not read_image:
         return None
     misses, failed = [], []
-    extract = lambda lines: (span, f"{pool} {span[0]:%Y-%m-%d %H:%M}~{span[1]:%Y-%m-%d %H:%M}（服务器时间）") if (span := parse_wuwa_poster(lines, pool, char)) and span[1] > now else None  # noqa: E731
     for what, zh, (page, title, imgs) in _iter_poster_doors(ver, now, tr, get, bili, site, failed, misses):
         had = len(failed)
-        span = _poster_read(what, zh, page, title, imgs, read_image, tr, failed, extract)
+        seen_open_mds: "set[tuple[int, int]]" = set()
+
+        def _extract_with_overview(lines, _mds=seen_open_mds):
+            if span := parse_wuwa_poster(lines, pool, char):
+                if span[1] > now:
+                    return (span, f"{pool} {span[0]:%Y-%m-%d %H:%M}~{span[1]:%Y-%m-%d %H:%M}（服务器时间）")
+            _mds |= _poster_overview_pool_dates(lines, pool)
+            if _mds and (p2 := _poster_phase2_header_span(lines)) and p2[1] > now and (p2[0].month, p2[0].day) in _mds:
+                return (p2, f"{pool} {p2[0]:%Y-%m-%d %H:%M}~{p2[1]:%Y-%m-%d %H:%M}（总览图日历+第二阶段结构化时刻）")
+            return None
+
+        span = _poster_read(what, zh, page, title, imgs, read_image, tr, failed, _extract_with_overview)
         mine = "；".join(failed[had:])
         if span is _AGENT_DOWN:
             _door(tr, what, f"长图没读出来：{mine}")
