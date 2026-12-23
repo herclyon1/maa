@@ -41,6 +41,9 @@ _PCT_RE = re.compile(r"\d+(?:\.\d+)?%")
 _modal_state = {}
 # hwnd -> [上次剥离计时后的进度元组, 上次写日志 monotonic 秒]
 _progress_state = {}
+# hwnd -> [连续 OCR 0 条轮数, 是否已执行过托盘唤醒收尾]
+_tray_recovery_state = {}
+TRAY_EMPTY_POLL_THRESHOLD = 3
 
 
 def _diag_fallback(text):
@@ -176,20 +179,127 @@ def find_update_confirm_plan(items, free_bytes=None):
 
 
 def _caller_context():
-    """从调用栈提取 start_game_via_launcher 的局部变量（on_log / stop_event / 路径）。"""
+    """从调用栈提取 start_game_via_launcher 的局部变量。"""
     for depth in (1, 2, 3, 4):
         try:
             frame = sys._getframe(depth)
         except ValueError:
             break
         if frame.f_code.co_name == "start_game_via_launcher":
-            loc = frame.f_locals
-            return (
-                loc.get("on_log"),
-                loc.get("stop_event"),
-                loc.get("client_path") or loc.get("launcher_path"),
-            )
-    return None, None, None
+            return dict(frame.f_locals)
+    return {}
+
+
+def _recover_autolaunched_client_in_update_only(module, hwnd, ctx, on_log, stop_event):
+    """#291 根治：库洛启动器 3.2+ 在 update_only=True 解压 100% 后会自动拉起客户端并缩入托盘（OCR 连续 0 条）。
+
+    仅当 update_only=True 且本轮确实进过下载/校验（update_went_busy=True）、连续 >=3 轮 OCR 0 条时，
+    按启动器配置解析真实游戏安装目录（兼容启动器 D:\\Wuthering Waves 与客户端 D:\\Wuthering Waves Game 分目录），
+    若检测到被启动器提前自启的客户端进程，结束该未托管进程并把启动器从托盘 SW_RESTORE 唤醒回「进入游戏」，
+    让 update_game_via_launcher 10 秒内正常收尾交由 AutoProxy 直启托管客户端与 OK-WW（内含热更重启守护）。
+    """
+    if not ctx.get("update_only") or not ctx.get("update_went_busy"):
+        _tray_recovery_state.pop(hwnd, None)
+        return False
+    empty_polls, recovered = _tray_recovery_state.get(hwnd, (0, False))
+    empty_polls += 1
+    _tray_recovery_state[hwnd] = (empty_polls, recovered)
+    if recovered or empty_polls < TRAY_EMPTY_POLL_THRESHOLD:
+        return False
+
+    launcher_path = ctx.get("launcher_path")
+    client_path = ctx.get("client_path")
+    install_dir = None
+    if client_path is None and launcher_path is not None:
+        resolve_fn = getattr(module, "_resolve_install_dir", None)
+        if not callable(resolve_fn):
+            try:
+                from app.services import wuthering_waves as _ww_svc
+
+                resolve_fn = getattr(_ww_svc, "resolve_wuthering_waves_install_dir", None)
+            except Exception:
+                resolve_fn = None
+        if callable(resolve_fn):
+            try:
+                install_dir = resolve_fn(launcher_path)
+                if install_dir is not None:
+                    from pathlib import Path
+
+                    client_path = Path(install_dir) / "Client/Binaries/Win64/Client-Win64-Shipping.exe"
+            except Exception:
+                pass
+    elif client_path is not None:
+        try:
+            from pathlib import Path
+
+            install_dir = Path(client_path).parents[3]
+        except Exception:
+            install_dir = None
+
+    find_pids = getattr(module, "find_client_pids", None)
+    pids = set()
+    if callable(find_pids):
+        try:
+            pids.update(find_pids(client_path, launcher_path))
+        except Exception:
+            pass
+    iter_procs = getattr(module, "iter_processes", None)
+    if install_dir is not None and callable(iter_procs):
+        root_prefix = os.path.normcase(str(install_dir)).rstrip("\\/") + "\\"
+        for proc in iter_procs(["name", "exe"]):
+            try:
+                nm = os.path.normcase(str(proc.info.get("name") or ""))
+                ex = os.path.normcase(str(proc.info.get("exe") or ""))
+                if nm in ("client-win64-shipping.exe", "wuthering waves.exe") and ex.startswith(root_prefix):
+                    pids.add(int(proc.pid))
+            except Exception:
+                continue
+    if not pids:
+        return False
+
+    _emit(
+        on_log,
+        f"检测到启动器更新完成后自启了客户端（pid={sorted(pids)}）并缩入托盘，结束未托管客户端并唤醒启动器完成交接...",
+    )
+    terminate_fn = getattr(module, "_terminate_autolaunched_pids", None)
+    if callable(terminate_fn):
+        terminate_fn(sorted(pids))
+    else:
+        psutil_mod = getattr(module, "psutil", None)
+        if psutil_mod is not None:
+            procs = []
+            for pid in sorted(pids):
+                try:
+                    p = psutil_mod.Process(pid)
+                    p.terminate()
+                    procs.append(p)
+                except Exception:
+                    continue
+            if procs:
+                try:
+                    _, alive = psutil_mod.wait_procs(procs, timeout=4.0)
+                    for p in alive:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+    w32 = getattr(module, "win32gui", None)
+    if w32 is not None:
+        try:
+            w32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        except Exception:
+            pass
+    act_fn = getattr(module, "_activate_window", None)
+    if callable(act_fn):
+        try:
+            act_fn(hwnd, stop_event=stop_event)
+        except Exception:
+            pass
+    _tray_recovery_state[hwnd] = (empty_polls, True)
+    return True
 
 
 def _emit(on_log, text):
@@ -278,7 +388,14 @@ def _install(module, clock=time.monotonic, disk_free_fn=_disk_free_bytes):
         items = orig_read(hwnd)
         try:
             now = float(clock())
-            on_log, stop_event, target_path = _caller_context()
+            ctx = _caller_context()
+            on_log = ctx.get("on_log")
+            stop_event = ctx.get("stop_event")
+            target_path = ctx.get("client_path") or ctx.get("launcher_path")
+            if items:
+                _tray_recovery_state.pop(hwnd, None)
+            elif _recover_autolaunched_client_in_update_only(module, hwnd, ctx, on_log, stop_event):
+                items = orig_read(hwnd)
             free_b = disk_free_fn(target_path) if callable(disk_free_fn) else None
             plan = find_update_confirm_plan(items, free_bytes=free_b)
             if plan is not None:

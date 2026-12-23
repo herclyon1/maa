@@ -2318,16 +2318,34 @@ def _part_automas_venv_hooks():
     lp_frames[:] = [ocr_0948, ocr_busy_1]
     start_game_via_launcher("D:/Wuthering Waves/launcher.exe", on_log=lp_logs.append)
 
-    check("launcher_popup (#290): 4.0 full/lite modal, progress-bar OCR drop & 180s progress heartbeat", (
+    # #291 回归：update_only=True 解压完成后启动器自启分目录客户端并缩入托盘（连续 3 帧 OCR 0 条）-> 结束未托管客户端并唤醒启动器回「进入游戏」
+    lp_killed, lp_restored = [], []
+    fake_ls._resolve_install_dir = lambda _lp: Path("D:/Wuthering Waves Game")
+    fake_ls.find_client_pids = lambda cp, _lp: {12396} if cp and "Wuthering Waves Game" in str(cp) else set()
+    fake_ls._terminate_autolaunched_pids = lambda pids: lp_killed.extend(pids)
+    fake_ls.win32gui = types.SimpleNamespace(ShowWindow=lambda h, cmd: lp_restored.append((h, cmd)))
+    ocr_ready = [("进入游戏", (1597, 941, 121, 31))]
+    lp_frames[:] = [[], [], [], ocr_ready]
+
+    def _run_update_only():
+        def start_game_via_launcher(launcher_path, on_log=None, stop_event=None, client_path=None, update_only=True):
+            update_went_busy = True  # noqa: F841 - read from caller f_locals
+            return [fake_ls._read_texts(722314) for _ in range(3)]
+        return start_game_via_launcher(Path("D:/Wuthering Waves/launcher.exe"), on_log=lp_logs.append, update_only=True)
+
+    tray_frames = _run_update_only()
+
+    check("launcher_popup (#290/#291): 4.0 full/lite modal, progress-bar OCR drop, 180s heartbeat & update_only tray recovery", (
         (plan_full["tier"], plan_full["tier_box"], plan_full["confirm_box"], plan_full["full_gb"], plan_full["lite_gb"]),
-        (plan_lite["tier"], plan_lite["tier_box"], plan_lite["confirm_box"]),
+        (plan_lite["tier"], plan_lite["tier_box"], plan_full["confirm_box"]),
         plan_none,
         got_after_click == ocr_busy_1,
         busy_drop_hit,
         busy_preload_hit,
         busy_with_start,
         lp_clicks,
-        [("资源更新确认弹窗（全量 30.34GB）" in m, "推进中" in m, "切换为「精简」" in m) for m in lp_logs],
+        [("资源更新确认弹窗（全量 30.34GB）" in m, "推进中" in m, "切换为「精简」" in m) for m in lp_logs[:5]],
+        (lp_killed, lp_restored, tray_frames, "缩入托盘" in lp_logs[-1]),
     ), (
         ("全量", None, (1249, 754, 81, 24), 30.34, 16.84),
         ("精简", (990, 510, 55, 30), (1249, 754, 81, 24)),
@@ -2338,6 +2356,7 @@ def _part_automas_venv_hooks():
         None,
         [(722314, (1249, 754, 81, 24)), (722314, (990, 510, 55, 30)), (722314, (1249, 754, 81, 24))],
         [(True, False, False), (False, True, False), (False, True, False), (False, False, True), (False, False, False)],
+        ([12396], [(722314, 9)], [[], [], ocr_ready], True),
     ))
 
 
