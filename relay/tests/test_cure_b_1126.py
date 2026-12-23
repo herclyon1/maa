@@ -209,14 +209,14 @@ def _part_r07_wuwa_tacet_sets():
     from ark_relay.core import config, mastercfg, wuwa_tables
     from ark_relay.features import phone, snapshot
 
-    print("[1. wuwa_tables factual F2 table (1..7 verified, unknown explicitly unmarked)]")
+    print("[1. wuwa_tables factual F2 table (1..8 verified, unknown explicitly unmarked)]")
     choices = wuwa_tables.wuwa_tacet.choices()
-    check("7 verified Tacet choices", len(choices), 7)
-    check("row 1 shows echo sets for 声骸套装",
-          "衔梦照世之心" in wuwa_tables.wuwa_tacet.sets_label(1)
-          and "茜染怀想之花" in wuwa_tables.wuwa_tacet.sets_label(1), True)
-    check("row 3 shows echo sets for 方擎西峰",
-          wuwa_tables.wuwa_tacet.sets(3), ("羽落空尘之歌", "冥途夜行之灯"))
+    check("8 verified Tacet choices", len(choices), 8)
+    check("row 1 shows echo sets for 无法地带",
+          "心怀明日之誓" in wuwa_tables.wuwa_tacet.sets_label(1)
+          and "血棘权欲之路" in wuwa_tables.wuwa_tacet.sets_label(1), True)
+    check("row 4 shows echo sets for 方擎西峰",
+          wuwa_tables.wuwa_tacet.sets(4), ("羽落空尘之歌", "冥途夜行之灯"))
     check("unknown row 17 never guesses and says 没登记",
           "没登记" in wuwa_tables.wuwa_tacet.sets_label(17), True)
     check("forgery choices list all verified rows", len(wuwa_tables.wuwa_forgery.choices()),
@@ -227,7 +227,7 @@ def _part_r07_wuwa_tacet_sets():
     okww_root = root / "okww"
     okww_tasks = okww_root / "data" / "apps" / "ok-ww" / "working" / "src" / "task"
     okww_tasks.mkdir(parents=True)
-    (okww_tasks / "TacetTask.py").write_text("class TacetTask:\n    def __init__(self):\n        self.structure = [7]\n", encoding="utf-8")
+    (okww_tasks / "TacetTask.py").write_text("class TacetTask:\n    def __init__(self):\n        self.structure = [8]\n", encoding="utf-8")
     mas_dir = root / "automas"
     cfg_dir = mas_dir / "data" / "s-ok" / "Default" / "ConfigFile"
     cfg_dir.mkdir(parents=True)
@@ -255,11 +255,11 @@ def _part_r07_wuwa_tacet_sets():
     f_key = "DailyTask.json/Which Forgery Challenge to Farm"
     check("read_okww reads Tacet raw value 1", read["values"].get(t_key), 1)
     check("read_okww attaches display with echo set names",
-          "衔梦照世之心" in read["display"].get(t_key, ""), True)
-    check("read_okww attaches 7 labeled options for Tacet",
-          len(read["options"].get(t_key) or []), 7)
+          "心怀明日之誓" in read["display"].get(t_key, ""), True)
+    check("read_okww attaches 8 labeled options for Tacet",
+          len(read["options"].get(t_key) or []), 8)
     check("each Tacet option carries [label, value] with echo set names",
-          read["options"][t_key][0][1] == 1 and "衔梦照世之心" in read["options"][t_key][0][0], True)
+          read["options"][t_key][0][1] == 1 and "心怀明日之誓" in read["options"][t_key][0][0], True)
     check("read_okww attaches labeled options & display for Forgery",
           bool(read["display"].get(f_key)) and len(read["options"].get(f_key) or []) >= 5, True)
 
@@ -269,7 +269,7 @@ def _part_r07_wuwa_tacet_sets():
           json.loads(daily_path.read_text(encoding="utf-8"))["Which Tacet Suppression to Farm"], 3)
     want_set3 = wuwa_tables.wuwa_tacet.sets(3)[0]
     check("write_okww receipt shows echo set name instead of bare number",
-          want_set3 in receipt and "衔梦照世之心" in receipt, True)
+          want_set3 in receipt and "心怀明日之誓" in receipt, True)
 
     # Unknown index 17
     daily_path.write_text(json.dumps({"Which Tacet Suppression to Farm": 17}), encoding="utf-8")
@@ -291,7 +291,7 @@ def _part_r07_wuwa_tacet_sets():
     ok_master = (payload.get("master") or {}).get("OK-WW") or {}
     check("phone.state_payload exposes Tacet echo-set display & options",
           want_set3 in (ok_master.get("display") or {}).get(t_key, "")
-          and len((ok_master.get("options") or {}).get(t_key) or []) == 7, True)
+          and len((ok_master.get("options") or {}).get(t_key) or []) == 8, True)
 
     os.environ["ARK_AUTOMAS_DIR"] = str(mas_dir)
     snap_out = {}
@@ -314,6 +314,32 @@ def _part_r07_wuwa_tacet_sets():
     check("snapshot._mas includes 无音区声骸套装 + 凝素领域名称",
           want_set3 in mas_out["OK-WW(MAS侧)"].get("无音区声骸套装", "")
           and bool(mas_out["OK-WW(MAS侧)"].get("凝素领域名称")), True)
+
+    # 4.0 切无音区第 1 位（无法地带）并清除旧禁刷无音区标记与强敌专刷文件
+    from ark_relay.core import engine as _eng_mod
+    from ark_relay.features import commands as _cmds
+    no_t = root / "no-tacet-farm.flag"; no_t.write_text("off", encoding="utf-8")
+    boss_f = root / "ark-okww-boss-material.json"; boss_f.write_text('{"target":"安娜"}', encoding="utf-8")
+    old_nt, old_bf, old_sc = config.NO_TACET_FARM_FLAG, config.BOSS_MATERIAL_FILE, _eng_mod.script_config_open
+    try:
+        config.NO_TACET_FARM_FLAG, config.BOSS_MATERIAL_FILE = str(no_t), str(boss_f)
+        _eng_mod.script_config_open = lambda: False
+        ok_clr, msg_clr = _cmds.apply_for_cfg(cfg, {
+            "action": "set_master",
+            "game": "OK-WW",
+            "path": t_key,
+            "value": 1,
+            "clear_stamina_locks": True,
+            "confirmed": True,
+        })
+    finally:
+        config.NO_TACET_FARM_FLAG, config.BOSS_MATERIAL_FILE, _eng_mod.script_config_open = old_nt, old_bf, old_sc
+    check("set_master clear_stamina_locks 切回第1位无法地带并删两个旧阻断文件", (
+        ok_clr,
+        json.loads(daily_path.read_text(encoding="utf-8"))["Which Tacet Suppression to Farm"],
+        no_t.exists(), boss_f.exists(),
+        "心怀明日之誓" in msg_clr and "禁刷无音区开关" in msg_clr and "强敌突破材料专刷" in msg_clr,
+    ), (True, 1, False, False, True))
 
 
 # ==============================================================================

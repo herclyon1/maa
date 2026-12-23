@@ -61,6 +61,7 @@ Shared parts live in `ark_relay/core/`, feature modules live flat in `ark_relay/
 | `masterhold.py` | 终末地母本临时占用的唯一所有者（补跑、基质刷垫子补刷）：占用、谁占着、改回、改不回时报警 |
 | `activity.py` | 鸣潮每日活跃度不足 100 时的晚班补齐与告警 |
 | `ak_activity.py` | 明日方舟新开与复刻活动检测（官网活动公告 + MAA `StageActivityV2.json`）、状态去重与群/好友双路提醒 |
+| `chip_guard.py` | 明日方舟森空岛芯片库存巡检（普通芯片≥10、等效双芯片≥8），缺口当日开本时第一优先级切芯片关并按需吃理智药 |
 | `friend_events.py` | 好友微信 4 类严格白名单事件源（次日新卡池、5 天内月卡、明日方舟开活动、终末地基质切刷垫子）、幂等队列与双硬锁门禁 |
 | `collect_retry.py` | 终末地自动采集失败路线单独补跑（最多两轮） |
 | `modes.py` | 调试模式与「下次跑完不关机」开关读写 |

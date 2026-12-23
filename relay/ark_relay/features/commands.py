@@ -528,9 +528,28 @@ def _set_master(cmd: dict) -> tuple[bool, str]:
         if why := masterhold.restore(_cfg())[1]:
             return False, f"终末地母本被中继临时改过、没能先改回（{why}），这次没改"
     try:
-        return writers[game]()
+        ok, msg = writers[game]()
     except Exception as exc:  # noqa: BLE001
         return False, f"写母本失败: {type(exc).__name__}: {exc}"
+    if ok and game == "OK-WW" and cmd.get("clear_stamina_locks"):
+        from ark_relay.core import config as _cfg_mod  # noqa: PLC0415
+        cleared: list[str] = []
+        for raw_p, label in (
+            (_cfg_mod.NO_TACET_FARM_FLAG, "禁刷无音区开关"),
+            (_cfg_mod.BOSS_MATERIAL_FILE, "强敌突破材料专刷"),
+        ):
+            fp = Path(raw_p)
+            if fp.exists():
+                try:
+                    fp.unlink()
+                    if fp.exists():
+                        return False, f"{msg}；但清除{label}失败（文件仍在）"
+                    cleared.append(label)
+                except OSError as exc:
+                    return False, f"{msg}；但清除{label}失败：{type(exc).__name__}"
+        if cleared:
+            msg = f"{msg}（已解除{'、'.join(cleared)}）"
+    return ok, msg
 
 
 def mas_up() -> bool:

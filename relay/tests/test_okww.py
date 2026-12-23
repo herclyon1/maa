@@ -780,16 +780,16 @@ def _part_collector_verdicts_and_tables():
     ), ((0, True), (80, False), True))
 
     # --- wuwa_tacet / wuwa_forgery names ---
-    raw_t = _parse("TacetTask: start\ninfo_set Teleport to Tacet Suppression 1\n使用双倍体力\n")
+    raw_t = _parse("TacetTask: start\ninfo_set Teleport to Tacet Suppression 0\n使用双倍体力\n")
     check("tacet & forgery labels", (
-        "烬心域" in raw_t.get("okww_farm", "") and "衔梦照世之心" in raw_t.get("okww_farm_reward", ""),
-        wuwa_tacet.label(2), wuwa_tacet.label(4), "没登记" in wuwa_tacet.label(17),
+        "无法地带" in raw_t.get("okww_farm", "") and "心怀明日之誓" in raw_t.get("okww_farm_reward", ""),
+        wuwa_tacet.label(1), wuwa_tacet.label(3), wuwa_tacet.label(5), "没登记" in wuwa_tacet.label(17),
         co._forgery_label("info_set Teleport to Forgery Challenge 0"),
         co._forgery_label("info_set Teleport to Forgery Challenge 9"),
         "没登记" in co._forgery_label("info_set Teleport to Forgery Challenge 98"),
         sorted(wuwa_forgery.FORGERY) == list(range(1, 21)),
         wuwa_forgery.label(16),
-    ), (True, "无音区·烬心域", "无音区·玄幽东岳", True, "凝素领域·陨翼云渊（迅刀）", "凝素领域·余烬终课（佩枪）", True, True, "凝素领域·熔毁废都（迅刀）"))
+    ), (True, "无音区·无法地带", "无音区·烬心域", "无音区·玄幽东岳", True, "凝素领域·陨翼云渊（迅刀）", "凝素领域·余烬终课（佩枪）", True, True, "凝素领域·熔毁废都（迅刀）"))
     for start in (1, 6, 11, 16):
         rows = [wuwa_forgery.FORGERY[start + k] for k in range(5)]
         check(f"forgery region {start}", ([r[1] for r in rows], len({r[2] for r in rows})), (["迅刀", "音感仪", "长刃", "臂铠", "佩枪"], 1))
@@ -1006,13 +1006,13 @@ def _part_dynamic_tables_and_resilience():
         cfg_j = tmpdir("wt-") / "wuwa_tables.json"
         cfg_j.write_text(json.dumps({"bosses": {"5": ["新王", "新洲"], "²": ["怪", "x"]},
                                      "forgery": {"21": ["新殿", "迅刀", "新洲"]},
-                                     "tacet": {"8": ["新域", ["甲", "乙"]]}}, ensure_ascii=False), encoding="utf-8")
+                                     "tacet": {"9": ["新域", ["甲", "乙"]]}}, ensure_ascii=False), encoding="utf-8")
         os.environ["ARK_WUWA_TABLES_FILE"] = str(cfg_j)
         check("JSON overrides & superscript safety", (
             wuwa_tables.wuwa_boss.label(5), wuwa_tables.wuwa_boss.label("²"), wuwa_tables.wuwa_boss.label("１"),
-            wuwa_tables.wuwa_forgery.label(21), wuwa_tables.wuwa_tacet.sets(8), wuwa_tables.wuwa_tacet.label(1),
+            wuwa_tables.wuwa_forgery.label(21), wuwa_tables.wuwa_tacet.sets(9), wuwa_tables.wuwa_tacet.label(1),
             wuwa_tables.wuwa_forgery.label("bad"), wuwa_tables.wuwa_tacet.sets(True),
-        ), ("新王", "第 ² 个", "天傀劫煞", "凝素领域·新殿（迅刀）", ("甲", "乙"), "无音区·沉心域",
+        ), ("新王", "第 ² 个", "天傀劫煞", "凝素领域·新殿（迅刀）", ("甲", "乙"), "无音区·无法地带",
             "凝素领域（第 bad 个，对照表没登记）", None))
         for bad_idx in ("²", "½", "9" * 5000):
             ok_wb, msg_wb = g.configure(index=bad_idx)

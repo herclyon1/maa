@@ -886,7 +886,7 @@ def _part_shots_task_and_tacet():  # noqa: C901
         finally: report.log.removeHandler(g)
     c_mis, w_mis = cap_w([{"ok": True, "raw": {"okww_info": {"Teleport to Tacet Suppression": 4}}}]); c_emp, w_emp = cap_w([])
     check("tacet shots full lifecycle & image resize & whitelist caption",
-          (r_off, on_m, on_b, done1, te.notifier.groups[0][0], all(k in te.notifier.groups[0][1] for k in ("实际刷了第 4 个", "玄幽东岳", "羽落空尘之歌", "清邪荡煞之心", "刷完的结算页")),
+          (r_off, on_m, on_b, done1, te.notifier.groups[0][0], all(k in te.notifier.groups[0][1] for k in ("实际刷了第 4 个", "方擎西峰", "羽落空尘之歌", "冥途夜行之灯", "刷完的结算页")),
            "09-58-35.184_weekly_remaining_original.png" in te.notifier.images, r_dup, r_new, r_f6, te6.notifier.images, r_ok7,
            report._attach_tacet_shots(te3, day_t), big_p.stat().st_size > notify._WECOM_IMAGE_LIMIT, len(bout) <= notify._WECOM_IMAGE_LIMIT, bout[:2],
            notify._image_bytes_for_wecom(sml_p) == sml_p.read_bytes(), "实际刷了第 5 个" in c_mis and "注意：设置里写的是" not in c_mis,
