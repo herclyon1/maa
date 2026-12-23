@@ -113,7 +113,8 @@ fi
 RUN_ID="$$-$(date +%s)"
 OUT="C:/ProgramData/winps-${RUN_ID}.out"
 TMP="$(mktemp)"
-trap 'rm -f "$TMP"' EXIT
+ERR_TMP="$(mktemp)"
+trap 'rm -f "$TMP" "$ERR_TMP"' EXIT
 
 # 把「结果写文件」这段和用户脚本拼在一起——拼的是 PowerShell 源码，不是命令行，
 # 所以不涉及任何 shell 层的转义。
@@ -133,16 +134,27 @@ Write-Output ('WINPS_RC=' + \$__rc)
 Write-Output ('WINPS_B64=' + [Convert]::ToBase64String([IO.File]::ReadAllBytes('${OUT}')))
 Remove-Item '${OUT}' -Force -ErrorAction SilentlyContinue"
 
-B64=$(printf '%s' "$FULL" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+B64=$("$MAC_PY" -c 'import base64, sys; sys.stdout.write(base64.b64encode(sys.stdin.buffer.read().decode("utf-8", "surrogatepass").encode("utf-16-le", "surrogatepass")).decode("ascii"))' <<<"$FULL")
 
-RAW=$(ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 \
-      -o ServerAliveCountMax=$(( TIMEOUT / 15 + 3 )) "$USER_AT" \
-      "\"${PWSH}\" -NoProfile -EncodedCommand ${B64}" 2>/dev/null | tr -d '\r') || \
-  echo "winps: 远端 pwsh 以非零退出结束（下面是它写下的输出，可能不完整）" >&2
+if [ "${#B64}" -le 7200 ]; then
+  RAW=$(ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+        -o ServerAliveCountMax=$(( TIMEOUT / 15 + 3 )) "$USER_AT" \
+        "\"${PWSH}\" -NoProfile -EncodedCommand ${B64}" 2>"$ERR_TMP" | LC_ALL=C tr -d '\r') || \
+    echo "winps: 远端 pwsh 以非零退出结束（下面是它写下的输出，可能不完整）" >&2
+else
+  BOOT_B64=$("$MAC_PY" -c 'import base64, sys; s = "$u=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())); & ([scriptblock]::Create($u))"; sys.stdout.write(base64.b64encode(s.encode("utf-16-le")).decode("ascii"))')
+  RAW=$(printf '%s' "$B64" | ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+        -o ServerAliveCountMax=$(( TIMEOUT / 15 + 3 )) "$USER_AT" \
+        "\"${PWSH}\" -NoProfile -EncodedCommand ${BOOT_B64}" 2>"$ERR_TMP" | LC_ALL=C tr -d '\r') || \
+    echo "winps: 远端 pwsh 以非零退出结束（下面是它写下的输出，可能不完整）" >&2
+fi
 
-OUTB64=$(sed -n 's/^WINPS_B64=//p' <<<"$RAW")
+OUTB64=$(LC_ALL=C sed -n 's/^WINPS_B64=//p' <<<"$RAW")
 if [ -z "$OUTB64" ]; then
-  echo "winps: 远端没有产生输出——脚本可能根本没跑起来，或机器不可达。" >&2
+  echo "winps: 远端没有产生输出——脚本可能语法有误、没跑起来，或机器不可达。" >&2
+  if [ -s "$ERR_TMP" ]; then
+    LC_ALL=C tr -d '\r' <"$ERR_TMP" >&2
+  fi
   exit 4
 fi
 printf '%s' "$OUTB64" | base64 -d > "$TMP" 2>/dev/null || {

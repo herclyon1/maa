@@ -1195,6 +1195,8 @@ def okww_checks(text: str, *, expect_nest: bool, expect_daily: bool = True,
             out.append(Check("刷体力", True, ""))
         elif m := _BOSS_FULL.search(text):
             out.append(Check("刷体力", True, f"{m.group(1)}的{m.group(2)}已经够了（{m.group(3)}），体力先留着不刷（无音区关着，等定下一个刷什么）"))
+        elif "无音区刷取已关闭（" in text:
+            out.append(Check("刷体力", True, "无音区刷取已关闭，保留波片"))
         elif _STAMINA_SHORT.search(text) or _BOSS_SHORT.search(text):
             out.append(Check("刷体力", True, "体力不足，本来就没得刷"))
         else:
@@ -1562,7 +1564,7 @@ def _okww_farm(text: str, info: dict | None = None) -> "tuple[str, str]":
         if got is None and not hits:
             if m := _BOSS_FULL.search(text):
                 return (f"强敌·{m.group(1)}{m.group(2)}（已满，未刷）", "")
-            if _BOSS_SHORT.search(text) or _BOSS_FAILED.search(text):
+            if _BOSS_SHORT.search(text) or _BOSS_FAILED.search(text) or "无音区刷取已关闭（" in text or _STAMINA_FLAGGED.search(text):
                 return ("", "")
             return ("无音区（日志里没有序号）", "声骸（无音区序号没读到，套装不明）")
         idx = (int(got) if got is not None else int(hits[-1])) + 1
@@ -1957,8 +1959,10 @@ def parse_okww_log(log_path: Path) -> dict:
             total += need
         if total:
             out[out_key] = total
-    if entries := len(_OKWW_ENTRY.findall(text)):
-        out["okww_runs"] = entries
+    entries = len(_OKWW_ENTRY.findall(text))
+    boss_claims = text.count(_OKWW_BOSS_CLAIM)
+    if total_runs := (entries + boss_claims):
+        out["okww_runs"] = total_runs
     if backs:
         out["okww_backup_stamina"] = backs[-1]
     if unread := sum(1 for _at, w, _b in costs if w is None):
@@ -2147,9 +2151,23 @@ def _okww_steps_split(text: str, entries: int, done: "set | None" = None) -> "tu
     - 给了 `done` 就把做完的周常记进去（WEEKLY_BOSS_KEY / WEEKLY_GARDEN_KEY），handle._weekly_gates 按它记账。
     """
     steps, step_errors, t, done = [], [], _task_lines(text), set() if done is None else done
-    for needle, name in (("ForgeryTask:", _forgery_label(text)), ("TacetTask:", "无音区"), ("SimulationTask:", "模拟领域")):
+    for needle, name in (("ForgeryTask:", _forgery_label(text)), ("SimulationTask:", "模拟领域")):
         if needle in text:
             (steps if entries else step_errors).append(f"{name} ×{entries}" if entries else f"{name}（未进本）")
+    if "TacetTask:" in text:
+        boss_n = text.count(_OKWW_BOSS_CLAIM)
+        if boss_n:
+            hits = _OKWW_BOSS_COUNT.findall(text)
+            who, row, _, _ = hits[-1] if hits else ("", "共鸣者突破材料", "", "")
+            steps.append(f"强敌·{who}{row} ×{boss_n}")
+            if "info_set Teleport to Tacet Suppression" in text and entries:
+                steps.append(f"无音区 ×{entries}")
+        elif _BOSS_FULL.search(text) or _BOSS_SHORT.search(text) or "无音区刷取已关闭（" in text or _STAMINA_FLAGGED.search(text):
+            pass
+        elif _BOSS_FAILED.search(text):
+            step_errors.append("培养目标强敌（未进本）")
+        else:
+            (steps if entries else step_errors).append(f"无音区 ×{entries}" if entries else "无音区（未进本）")
     if "NightmareNestTask:" in text:
         nst, nest = nest_state(text), ("残象聚落" if "canxiang" in text else "梦魇巢穴")
         if nst in _CLEAN_NEST_STATES:

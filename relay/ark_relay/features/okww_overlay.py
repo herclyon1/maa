@@ -247,7 +247,8 @@ def retry_pending(where: str) -> str:
 
 
 def okww_running() -> "bool | None":
-    """判断 OK-WW 进程是否在跑（python.exe/pythonw.exe 命令行含 OKWW_CMDLINE）；无法判断返 None。"""
+    """判断 OK-WW 进程是否在跑（python.exe/pythonw.exe 命令行含路径分隔的 \\ok-ww\\ 且排除当前进程）；无法判断返 None。"""
+    import os  # noqa: PLC0415
     from ark_relay.core import config, desktop as procs  # noqa: PLC0415
 
     if not config.IS_WINDOWS:
@@ -257,7 +258,9 @@ def okww_running() -> "bool | None":
     if rows is None:
         log.warning("程序列表读不到，无法确认 OK-WW 是否正在运行")
         return None
-    return any(OKWW_CMDLINE in cmd.lower() for _pid, cmd in rows)
+    me = os.getpid()
+    needle = f"\\{OKWW_CMDLINE.strip('\\/').lower()}\\"
+    return any(_pid != me and needle in cmd.replace("/", "\\").lower() for _pid, cmd in rows)
 
 
 _DEFAULT_OKWW_RUNNING = okww_running

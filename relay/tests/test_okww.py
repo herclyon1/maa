@@ -1252,7 +1252,7 @@ def _part_overlay_lifecycle_and_gates():
     # --- okww_running & python_processes ---
     with _patched(C, IS_WINDOWS=True), _patched(procs, python_processes=lambda **k: [(1, r"D:\ark\okww\data\apps\ok-ww\python\pythonw.exe main.py")]):
         check("okww_running True", ov.okww_running(), True)
-    with _patched(C, IS_WINDOWS=True), _patched(procs, python_processes=lambda **k: [(1, r"D:\ark\automas\python.exe")]):
+    with _patched(C, IS_WINDOWS=True), _patched(procs, python_processes=lambda **k: [(1, r"D:\ark\automas\python.exe"), (2, r"C:\Program Files\ArkRelay\python.exe dispatch_guard.py start OK-WW")]):
         check("okww_running False", ov.okww_running(), False)
     with _patched(C, IS_WINDOWS=True), _patched(procs, python_processes=lambda **k: None):
         check("okww_running None", ov.okww_running(), None)
@@ -2672,20 +2672,41 @@ def _part_farm_hook_and_boss_material():
             bt_crop.st["sc"] = "world"
     bt_crop.click_box = _cbox_solo
 
-    # #293 1-to-N 全覆盖回归：覆盖层全部中文报错前缀均直接归口，0 条落入 _OKWW_UNTRANSLATED
+    # #293 1-to-N 全覆盖动态 AST 门禁：自动解析 okww_files/parts/*.py.txt 全部中文 log_error / raise RuntimeError，0 条允许落入 _OKWW_UNTRANSLATED
+    import ast as _ast
     from ark_relay.features import outcome as _out_mod
+    _part_consts = {"BOSS_LINE": "强敌领奖：", "FAILED_MARK": ns.get("FAILED_MARK", "【ARK_FAIL】"), "NEST_COUNT_UNREAD": "指定点位的名字读到了，计数没读到"}
+    def _render_err_ast(node):
+        if isinstance(node, _ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, _ast.JoinedStr):
+            out_s = []
+            for v in node.values:
+                if isinstance(v, _ast.Constant) and isinstance(v.value, str):
+                    out_s.append(v.value)
+                elif isinstance(v, _ast.FormattedValue):
+                    nm = v.value.id if isinstance(v.value, _ast.Name) else ""
+                    out_s.append(_part_consts.get(nm, "测试"))
+            return "".join(out_s)
+        return ""
     unreg_before = len(_out_mod._OKWW_UNTRANSLATED)
     said_boss_err = _out_mod._okww_say("TacetTask", "强敌领奖：出错，剩下的体力不刷（无音区关着）: 培养目标页异常。整屏读到 a | b", "RuntimeError")
-    for _t, _m, _e in (
-        ("DailyTask", "周本优先执行未完成（超时），按铁律禁止刷日常体力", "RuntimeError"),
-        ("DailyTask", "补刷体力出错，照常领日常奖励: RuntimeError", "RuntimeError"),
-        ("FarmEchoTask", "限时提前开放确认后是传送地图，周本不走", "RuntimeError"),
-        ("FarmEchoTask", "限时提前开放确认后画面认不出，停下", "RuntimeError"),
-        ("FarmEchoTask", "周本领奖：这一圈打完没看到结晶，停下。整屏读到 x", "RuntimeError"),
-        ("NightmareNestTask", "nightmare nest: 读取「只刷指定点位」设置失败（损坏），本轮拒绝刷残象聚落", ""),
-        ("NightmareNestTask", "nightmare nest: 指定点位的名字读到了，计数没读到（名字所在行 [420]）", ""),
-    ):
-        _out_mod._okww_say(_t, _m, _e)
+    scanned_overlay_errs = 0
+    for _pf in sorted((Path(__file__).resolve().parents[1] / "ark_relay" / "features" / "okww_files" / "parts").glob("*.py.txt")):
+        _ptree = _ast.parse(_pf.read_text(encoding="utf-8"))
+        _def_task = "NightmareNestTask" if "nest" in _pf.name else "FarmEchoTask" if "weekly" in _pf.name else "TacetTask" if "boss" in _pf.name else "DailyTask"
+        for _n in _ast.walk(_ptree):
+            _arg = None
+            if isinstance(_n, _ast.Raise) and isinstance(_n.exc, _ast.Call) and getattr(_n.exc.func, "id", "") == "RuntimeError" and _n.exc.args:
+                _arg = _n.exc.args[0]
+            elif isinstance(_n, _ast.Call) and isinstance(_n.func, _ast.Attribute) and _n.func.attr == "log_error" and _n.args:
+                _arg = _n.args[0]
+            if _arg is not None:
+                _rendered = _render_err_ast(_arg)
+                if _rendered and re.search(r"[\u4e00-\u9fff]", _rendered):
+                    scanned_overlay_errs += 1
+                    _out_mod._okww_say(_def_task, _rendered, "RuntimeError")
+    assert scanned_overlay_errs >= 18, f"expected >=18 overlay Chinese errors scanned, got {scanned_overlay_errs}"
     unreg_after = len(_out_mod._OKWW_UNTRANSLATED)
 
     check("强敌领奖 scenarios", (
