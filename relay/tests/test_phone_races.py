@@ -478,6 +478,73 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
     check("全部 wt-d2 新增告警均过 texts.plain() == [] 且旧不合格串已清零",
           (bad_plain, old_bad_gone, boot_exc_ok), ([], True, True))
 
+    print("\n[10. 12-25 回归：cos_list 满超时必重试 + _fetch_cos 瞬态抖动不误报 WARNING]")
+    from ark_relay.core import notify as _netretry
+    t_now = [0.0]
+    list_timeouts: list[float] = []
+
+    class _TimeoutOnceCos:
+        def list_objects(self, prefix, timeout=8):
+            list_timeouts.append(timeout)
+            if len(list_timeouts) == 1:
+                t_now[0] += timeout  # 模拟第 1 次跑满 8s 才 TimeoutError
+                raise TimeoutError("The read operation timed out")
+            return ["cmd/ok.json"]
+
+    real_mono, real_sleep = _netretry.time.monotonic, _netretry._sleep
+    try:
+        _netretry.time.monotonic = lambda: t_now[0]
+        _netretry._sleep = lambda s: t_now.__setitem__(0, t_now[0] + s)
+        keys_ok, err_ok = wire.cos_list(_TimeoutOnceCos(), "cmd/", 8)
+    finally:
+        _netretry.time.monotonic, _netretry._sleep = real_mono, real_sleep
+    check("cos_list 首次满 8s 超时后留有重试预算并在第 2 次成功（单次仍限 8s）",
+          (keys_ok, err_ok, len(list_timeouts), max(list_timeouts) <= 8),
+          (["cmd/ok.json"], "", 2, True))
+
+    # _fetch_cos 瞬态失败 1-2 次仅记 INFO，连续失败满 COS_CMD_WARN_AFTER(3) 次才升格 1 条 WARNING，恢复后清零
+    import tempfile
+    with tempfile.TemporaryDirectory() as td10:
+        fail_mode = {"err": True}
+
+        class _FlakyCos:
+            def list_objects(self, prefix, timeout=8):
+                if fail_mode["err"]:
+                    raise TimeoutError("The read operation timed out")
+                return []
+
+        box10 = phone.Mailbox("t10", PIN, Path(td10), cmd_cos=_FlakyCos())
+        warn_logs: list[str] = []
+
+        class _WarnCap(logging.Handler):
+            def emit(self, rec):
+                if rec.levelno >= logging.WARNING:
+                    warn_logs.append(rec.getMessage())
+
+        cap10 = _WarnCap()
+        phone_log = logging.getLogger("ark.phone")
+        phone_log.addHandler(cap10)
+        real_s2 = _netretry._sleep
+        try:
+            _netretry._sleep = lambda s: None
+            box10._fetch_cos()  # 1st fail -> INFO only
+            box10._fetch_cos()  # 2nd fail -> INFO only
+            w_after_2 = list(warn_logs)
+            box10._fetch_cos()  # 3rd fail -> 1 WARNING
+            box10._fetch_cos()  # 4th fail -> still only 1 WARNING
+            w_after_4 = list(warn_logs)
+            fail_mode["err"] = False
+            box10._fetch_cos()  # recovery resets counter
+            fail_mode["err"] = True
+            box10._fetch_cos()  # 1st fail after recovery -> INFO only again
+            w_after_rec1 = list(warn_logs)
+        finally:
+            _netretry._sleep = real_s2
+            phone_log.removeHandler(cap10)
+    check("_fetch_cos 1-2 次瞬态失败零 WARNING、满 3 次只报 1 条、恢复后重新计数",
+          (w_after_2, w_after_4, w_after_rec1),
+          ([], ["从腾讯云补收离线指令没成功，稍后再试"], ["从腾讯云补收离线指令没成功，稍后再试"]))
+
 
 if __name__ == "__main__":
     sys.exit(run_parts([_part_wire_audit_final_race_and_hazards]))

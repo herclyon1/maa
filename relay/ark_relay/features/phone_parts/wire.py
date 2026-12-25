@@ -293,6 +293,12 @@ def cos_put(cos, key: str, data: bytes, timeout: float, *, public: bool = True,
     return None if 200 <= status < 300 else f"回 {status}"
 
 
+def _cos_retry_limit(timeout: float) -> float:
+    """给单次超时的 COS 读/列/删留足 netretry 重试预算：单次仍限 timeout，总额可覆盖 2 次超时＋退避。"""
+    t = float(timeout)
+    return max(t * 2.5, t + 4.0)
+
+
 def cos_get(cos, key: str, timeout: float) -> "tuple[bytes | None, str]":
     """从 COS 签名读取单个对象：存在返回 (bytes, '')，404 返回 (None, '')，其余失败返回 (None, 原因)。"""
     try:
@@ -302,10 +308,10 @@ def cos_get(cos, key: str, timeout: float) -> "tuple[bytes | None, str]":
                                               "User-Agent": _UA})
 
         def once(left):
-            with urllib.request.urlopen(req, timeout=left) as r:
+            with urllib.request.urlopen(req, timeout=min(left, timeout)) as r:
                 return r.read()
 
-        return netretry.call(once, "读腾讯云", timeout, detail=key), ""
+        return netretry.call(once, "读腾讯云", _cos_retry_limit(timeout), detail=key), ""
     except urllib.error.HTTPError as exc:
         return None, ("" if exc.code == 404 else f"回 {exc.code}")
     except Exception as exc:  # noqa: BLE001 - 读失败只回报原因，不抛异常
@@ -315,9 +321,9 @@ def cos_get(cos, key: str, timeout: float) -> "tuple[bytes | None, str]":
 def cos_list(cos, prefix: str, timeout: float) -> "tuple[list[str] | None, str]":
     """列举 COS 指定前缀下的全部对象键（走 netretry 限时重试；失败返回 (None, 原因)，不抛异常）。"""
     def once(left):
-        return cos.list_objects(prefix, timeout=left)
+        return cos.list_objects(prefix, timeout=min(left, timeout))
     try:
-        return netretry.call(once, "列腾讯云目录", timeout, detail=prefix), ""
+        return netretry.call(once, "列腾讯云目录", _cos_retry_limit(timeout), detail=prefix), ""
     except urllib.error.HTTPError as exc:
         return None, f"回 {exc.code}"
     except Exception as exc:  # noqa: BLE001 - 列表失败只回报原因，不中断监听循环
@@ -327,9 +333,9 @@ def cos_list(cos, prefix: str, timeout: float) -> "tuple[list[str] | None, str]"
 def cos_delete(cos, key: str, timeout: float) -> "str | None":
     """删除 COS 桶内指定对象（404 视为已删净；成功返回 None，失败返回原因不抛异常）。"""
     def once(left):
-        cos.delete_object(key, timeout=left)
+        cos.delete_object(key, timeout=min(left, timeout))
     try:
-        netretry.call(once, "删腾讯云对象", timeout, detail=key)
+        netretry.call(once, "删腾讯云对象", _cos_retry_limit(timeout), detail=key)
         return None
     except urllib.error.HTTPError as exc:
         return None if exc.code == 404 else f"回 {exc.code}"

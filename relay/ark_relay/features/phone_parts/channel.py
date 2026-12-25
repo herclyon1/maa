@@ -101,6 +101,8 @@ class Mailbox:
     COS_CLEANUP_QUEUE_MAX = 2048
     # 持久化防乱序时间戳账本（queues/phone_order）最多保留最近活跃的多少个配置主键
     ORDER_KEEP = 256
+    # COS 离线指令兜底巡检连续失败达到该次数才升格为 WARNING 报群（避免单次瞬态网络抖动误报锁机）
+    COS_CMD_WARN_AFTER = 3
 
     def __init__(self, topic: str, pin: str, state_dir: Path, cos=None, cmd_cos=None):
         self.topic = (topic or "").strip()
@@ -115,6 +117,8 @@ class Mailbox:
         self._boot_async = False
         self.cos_cmd_error = ""
         self._cos_cmd_down: "float | None" = None
+        self._cos_cmd_fails = 0
+        self._cos_cmd_warned = False
         self._seen: list[str] = []
         self._seen_loaded = False
         self._cmd_lock = threading.RLock()
@@ -619,21 +623,27 @@ class Mailbox:
 
     def _fetch_cos(self) -> "list[dict] | None":
         """按去重名单快照 LIST/GET 一次 COS `cmd/*`（拿到的指令先不删，执行完才删）；
-        失败记 `cos_cmd_error`（首次报群、恢复记 INFO）并返回 None。"""
+        瞬态抖动记 INFO，连续失败达到 `COS_CMD_WARN_AFTER` 才报群一次，恢复记 INFO 并清零计数。"""
         with self._cmd_lock:
             self._ensure_seen()
             seen_snap = set(self._seen)
         cmds, _fresh, err = fetch_cos_cmds(self.cmd_cos, self.pin, seen_snap, timeout=self.COS_TIMEOUT)
         if err:
             self.cos_cmd_error = err
+            self._cos_cmd_fails += 1
             if self._cos_cmd_down is None:
                 self._cos_cmd_down = time.time()
+            if self._cos_cmd_fails >= self.COS_CMD_WARN_AFTER and not self._cos_cmd_warned:
+                self._cos_cmd_warned = True
                 log.debug("从腾讯云补收离线指令没成功：%s", err)
                 log.warning("从腾讯云补收离线指令没成功，稍后再试")
             else:
-                log.info("从腾讯云 COS 补收离线指令仍未成功（%s）", err)
+                log.info("从腾讯云 COS 补收离线指令暂时没成功（第 %d 次：%s），稍后再试",
+                         self._cos_cmd_fails, err)
             return None
         self.cos_cmd_error = ""
+        self._cos_cmd_fails = 0
+        self._cos_cmd_warned = False
         if self._cos_cmd_down is not None:
             log.info("腾讯云 COS 离线指令补收已恢复")
             self._cos_cmd_down = None
