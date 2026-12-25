@@ -334,18 +334,21 @@ class Mailbox:
 
     @staticmethod
     def _carried_by_ntfy(cos_why: str) -> None:
-        """腾讯云 COS 拒绝存状态、靠手机信箱补发：属于真实通道故障，保持 warning 直推企微群。"""
+        """腾讯云 COS 拒绝存状态、靠手机信箱补发：保留 warning 通知群，但状态已靠备路送达，不锁关机（no_hold）。"""
         if cos_why:
-            log.warning("状态没存上腾讯云，这一份改走手机信箱发到了\n腾讯云：%s", cos_why)
+            from ark_relay.features import errwatch  # noqa: PLC0415
+            log.warning("状态没存上腾讯云，这一份改走手机信箱发到了\n腾讯云：%s",
+                        cos_why, extra=errwatch.no_hold())
 
     def _carried_by_cos(self, what: str) -> None:
-        """手机信箱发送失败但腾讯云 COS 已存上：配额用完时仅记 info（配额满已单独报群），其余真实失败直推企微群。"""
+        """手机信箱发送失败但腾讯云 COS 已存上：配额用完仅记 info；其余保留 warning 报群但不锁关机（no_hold）。"""
         if self.quota.full():
             log.info("状态已存到腾讯云 COS；ntfy 上%s没发出去（%s），App 打开或刷新时照样读得到",
                      "那一条" if what == "state" else "的通知", self.last_error)
             return
+        from ark_relay.features import errwatch  # noqa: PLC0415
         log.warning("状态%s没发到手机信箱，状态已存到腾讯云，手机打开或刷新时照样读得到\n手机信箱：%s",
-                    "" if what == "state" else "的通知", self.last_error)
+                    "" if what == "state" else "的通知", self.last_error, extra=errwatch.no_hold())
 
     @staticmethod
     def _both(cos_why: str, ntfy_why: str) -> str:

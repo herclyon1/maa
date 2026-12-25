@@ -545,6 +545,30 @@ def _part_wire_audit_final_race_and_hazards():  # noqa: C901
           (w_after_2, w_after_4, w_after_rec1),
           ([], ["从腾讯云补收离线指令没成功，稍后再试"], ["从腾讯云补收离线指令没成功，稍后再试"]))
 
+    # 12-25 #299 回归：COS/ntfy 双路互备兜底送达时（_carried_by_cos / _carried_by_ntfy）带 no_hold 不锁留机
+    with tempfile.TemporaryDirectory() as td11:
+        box11 = phone.Mailbox("t11", PIN, Path(td11))
+        box11.last_error = "连不上：_ssl.c:1064: The handshake operation timed out（试了 2 次）"
+        recs11: list[logging.LogRecord] = []
+
+        class _RecCap(logging.Handler):
+            def emit(self, rec):
+                if rec.levelno >= logging.WARNING:
+                    recs11.append(rec)
+
+        cap11 = _RecCap()
+        phone_log = logging.getLogger("ark.phone")
+        phone_log.addHandler(cap11)
+        try:
+            box11._carried_by_cos("notice")
+            box11._carried_by_ntfy("回 503")
+        finally:
+            phone_log.removeHandler(cap11)
+    from ark_relay.features import errwatch as _errwatch
+    check("双路兜底 _carried_by_cos / _carried_by_ntfy 保留 WARNING 且标 no_hold 不锁关机",
+          (len(recs11), all(bool(getattr(r, _errwatch.NO_HOLD, False)) for r in recs11)),
+          (2, True))
+
 
 if __name__ == "__main__":
     sys.exit(run_parts([_part_wire_audit_final_race_and_hazards]))
