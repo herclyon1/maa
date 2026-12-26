@@ -584,6 +584,43 @@ def _part_preupdate_automas_v510():
         check(f"v5.10 {lbl}", (ne, waits, au, (len(pr_e) == 1 and sub in pr_e[0]) if sub else pr_e == []),
               ("", [], [], True))
 
+    # v5.10.0-beta.4 Rust installer: closes Electron app tree, uses /VERYSILENT, cleans lock & revives on miss
+    term_calls, spawn_calls = [], []
+    with patched(P, _mas_post=lambda p, b=None: {"code": 200}, _live_version=lambda: ""), \
+         patched(P.winproc, terminate_by_name=lambda names, **kw: term_calls.append((tuple(names), kw.get("tree"))) or (True, "")):
+        P._mas_close_backend(lambda: False)
+    with patched(P, _mas_post=lambda p, b=None: (_ for _ in ()).throw(OSError("down")), _live_version=lambda: ""), \
+         patched(P.winproc, terminate_by_name=lambda names, **kw: term_calls.append((tuple(names), kw.get("tree"))) or (True, "")):
+        P._mas_close_backend(lambda: False)
+    with patched(P, _spawn_interactive=lambda exe, cwd, args=(), **kw: spawn_calls.append((exe, args, kw)) or True):
+        P._mas_spawn_installer_v510(tmp / "AUTO-MAS-Setup.exe", tmp)
+    rec_root = tmp / "recover_mas"
+    rec_root.mkdir(exist_ok=True)
+    (rec_root / "AUTO-MAS.exe").write_bytes(b"MZ")
+    (rec_root / ".auto-mas-install.lock").write_bytes(b"")
+    rec_terms, rec_spawns = [], []
+    with patched(P, _live_version=lambda: "",
+                 _spawn_interactive=lambda exe, cwd, args=(), **kw: rec_spawns.append((exe.name, args)) or True), \
+         patched(P.winproc,
+                 terminate_by_name=lambda names, **kw: rec_terms.append(tuple(names)) or (True, ""),
+                 any_running=lambda names: (P.winproc.ProcState.GONE, set())):
+        P._mas_recover_after_install_miss(rec_root)
+    check("v5.10.0-beta.4 close Electron tree, /VERYSILENT & recovery", (
+        term_calls,
+        "/VERYSILENT" in spawn_calls[0][1] and "/SILENT" not in spawn_calls[0][1],
+        f"/DIR={tmp}" in spawn_calls[0][1],
+        rec_terms,
+        not (rec_root / ".auto-mas-install.lock").exists(),
+        rec_spawns,
+    ), (
+        [(("AUTO-MAS.exe", "auto-mas-runtime.exe", "AUTO-MAS-Setup.exe"), True)] * 2,
+        True,
+        True,
+        [("AUTO-MAS-Setup.exe",)],
+        True,
+        [("AUTO-MAS.exe", ("--auto-start",))],
+    ))
+
     # carry across _once_more + boot_stages._stage_preupdate & _stage_gameupdate
     _stub_win32(*WIN32_COM)
     import app_main

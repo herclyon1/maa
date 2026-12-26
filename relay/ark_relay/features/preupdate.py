@@ -375,6 +375,8 @@ _MAS_PRECHECK_FILES = ("pyproject.toml", "uv.lock", ".python-version")
 _MAS_RELEASE_CNB = "https://cnb.cool/AUTO-MAS-Project/AUTO-MAS/-/releases/download/{ver}/{asset}"
 _MAS_RELEASE_AUTOSITE = "https://data.auto-mas.top/api/v1/files/auto-mas/Release/{ch}/download"
 _MAS_SETUP_EXE = "AUTO-MAS-Setup.exe"
+_MAS_APP_PROCS = ("AUTO-MAS.exe", "auto-mas-runtime.exe")
+_MAS_INSTALLER_LOCK = ".auto-mas-install.lock"
 _MAS_STAGE_PREFIX = "ark-automas-update-"
 
 # Backend paths the relay relies on (checked via GET /openapi.json on live check and
@@ -752,24 +754,71 @@ def _mas_extract_setup_v510(zip_path: Path) -> Path | None:
 
 
 def _mas_close_backend(stopping) -> None:
-    """Ask AUTO-MAS backend to close cleanly before running the silent installer."""
+    """Close AUTO-MAS backend AND Electron shell cleanly before running the unattended installer.
+
+    AUTO-MAS v5.10.0-beta.4 switched from Inno Setup to a Rust/WebView2 installer that never
+    terminates a running AUTO-MAS.exe (even with /FORCECLOSEAPPLICATIONS); POST /api/core/close
+    only shuts down the Python backend, leaving Electron alive to respawn it and block file
+    replacement at 89%. Terminate the full app tree here after asking the backend to flush.
+    """
     try:
         _mas_post("/api/core/close", {})
-    except Exception as e:  # noqa: BLE001 - installer still closes running app via /FORCECLOSEAPPLICATIONS
-        log.info("预更新：通知 AUTO-MAS 关闭后端返回异常（%s: %s），继续安装", type(e).__name__, e)
+    except Exception as e:  # noqa: BLE001 - still terminate the Electron shell below
+        log.info("预更新：通知 AUTO-MAS 关闭后端返回异常（%s: %s），改用直接结束程序", type(e).__name__, e)
+    else:
+        until = time.monotonic() + min(_MAS_CLOSE_WAIT_SECONDS, 8)
+        while time.monotonic() < until and not stopping():
+            if not _live_version():
+                break
+            time.sleep(1)
+    if stopping():
         return
-    until = time.monotonic() + _MAS_CLOSE_WAIT_SECONDS
-    while time.monotonic() < until and not stopping():
-        if not _live_version():
-            return
-        time.sleep(2)
+    try:
+        ok, why = winproc.terminate_by_name(
+            (*_MAS_APP_PROCS, _MAS_SETUP_EXE), tree=True, timeout=float(_MAS_CLOSE_WAIT_SECONDS))
+    except Exception:  # noqa: BLE001
+        log.warning("预更新：关闭 AUTO-MAS 主程序失败", exc_info=True)
+        return
+    if not ok:
+        log.warning("预更新：关闭 AUTO-MAS 主程序未完全退出（%s）", why)
+
+
+def _mas_cleanup_installer_lock(root: Path | None) -> None:
+    """Remove any stale .auto-mas-install.lock once AUTO-MAS-Setup.exe is confirmed gone."""
+    if root is None:
+        return
+    try:
+        (root / _MAS_INSTALLER_LOCK).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _mas_recover_after_install_miss(root: Path | None) -> None:
+    """If an installer failed or stalled, clear any leftover setup process/lock and revive AUTO-MAS."""
+    try:
+        winproc.terminate_by_name((_MAS_SETUP_EXE,), tree=True, timeout=10.0)
+    except Exception:  # noqa: BLE001
+        pass
+    _mas_cleanup_installer_lock(root)
+    if root is None:
+        return
+    exe = root / "AUTO-MAS.exe"
+    if not exe.is_file() or _live_version():
+        return
+    try:
+        state, _ = winproc.any_running(("AUTO-MAS.exe",))
+    except Exception:  # noqa: BLE001
+        return
+    if state is winproc.ProcState.GONE:
+        log.info("预更新：安装未确认完成且 AUTO-MAS 已退出，重新拉起 AUTO-MAS 保底")
+        _spawn_interactive(exe, root, ("--auto-start",), minimized=True)
 
 
 def _mas_spawn_installer_v510(installer: Path, root: Path) -> bool:
-    """Start AUTO-MAS-Setup.exe silently with the same flags as appUpdateService.js."""
+    """Start AUTO-MAS-Setup.exe headlessly (/VERYSILENT avoids stuck WebView2 error dialogs)."""
     args = (
         "/SP-",
-        "/SILENT",
+        "/VERYSILENT",
         "/NOCANCEL",
         "/FORCECLOSEAPPLICATIONS",
         "/LANG=Chinese",
@@ -780,7 +829,8 @@ def _mas_spawn_installer_v510(installer: Path, root: Path) -> bool:
 
 def _finish_automas_install(version: str, latest: str, after_update,
                             problems: list[str] | None, stopping,
-                            carry: "dict | None", live: str = "") -> str:
+                            carry: "dict | None", live: str = "",
+                            root: Path | None = None) -> str:
     """已启动的安装只复核结果，不能因为后端还没起来就重复启动安装程序。"""
     got = live if live == latest else _wait_for_version(latest, time.monotonic() + MAS_INSTALL_WAIT_SECONDS, stopping)
     if got != latest and stopping():
@@ -793,6 +843,7 @@ def _finish_automas_install(version: str, latest: str, after_update,
         _check_mas_endpoints(latest, problems=problems)
         _after(after_update, latest)
         return f"AUTO-MAS 已更新：{_span(version, latest)}"
+    _mas_recover_after_install_miss(root)
     _mas_note(problems, f"AUTO-MAS 预更新：{latest} 的安装已启动，但后端没有自报新版本"
                         f"（最后说的是 {got or '问不到'}），留到下次开机再看")
     if carry is not None:
@@ -806,7 +857,7 @@ def _run_automas_v510(root: Path, version: str, budget_s: float,
     """Unattended AUTO-MAS v5.10+ pre-update aligned with Electron appUpdateService.js."""
     if carry and carry.get("to"):
         return _finish_automas_install(carry.get("from") or version, carry["to"], after_update,
-                                       problems, stopping, carry, live=version)
+                                       problems, stopping, carry, live=version, root=root)
     _check_mas_endpoints(version, problems=problems)
     settings = _mas_update_settings(root)
     if settings.get("_unreadable"):
@@ -872,15 +923,17 @@ def _run_automas_v510(root: Path, version: str, budget_s: float,
         _mas_note(problems, f"AUTO-MAS 预更新：{latest} 的更新包里缺少安装程序，留到下次开机再装")
         return ""
 
-    log.info("预更新：更新包就绪（%s），关闭后端并启动静默安装", zip_path.name)
+    log.info("预更新：更新包就绪（%s），关闭 AUTO-MAS 并启动无界面静默安装", zip_path.name)
     _mas_close_backend(stopping)
+    _mas_cleanup_installer_lock(root)
     if stopping():
         log.info("预更新：中继正在停止，AUTO-MAS 的安装留到下次开机再做")
         return ""
     if not _mas_spawn_installer_v510(installer, root):
+        _mas_recover_after_install_miss(root)
         _mas_note(problems, f"AUTO-MAS 预更新：{latest} 的更新包已下好，但安装程序没能启动，留到下次开机再装")
         return ""
-    return _finish_automas_install(version, latest, after_update, problems, stopping, carry)
+    return _finish_automas_install(version, latest, after_update, problems, stopping, carry, root=root)
 
 
 def _mas_error(answer) -> str | None:
