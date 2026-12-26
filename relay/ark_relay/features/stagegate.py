@@ -549,22 +549,23 @@ def _user_plan(info: dict, cfg_dir: Path, at: datetime) -> tuple[list[str] | Non
         table = next((node for entry, node in mastercfg.iter_nodes(tables) if entry.get("uid") == str(mode)), None)
         if not isinstance(table, dict):
             return None, f"选关模式指向的计划表 {mode} 不在 plans.yaml 里"
-        pmode = (table.get("Info") or {}).get("Mode", "ALL")
+        pinfo = mastercfg.group_dict(table, "Info")
+        pmode = mastercfg.field_get(pinfo, "Mode", "ALL")
         if pmode == "ALL":
-            groups = [table.get("ALL")]
+            groups = [mastercfg.group_dict(table, "ALL") or None]
         elif pmode == "Weekly":
             # AUTO-MAS: game_now(server).strftime("%A"), falling back to ALL when that
             # group is missing. Read by the game day and by Beijing local time: an older
             # AUTO-MAS used local time, and the two differ between 00:00 and 04:00.
             days = {_WEEKDAYS[at.astimezone(tz).weekday()] for tz in (_GAME_DAY_TZ, SERVER_TZ)}
-            groups = [table.get(d) if d in table else table.get("ALL") for d in sorted(days)]
+            groups = [(mastercfg.group_dict(table, d) or mastercfg.group_dict(table, "ALL") or None) for d in sorted(days)]
         else:
             return None, f"计划表模式 {pmode} 不认识"
     plans: list[list[str]] = []
     for g in groups:
         if not isinstance(g, dict):
             return None, "计划表里缺这一天的那组"
-        vals = [g.get(k, "-") for k in _STAGE_KEYS]
+        vals = [mastercfg.field_get(g, k, "-") for k in _STAGE_KEYS]
         if not all(isinstance(v, str) for v in vals):
             return None, "关卡项不是文字" if mode == "Fixed" else "按游戏日和按北京时间算出的计划表那一天不一样，或关卡项不是文字"
         plans.append(["" if v == "*" else v for v in vals if v != "-"])
@@ -575,7 +576,7 @@ def _user_plan(info: dict, cfg_dir: Path, at: datetime) -> tuple[list[str] | Non
 
 def _maa_script(data: dict) -> "tuple[str, dict] | None":
     """(display name, users) of the one MAA script in scripts.yaml, None unless exactly one."""
-    found = [(str((node.get("Info") or {}).get("Name") or "MAA"), mastercfg.script_users(entry, node))
+    found = [(mastercfg.script_name(node) or "MAA", mastercfg.script_users(entry, node))
              for entry, node in mastercfg.iter_nodes(data) if entry.get("type") == "MaaConfig"]
     return found[0] if len(found) == 1 else None
 
@@ -619,7 +620,7 @@ def _live_maa_users(mas_get=None) -> "list[dict] | None":
         if not isinstance(scripts, dict):
             return _live_fallback("脚本清单不是对象")
         maa = [sid for sid, sc in scripts.items() if isinstance(sc, dict)
-               and plan._script_kind((sc.get("Info") or {}).get("Path") or (sc.get("Info") or {}).get("RootPath") or "") == "MAA"]
+               and plan._script_kind(mastercfg.script_path(sc)) == "MAA"]
         if len(maa) != 1:
             return _live_fallback(f"MAA 脚本有 {len(maa)} 个")
         raw_users = (mas_get("/api/scripts/user/get", {"scriptId": maa[0]}) or {}).get("data")

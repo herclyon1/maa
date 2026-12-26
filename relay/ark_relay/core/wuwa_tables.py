@@ -43,7 +43,7 @@ def _okww_from_automas(automas_dir) -> "Path | None":
         return None
     for entry, node in mastercfg.iter_nodes(doc):
         if entry.get("type") == "OkwwConfig":
-            path = str((node.get("Info") or {}).get("RootPath") or "").strip()
+            path = mastercfg.script_path(node).strip()
             if path:
                 return Path(path)
     return None

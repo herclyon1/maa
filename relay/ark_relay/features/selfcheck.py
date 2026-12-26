@@ -551,8 +551,9 @@ UPDATES_NAME = "调度程序还管着两个游戏客户端的更新（明日方�
 
 def _handed_updates_gaps(scripts: dict) -> list[str]:
     """The HANDED_UPDATES settings that are not as handed over, in plain words; [] when
-    all hold. `scripts` is /api/scripts/get's data: {script id: {Info, Run, Game, ...}}."""
-    by_name = {str((sc.get("Info") or {}).get("Name") or "").lower(): sc
+    all hold. `scripts` is /api/scripts/get's data: {script id: {Info/info, Run/run, Game/game_options, ...}}."""
+    from ark_relay.core import mastercfg  # noqa: PLC0415
+    by_name = {mastercfg.script_name(sc).lower(): sc
                for sc in scripts.values() if isinstance(sc, dict)}
     gaps = []
     for script, path, words, holds in HANDED_UPDATES:
@@ -560,9 +561,8 @@ def _handed_updates_gaps(scripts: dict) -> list[str]:
         if sc is None:
             gaps.append(f"{words}：调度程序里没有 {script} 这个脚本")
             continue
-        value = sc
-        for part in path.split("."):
-            value = value.get(part) if isinstance(value, dict) else None
+        grp, _, key = path.partition(".")
+        value = mastercfg.field_get(mastercfg.group_dict(sc, grp), key) if key else sc.get(grp)
         if holds(value):
             continue
         # The path itself is left out: a folder name like 「Wuthering Waves」 is English.

@@ -35,7 +35,7 @@ from ark_relay.core import texts
 log = logging.getLogger("ark.mastercfg")
 
 # AUTO-MAS's settings files under <automas>/config.
-SCRIPTS, QUEUES, PLANS = "scripts.yaml", "queues.yaml", "plans.yaml"
+SCRIPTS, QUEUES, PLANS, GAMES = "scripts.yaml", "queues.yaml", "plans.yaml", "games.yaml"
 
 
 class _Constructor(SafeConstructor):
@@ -82,15 +82,134 @@ def iter_nodes(coll) -> list[tuple[dict, dict]]:
             if isinstance(entry, dict) and isinstance(item := data.get(entry.get("uid")), dict)]
 
 
-# The key each script type keeps its users under in scripts.yaml: on the machine's AUTO-MAS
-# v5.10 (checked 12-05) the MAA plugin adapter's MaaConfig has `users`, MaaEndConfig and
-# OkwwConfig `UserData`.
+# The key each script type keeps its users under in scripts.yaml:
+#   <= v5.10.0-beta.1: MaaConfig uses `users`, MaaEndConfig / OkwwConfig use `UserData`;
+#   >= v5.10.0-beta.4: all three plugin adapters uniformly use `users`.
 USERS_KEY_OF: dict[str, str] = {
     "MaaConfig": "users",
     "MaaEndConfig": "UserData",
     "OkwwConfig": "UserData",
 }
+USERS_KEYS_OF: dict[str, tuple[str, ...]] = {
+    "MaaConfig": ("users",),
+    "MaaEndConfig": ("users", "UserData"),
+    "OkwwConfig": ("users", "UserData"),
+}
 _users_key_said: set[tuple[str, str]] = set()
+
+_GROUP_ALIASES: dict[str, tuple[str, ...]] = {
+    "Info": ("Info", "info"),
+    "Run": ("Run", "run"),
+    "Stage": ("Stage", "stage"),
+    "Task": ("Task", "task"),
+    "Data": ("Data", "data"),
+    "Game": ("Game", "game_options", "game_settings"),
+    "Update": ("Update", "program_update", "updates"),
+    "ALL": ("ALL", "all"),
+}
+_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "Status": ("Status", "enabled"),
+}
+_TASK_CANONICAL_KEYS: tuple[str, ...] = (
+    "IfFight", "Annihilation", "AnnihilationStartWeekday", "InfrastMode", "InfrastName",
+    "IfActivityFirst", "ActivityStageIndex", "ActivityMedicineNumb",
+    "IfProtocolSpace", "IfAutoEssence", "IfAutoUseSpMedication",
+    "SanityTaskType", "AutoEssenceSpecifiedLocation",
+    "OperatorProgression", "WeaponProgression", "CrisisDrills", "Essence",
+    "WhichToFarm", "WhichTacetSuppressionToFarm", "WhichForgeryChallengeToFarm",
+    "MaterialSelection", "FarmNightmareNestForDailyEcho", "AdditionalTasks",
+)
+_MAAEND_RETIRED_GAME_KEYS = frozenset({
+    "Path", "LaunchMode", "LauncherPath", "CloseOnFinish", "RestoreDisplayType", "RestoreResolution",
+})
+
+
+def to_snake(name: str) -> str:
+    """PascalCase/camelCase field or group name -> snake_case (matches AUTO-MAS v5.10.0-beta.4+ models)."""
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name))
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
+    return s.lower()
+
+
+def _group_candidates(group: str) -> tuple[str, ...]:
+    if group in _GROUP_ALIASES:
+        return _GROUP_ALIASES[group]
+    sn = to_snake(group)
+    return (group,) if sn == group else (group, sn)
+
+
+def _key_candidates(key: str) -> tuple[str, ...]:
+    if key in _KEY_ALIASES:
+        return _KEY_ALIASES[key]
+    sn = to_snake(key)
+    return (key,) if sn == key else (key, sn)
+
+
+def group_dict(node: dict | None, group: str) -> dict:
+    """Return the sub-mapping for `group` in `node` across legacy PascalCase and v5.10.0-beta.4 snake_case."""
+    if not isinstance(node, dict):
+        return {}
+    for cand in _group_candidates(group):
+        if isinstance(v := node.get(cand), dict):
+            return v
+    return {}
+
+
+def field_has(group_obj: dict | None, key: str) -> bool:
+    if not isinstance(group_obj, dict):
+        return False
+    return any(cand in group_obj for cand in _key_candidates(key))
+
+
+def field_get(group_obj: dict | None, key: str, default=None):
+    if not isinstance(group_obj, dict):
+        return default
+    for cand in _key_candidates(key):
+        if cand in group_obj:
+            return group_obj[cand]
+    return default
+
+
+def resolve_native_path(node: dict | None, dotted_path: str) -> str:
+    """Resolve a canonical `Group.Key` path to the exact native keys present in `node`
+    (preserving fail-closed behavior: returns `dotted_path` unchanged if absent under all aliases)."""
+    if not isinstance(node, dict) or "." not in dotted_path:
+        return dotted_path
+    parts = dotted_path.split(".")
+    if len(parts) != 2:
+        return dotted_path
+    grp, key = parts
+    for g_cand in _group_candidates(grp):
+        sub = node.get(g_cand)
+        if not isinstance(sub, dict):
+            continue
+        for k_cand in _key_candidates(key):
+            if k_cand in sub:
+                return f"{g_cand}.{k_cand}"
+    return dotted_path
+
+
+def script_name(sc: dict | None) -> str:
+    """Display name of a script config dict (supports Info.Name and info.name)."""
+    return str(field_get(group_dict(sc, "Info"), "Name") or "")
+
+
+def script_path(sc: dict | None) -> str:
+    """Install path of a script config dict (supports Info.Path/RootPath and info.path/root_path)."""
+    info = group_dict(sc, "Info")
+    return str(field_get(info, "Path") or field_get(info, "RootPath") or "")
+
+
+def users_key(entry: dict, node: dict) -> str | None:
+    """Actual collection key holding `node`'s users (`users` or legacy `UserData`), or None if missing."""
+    kind = str((entry or {}).get("type") or "")
+    cands = USERS_KEYS_OF.get(kind)
+    if not cands or not isinstance(node, dict):
+        return None
+    for k in cands:
+        if is_collection(node.get(k)):
+            return k
+    return None
 
 
 def script_users(entry: dict, node: dict) -> dict[str, dict]:
@@ -98,18 +217,19 @@ def script_users(entry: dict, node: dict) -> dict[str, dict]:
     AUTO-MAS's order, from the key its type keeps them under. {} for a type with no users;
     users moved elsewhere are said once (a WARNING) rather than looked for."""
     kind = str((entry or {}).get("type") or "")
-    key = USERS_KEY_OF.get(kind)
-    if key is None or not isinstance(node, dict):
+    cands = USERS_KEYS_OF.get(kind)
+    if not cands or not isinstance(node, dict):
         return {}
-    coll = node.get(key)
-    if not is_collection(coll):
-        if (kind, key) not in _users_key_said:
-            _users_key_said.add((kind, key))
+    key = users_key(entry, node)
+    if key is None:
+        want = "/".join(cands)
+        if (kind, want) not in _users_key_said:
+            _users_key_said.add((kind, want))
             log.debug("AUTO-MAS 的 %s 脚本账号不在 %s 下了（这一层有：%s）",
-                      kind, key, "、".join(sorted(k for k, v in node.items() if is_collection(v))) or "没有账号集合")
+                      kind, want, "、".join(sorted(k for k, v in node.items() if is_collection(v))) or "没有账号集合")
             log.warning("调度程序的脚本账号结构变了，中继读不到它的账号")
         return {}
-    return {str(e.get("uid")): u for e, u in iter_nodes(coll)}
+    return {str(e.get("uid")): u for e, u in iter_nodes(node[key])}
 
 
 _ISO_Z = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
@@ -217,31 +337,52 @@ MOVED = {
 
 
 def get(user: dict, key: str, default=None):
-    """The value of `key` in the group that holds it."""
-    return (user.get(MOVED.get(key, "Info")) or {}).get(key, default)
+    """The value of `key` in the group that holds it (supports PascalCase and v5.10.0-beta.4 snake_case)."""
+    return field_get(group_dict(user, MOVED.get(key, "Info")), key, default)
 
 
 def resolve(user: dict, old_path: str) -> str:
-    """An "Info.<key>" path rewritten to the group that holds the key; other paths as is."""
+    """An "Info.<key>" path rewritten to the group that holds the key, then matched to the
+    exact native group/key casing present in `user` (`Stage.Stage` -> `stage.stage` on v5.10.0-beta.4)."""
     group, _, key = old_path.partition(".")
-    return f"{MOVED[key]}.{key}" if group == "Info" and key in MOVED else old_path
+    canonical = f"{MOVED[key]}.{key}" if group == "Info" and key in MOVED else old_path
+    return resolve_native_path(user, canonical)
 
 
 def info_view(user: dict) -> dict:
-    """把账号配置里的 Info 与 Stage/Task 分组里的配置合并成统一视图。
+    """把账号配置里的 Info/info 与 Stage/stage、Task/task 分组里的配置合并成统一 PascalCase 视图。
 
-    MOVED 里的键只从它所在的分组取（Info 里同名的不算）。v5.10 插件适配器（UserEntry）
-    的账号同时有小写 info 分组：只取其基础字段（name/enabled/if_quick_config）补 Info
-    里没有的，不覆盖显式 Info。
+    MOVED 里的键只从它所在的分组取（Info 里同名的不算）。兼容 <= v5.10.0-beta.1 大写分组与
+    >= v5.10.0-beta.4 全小写蛇形分组（info/stage/task）。
     """
+    if not isinstance(user, dict):
+        return {}
     out = {k: v for k, v in (user.get("Info") or {}).items() if k not in MOVED}
     if isinstance(low := user.get("info"), dict):
-        for dst, sk, truthy in (("Name", "name", True), ("Status", "enabled", False), ("IfQuickConfig", "if_quick_config", False)):
+        for dst, sk, truthy in (
+            ("Name", "name", True),
+            ("Status", "enabled", False),
+            ("RemainedDay", "remained_day", False),
+            ("IfQuickConfig", "if_quick_config", False),
+        ):
             if dst not in out and (low.get(sk) if truthy else sk in low):
                 out[dst] = low[sk]
     for key, group in MOVED.items():
-        if isinstance(src := user.get(group), dict) and key in src:
-            out[key] = src[key]
+        src = group_dict(user, group)
+        if field_has(src, key):
+            out[key] = field_get(src, key)
+    return out
+
+
+def task_view(user: dict) -> dict:
+    """把账号配置里的 Task/task 分组合并为兼容视图（原样保留原生键，并补齐常用 PascalCase 别名）。"""
+    raw = group_dict(user, "Task")
+    if not raw:
+        return {}
+    out = dict(raw)
+    for k in _TASK_CANONICAL_KEYS:
+        if k not in out and field_has(raw, k):
+            out[k] = field_get(raw, k)
     return out
 
 
@@ -391,15 +532,27 @@ def check(automas_dir, version: str = "") -> Result:
         by_level[("queue", "queueitem")] += [q for _, q in iter_nodes(node.get("QueueItem"))]
     for entry, node in iter_nodes(docs[PLANS]):
         # Only the MAA stage plans: the file may hold MaaEnd / BAAH / MSS plans as well.
-        if entry.get("type") == "MaaPlanConfig" and isinstance(node.get("ALL"), dict):
+        if entry.get("type") == "MaaPlanConfig" and group_dict(node, "ALL"):
             by_level[("plan", "plan")].append(node)
     have, missing, judged = version_key(version), [], 0
     for item in CONTRACT:
         nodes = by_level.get((item.kind, item.level)) or []
         if not nodes or (item.since and (have is None or have < version_key(item.since))):
             continue
+        if item.kind == "MaaEnd" and item.level == "script" and item.group == "Game" and item.key in _MAAEND_RETIRED_GAME_KEYS:
+            # v5.10.0-beta.4+ MaaEndConfig 改由 game.game_id（绑定 games.yaml 的 EndfieldGame）+
+            # game_settings.{controller_type,wait_time,set_resolution} 托管启动与窗口，不再保留旧 Game.* 键。
+            legacy_nodes = [n for n in nodes if not (isinstance(n.get("game_settings"), dict) and "Game" not in n)]
+            if not legacy_nodes:
+                # 仅在检查 Game.Path 时顺带核验新版 game.game_id 绑定存在
+                if item.key == "Path":
+                    judged += 1
+                    if not all(isinstance(n.get("game"), dict) and "game_id" in n["game"] for n in nodes):
+                        missing.append(item)
+                continue
+            nodes = legacy_nodes
         judged += 1
-        if not all(isinstance(g := n.get(item.group), dict) and item.key in g for n in nodes):
+        if not all(field_has(group_dict(n, item.group), item.key) for n in nodes):
             missing.append(item)
     return Result(missing, unreadable, judged)
 
@@ -408,12 +561,10 @@ MAAEND_PREUPDATE_WANT_CHANNEL = "beta"
 
 
 def check_maaend_preupdate(automas_dir=None, scripts=None) -> list[str]:
-    """What keeps AUTO-MAS from updating MaaEnd before a run (Update.TakeoverEnabled / Channel):
-    [] when nothing. AUTO-MAS took over MaaEnd updating (relay preupdate_maaend removed
-    21fa826f) and defaults to TakeoverEnabled=false and Channel=stable; left that way, MaaEnd
-    runs stale and only updates after the shift."""
+    """What keeps AUTO-MAS from updating MaaEnd before a run (Update.TakeoverEnabled / Channel,
+    or v5.10.0-beta.4+ program_update.takeover_enabled / channel): [] when nothing."""
     node = next((sc for sc in (scripts.values() if isinstance(scripts, dict) else ())
-                 if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == "maaend"), None)
+                 if isinstance(sc, dict) and script_name(sc).lower() == "maaend"), None)
     if node is None and automas_dir:
         try:
             data = read(Path(automas_dir) / "config" / SCRIPTS)
@@ -422,12 +573,13 @@ def check_maaend_preupdate(automas_dir=None, scripts=None) -> list[str]:
         node = next((n for e, n in iter_nodes(data) if TYPE_KIND.get(str(e.get("type") or "")) == "MaaEnd"), None)
     if node is None:
         return ["终末地开跑前由调度程序接管更新：调度程序里没有 MaaEnd 这个脚本"]
-    if not isinstance(upd := node.get("Update"), dict):
+    upd = group_dict(node, "Update")
+    if not upd:
         return ["终末地开跑前由调度程序接管更新：读不到更新设置"]
     gaps: list[str] = []
-    if (takeover := upd.get("TakeoverEnabled")) is not True:
+    if (takeover := field_get(upd, "TakeoverEnabled")) is not True:
         gaps.append(f"终末地开跑前由调度程序接管更新：{'读不到这一项' if takeover is None else '关着' if takeover is False else '不是开着'}")
-    if (chan_norm := str(upd.get("Channel") or "").strip().lower()) != MAAEND_PREUPDATE_WANT_CHANNEL:
+    if (chan_norm := str(field_get(upd, "Channel") or "").strip().lower()) != MAAEND_PREUPDATE_WANT_CHANNEL:
         gaps.append(f"终末地更新通道：{'读不到这一项' if not chan_norm else '现在是稳定版而不是测试版' if chan_norm == 'stable' else '现在不是测试版'}")
     return gaps
 

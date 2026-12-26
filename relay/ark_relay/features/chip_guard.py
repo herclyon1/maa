@@ -470,7 +470,7 @@ def _eval_moment(automas_dir: Path | None, cur: datetime) -> datetime:
 def _extract_user_base(user_node: dict[str, Any]) -> dict[str, Any]:
     from ark_relay.core import mastercfg  # noqa: PLC0415
     info = mastercfg.info_view(user_node)
-    task = user_node.get("Task") if isinstance(user_node.get("Task"), dict) else {}
+    task = mastercfg.task_view(user_node)
     return {
         "Stage": str(info.get("Stage") or "1-7").strip() or "1-7",
         "Stage_1": str(info.get("Stage_1") or "-").strip() or "-",

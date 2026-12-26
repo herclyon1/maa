@@ -33,6 +33,7 @@ def _read(script: str) -> "tuple[dict | None, object, str]":
     """(the /api/scripts/get reply, the current limit, why not): reply None and `why` empty when
     AUTO-MAS cannot be asked right now (look again later); reply None and `why` set when it
     answered but the limit cannot be read (nothing to look at again this boot)."""
+    from ark_relay.core import mastercfg  # noqa: PLC0415
     from ark_relay.features import commands  # noqa: PLC0415
     reply, why = commands._backend_scripts()
     scripts = reply.get("data") if isinstance(reply, dict) else None
@@ -41,12 +42,13 @@ def _read(script: str) -> "tuple[dict | None, object, str]":
             log.info("读终末地失败重试上限：%s", why)
         return None, None, ""
     hits = [sc for sc in scripts.values()
-            if isinstance(sc, dict) and str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower()]
+            if isinstance(sc, dict) and mastercfg.script_name(sc).lower() == script.lower()]
     if len(hits) != 1:
         return None, None, (f"调度程序里叫 {script} 的脚本有 {len(hits)} 个" if hits
                             else f"调度程序里没有叫 {script} 的脚本")
     try:
-        return reply, commands._dig(hits[0], PATH), ""
+        native = mastercfg.resolve_native_path(hits[0], PATH)
+        return reply, commands._dig(hits[0], native), ""
     except KeyError:
         return None, None, f"{script} 的设置里没有「失败重试上限」这一项"
 
@@ -160,9 +162,10 @@ def _apply_scripts(state_dir: Path | None, name: str, scripts: list[str],
         return False, f"队列「{name}」没改：找不到中继的状态目录，记不下明天要改回的跳过"
     from ark_relay.features import commands  # noqa: PLC0415 - avoids an import cycle
     from ark_relay.features import gameupdate  # noqa: PLC0415 - avoids an import cycle
+    from ark_relay.core import mastercfg  # noqa: PLC0415
     try:
         qid = commands._queue_id(name)
-        listed = [(str((sc.get("Info") or {}).get("Name") or ""), sid)
+        listed = [(mastercfg.script_name(sc), sid)
                   for sid, sc in commands._mas("/api/scripts/get")["data"].items()]
         items = commands._mas("/api/queue/item/get", {"queueId": qid})
     except KeyError as exc:

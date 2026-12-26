@@ -91,15 +91,14 @@ def _scripts(cfg_dir: Path) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for inst, node in mastercfg.iter_nodes(_load(cfg_dir / mastercfg.SCRIPTS)):
         uid = str(inst.get("uid"))
-        info_node = node.get("Info") or {}
         entry = {
-            "name": info_node.get("Name") or "?",
+            "name": mastercfg.script_name(node) or "?",
             "kind": mastercfg.TYPE_KIND.get(str(inst.get("type") or ""), ""),
-            "path": info_node.get("Path") or info_node.get("RootPath") or "",
+            "path": mastercfg.script_path(node),
         }
         for _uid, user in [got] if (got := mastercfg.pick(mastercfg.script_users(inst, node))) else []:
             # The stage and annihilation items sit in their own groups (mastercfg.MOVED).
-            info, task = mastercfg.info_view(user), user.get("Task") or {}
+            info, task = mastercfg.info_view(user), mastercfg.task_view(user)
             # The combat switch: off means no stage is farmed, and the plan says so.
             if "IfFight" in task:
                 entry["fight"] = bool(task.get("IfFight"))
@@ -480,7 +479,7 @@ def _okww_quick_overrides(automas_dir: Path | None) -> "dict | None | object":
             # 经 info_view 读取，兼容 v5.10 插件适配器仅含小写 info.if_quick_config 的账号条目
             if not mastercfg.info_view(user).get("IfQuickConfig"):
                 continue
-            task = user.get("Task") or {}
+            task = mastercfg.task_view(user)
             return {dst: task[src] for src, dst in mapping.items()
                     if src in task}
     return None
@@ -744,10 +743,11 @@ def plan_blocks(automas_dir: Path | None) -> dict:
                         info = None
                     else:
                         _last_error.pop("plan_table", None)
-                        pinfo = node.get("Info") or {}
-                        day = _WEEKDAYS[tomorrow.weekday()] if pinfo.get("Mode") == "Weekly" else "ALL"
-                        info = node.get(day) or node.get("ALL") or {}
-                        how = f"计划表「{pinfo.get('Name') or '?'}」"
+                        pinfo = mastercfg.group_dict(node, "Info")
+                        day = _WEEKDAYS[tomorrow.weekday()] if mastercfg.field_get(pinfo, "Mode") == "Weekly" else "ALL"
+                        raw_row = mastercfg.group_dict(node, day) or mastercfg.group_dict(node, "ALL")
+                        info = {k: mastercfg.field_get(raw_row, k) for k in _STAGE_KEYS if mastercfg.field_has(raw_row, k)}
+                        how = f"计划表「{mastercfg.field_get(pinfo, 'Name') or '?'}」"
                 if info is not None:
                     stages = ["当前/上次关卡" if v == "*" else str(v)
                               for v in (info.get(k, "-") for k in _STAGE_KEYS[:4]) if v not in ("-", None, "")]

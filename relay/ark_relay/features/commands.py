@@ -21,15 +21,22 @@ from ark_relay.features.redbutton import _mas, mas_post, ESTOP_LAST, ESTOP_WINDO
 # the person reading it.
 _FIELD_LABELS = {
     "Stage": "刷取关卡",
+    "stage": "刷取关卡",
     "MedicineNumb": "理智药上限",
+    "medicine_numb": "理智药上限",
     "WaitTime": "终末地启动后等待",
+    "wait_time": "终末地启动后等待",
     "Annihilation": "剿灭",
+    "annihilation": "剿灭",
     "TimeEnabled": "队列定时",
     "Enabled": "启用",
+    "enabled": "启用",
     "RunTimesLimit": "失败重试上限",
+    "run_times_limit": "失败重试上限",
     "StageMode": "选关模式",
+    "stage_mode": "选关模式",
 }
-_FIELD_UNITS = {"WaitTime": " 秒", "MedicineNumb": " 个"}
+_FIELD_UNITS = {"WaitTime": " 秒", "wait_time": " 秒", "MedicineNumb": " 个", "medicine_numb": " 个"}
 
 
 def _humanize(path: str, before: Any, after: Any) -> str:
@@ -196,20 +203,29 @@ def _native_path(raw: str, kind: str, path: str, *, user: bool) -> tuple:
         raise ValueError(f"scripts.yaml 里 {kind} 脚本有 {len(hits)} 个，预期恰好 1 个")
     entry, node = hits[0]
     keys: tuple = ("data", str(entry.get("uid")))
+    target_node = node
     if user:
         got = masuser.pick(masuser.script_users(entry, node))
         if got is None:
             raise ValueError(f"{kind} 脚本下面没有账号")
-        keys += (masuser.USERS_KEY_OF[str(entry.get("type"))], "data", got[0])
-    return keys + tuple(path.split("."))
+        ukey = masuser.users_key(entry, node) or masuser.USERS_KEY_OF[str(entry.get("type"))]
+        keys += (ukey, "data", got[0])
+        target_node = got[1]
+        resolved = masuser.resolve(target_node, path)
+    else:
+        resolved = masuser.resolve_native_path(target_node, path)
+    return keys + tuple(resolved.split("."))
 
 
 # ---------- the actions ----------
 
 # The stage items of an MAA user that AUTO-MAS hands to MAA's Fight task: Stage.*, and the
 # phone's Info.* names for them (masuser.resolve writes those to Stage.*): both are gated.
-_STAGE_PATHS = ("Info.Stage", "Info.Stage_1", "Info.Stage_2", "Info.Stage_3",
-                "Stage.Stage", "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3")
+_STAGE_PATHS = (
+    "Info.Stage", "Info.Stage_1", "Info.Stage_2", "Info.Stage_3",
+    "Stage.Stage", "Stage.Stage_1", "Stage.Stage_2", "Stage.Stage_3",
+    "stage.stage", "stage.stage_1", "stage.stage_2", "stage.stage_3",
+)
 
 
 def _stage_refusal(stage: str) -> str:
@@ -330,7 +346,7 @@ def _set_wait_time(value: Any) -> tuple[bool, str]:
 def _script_named(scripts: dict, script: str) -> "str | None":
     """The id of the script named `script` (case ignored) in `/api/scripts/get` data, else None."""
     return next((sid for sid, sc in scripts.items() if isinstance(sc, dict)
-                 and str((sc.get("Info") or {}).get("Name") or "").lower() == script.lower()), None)
+                 and masuser.script_name(sc).lower() == script.lower()), None)
 
 
 def _find_user(script: str) -> "tuple[str, str, dict]":
@@ -430,9 +446,10 @@ def _script_item_via_api(reply: Any, script: str, path: str,
         return False, "调度程序给的脚本列表读不懂，没有改"
     if (sid := _script_named(scripts, script)) is None:
         return False, f"没有叫「{script}」的脚本"
+    native_path = masuser.resolve_native_path(scripts[sid], path)
     failed, before, now = _api_write_verify(
-        scripts[sid], script, path, value, "/api/scripts/update",
-        {"scriptId": sid, "data": _nest(path, value)},
+        scripts[sid], script, native_path, value, "/api/scripts/update",
+        {"scriptId": sid, "data": _nest(native_path, value)},
         lambda: _mas("/api/scripts/get")["data"][sid],
         lambda n: f"写了但没生效：现在是 {n}",
     )
@@ -440,8 +457,8 @@ def _script_item_via_api(reply: Any, script: str, path: str,
         return False, failed
     if before == value:
         return True, "已经是这个状态，无需改动"
-    log.info("%s %s=%r via backend, read back", script, path, now)
-    return True, _humanize("/" + path.replace(".", "/"), before, now) + "（调度程序已确认）"
+    log.info("%s %s=%r via backend, read back", script, native_path, now)
+    return True, _humanize("/" + native_path.replace(".", "/"), before, now) + "（调度程序已确认）"
 
 
 def _set_config(cmd: dict) -> tuple[bool, str]:
@@ -475,7 +492,11 @@ Three things are mandatory here and none may be skipped:
     if is_maa and path in _STAGE_PATHS and isinstance(value, str) and value.strip() not in ("-", ""):
         if why := _stage_refusal("" if value.strip() == "*" else value.strip()):
             return False, why
-    is_fight = is_maa and (path == "IfFight" or path.endswith(".IfFight"))
+    is_fight = is_maa and (
+        path in ("IfFight", "if_fight")
+        or path.endswith(".IfFight")
+        or path.endswith(".if_fight")
+    )
     restore_day = str(cmd.get("restore_after_day") or "").strip() if is_fight and value is False else ""
     if restore_day:
         try:

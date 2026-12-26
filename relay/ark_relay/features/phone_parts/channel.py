@@ -1703,19 +1703,37 @@ def _mas_model_files(automas_dir) -> tuple[list[Path], bool]:
                 break
     if not roots:
         return [], False
-    # v5.10+ 把各脚本适配器拆到 plugins/pypi/site-packages 下，一并纳入扫描。
-    sp_candidates = [root / "plugins" / "pypi" / "site-packages"]
+    # v5.10+ 把各脚本适配器拆到 plugins/pypi/site-packages 或 runtime/environment/venv/Lib/site-packages 下，一并纳入扫描。
+    sp_candidates = [
+        root / "runtime" / "environment" / "venv" / "Lib" / "site-packages",
+        root / "plugins" / "pypi" / "site-packages",
+    ]
     if root.name == "repo":
-        sp_candidates.append(root.parent / "plugins" / "pypi" / "site-packages")
+        sp_candidates.extend([
+            root.parent / "runtime" / "environment" / "venv" / "Lib" / "site-packages",
+            root.parent / "plugins" / "pypi" / "site-packages",
+        ])
+    seen_pkgs: set[str] = set()
+    extra_files: list[Path] = []
     for sp in sp_candidates:
-        if sp.is_dir():
-            for pkg in sorted(sp.iterdir()):
-                if not pkg.is_dir() or pkg.name.startswith(".") or pkg.name.endswith((".dist-info", ".egg-info")):
-                    continue
-                cfg_dir = pkg / "config"
-                if cfg_dir.is_dir():
-                    roots.append(cfg_dir)
-            break
+        if not sp.is_dir():
+            continue
+        for pkg in sorted(sp.iterdir()):
+            if not pkg.is_dir() or pkg.name.startswith(".") or pkg.name.endswith((".dist-info", ".egg-info")):
+                continue
+            if "adapter" not in pkg.name.lower() and sp.parts[-3:] != ("plugins", "pypi", "site-packages"):
+                continue
+            if pkg.name in seen_pkgs:
+                continue
+            cfg_dir = pkg / "config"
+            if cfg_dir.is_dir():
+                roots.append(cfg_dir)
+                seen_pkgs.add(pkg.name)
+            else:
+                found_py = [pkg / fn for fn in ("config.py", "ScriptConfig.py") if (pkg / fn).is_file()]
+                if found_py:
+                    extra_files.extend(found_py)
+                    seen_pkgs.add(pkg.name)
     files: list[Path] = []
     for base in roots:
         for f in sorted(base.rglob("*.py")):
@@ -1723,6 +1741,7 @@ def _mas_model_files(automas_dir) -> tuple[list[Path], bool]:
             if any(p.startswith(".") or p in ("__pycache__", "legacy_config") for p in rel):
                 continue
             files.append(f)
+    files.extend(f for f in extra_files if f not in files)
     return files, True
 
 
@@ -1967,14 +1986,20 @@ SHOWN = (
 
 def _options(cfg) -> dict:
     """整理发往手机的状态字段中文名表（读不到时静默回退英文，不影响状态上报）。"""
+    from ark_relay.core import mastercfg  # noqa: PLC0415
     out: dict = {"MAA": {}, "MaaEnd": {}, "OK-WW": {}}
+    snake_to_shown = {
+        f"{mastercfg.to_snake(p.split('.')[0])}.{mastercfg.to_snake(p.split('.')[1])}": p
+        for p in SHOWN if "." in p
+    }
     try:
         names: dict = {}
         for game, items in _mas_labels(getattr(cfg, "automas_dir", None)).items():
             for path, info in items.items():
-                if path not in SHOWN:
+                canonical = path if path in SHOWN else snake_to_shown.get(path)
+                if not canonical:
                     continue
-                names[f"{game}|{path}"] = info["label"]
+                names[f"{game}|{canonical}"] = info["label"]
         out["_labels"] = names
     except Exception:
         log.warning("AUTO-MAS 的中文标注读不到", exc_info=True)

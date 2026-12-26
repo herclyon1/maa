@@ -87,8 +87,7 @@ def _post(path: str, body: "dict | None" = None, timeout: int = 15) -> dict:
 def _mas(out: dict) -> None:
     scripts = _post("/api/scripts/get")["data"]
     for uid, sc in scripts.items():
-        info = sc.get("Info", {})
-        name = info.get("Name") or info.get("RootPath", uid)
+        name = mastercfg.script_name(sc) or mastercfg.script_path(sc) or uid
         try:
             users = _post("/api/scripts/user/get", {"scriptId": uid}).get("data") or {}
         except Exception as exc:  # noqa: BLE001 - said in the section, as _queues does
@@ -99,9 +98,9 @@ def _mas(out: dict) -> None:
             continue
         for _, u in [got] if (got := mastercfg.pick(users)) else []:
             if name == "MAA":
-                out["MAA"] = maa_fields(mastercfg.info_view(u), u.get("Task", {}))
+                out["MAA"] = maa_fields(mastercfg.info_view(u), mastercfg.task_view(u))
             elif name == "MaaEnd":
-                t = u.get("Task", {})
+                t = mastercfg.task_view(u)
                 st = t.get("SanityTaskType")
                 # Info.IfQuickConfig off means AUTO-MAS never pushes these fields
                 # down: MaaEnd runs from its own mxu-MaaEnd.json and this section
@@ -115,7 +114,7 @@ def _mas(out: dict) -> None:
                     "这些设置生效吗": "生效" if quick else
                         "❌ 不生效：快速配置是关的，真正跑的是 mxu-MaaEnd.json（母本）",
                     "理智任务": st,
-                    "详细": t.get(st) if st else None,
+                    "详细": mastercfg.field_get(t, st) if st else None,
                     "开理智": None if (if_ps is None and if_ae is None) else (bool(if_ps) or bool(if_ae)),
                     "协议空间": if_ps,
                     "自动刷基质": if_ae,
@@ -126,7 +125,7 @@ def _mas(out: dict) -> None:
             elif "OK-WW" in str(name) or "ok-ww" in str(name):
                 # 经 info_view 读取，兼容 v5.10 仅含小写 info.if_quick_config 的账号条目
                 quick = bool(mastercfg.info_view(u).get("IfQuickConfig"))
-                task = dict(u.get("Task", {}) or {})
+                task = mastercfg.task_view(u)
                 out["OK-WW(MAS侧)"] = {
                     "这些设置生效吗": "生效" if quick else
                         "❌ 不生效：快速配置是关的，真正跑的是 OK-WW 自己的母本配置",
@@ -174,14 +173,14 @@ def maa_from_files(automas_dir) -> dict:
         # The same user _mas and the phone's changes pick (mastercfg.pick).
         if got := mastercfg.pick(mastercfg.script_users(inst, node)):
             u = got[1]
-            found = maa_fields(mastercfg.info_view(u), u.get("Task") or {})
+            found = maa_fields(mastercfg.info_view(u), mastercfg.task_view(u))
     if found is None:
         raise LookupError("scripts.yaml 里没有 MAA 脚本的用户")
     return found
 
 
 def _queues(out: dict) -> None:
-    names = {sid: str((v.get("Info") or {}).get("Name") or "")
+    names = {sid: mastercfg.script_name(v)
              for sid, v in _post("/api/scripts/get")["data"].items()}
     from ark_relay.features.annihilation import _backend_unreachable, _going_down  # noqa: PLC0415
     from ark_relay.core.plan import _startup_runs  # noqa: PLC0415 - the one reading of StartUpMode

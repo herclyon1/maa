@@ -2098,7 +2098,7 @@ def _maa_fight_context(eng) -> tuple[bool | None, str]:
         fight_vals: list[bool] = []
         stage = ""
         for u in users:
-            task = u.get("Task") or {}
+            task = mastercfg.task_view(u)
             if "IfFight" not in task:
                 continue
             on = bool(task.get("IfFight"))

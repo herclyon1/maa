@@ -17,6 +17,8 @@ import time
 from datetime import datetime
 
 LAUNCHER_MODULES = (
+    "okww_adapter.tools.launcher_start",
+    "auto_mas_oknte_adapter.tools.launcher_start",
     "app.task.Okww.tools.launcher_start",
     "app.task.MaaEnd.tools.launcher_start",
     "app.task.OkNte.tools.launcher_start",

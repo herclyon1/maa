@@ -207,13 +207,63 @@ def install(cfg, *, pythonw: "Path | None" = None, code_root: "Path | None" = No
     reply, why = commands._backend_scripts()
     rdata = reply.get("data") if isinstance(reply, dict) else None
     script = next((sc for sc in (rdata or {}).values() if isinstance(sc, dict)
-                   and str((sc.get("Info") or {}).get("Name") or "").lower() == "maaend"), None) if isinstance(rdata, dict) else None
-    game_cfg = dict((script or {}).get("Game") or {})
-    mas_game = str(game_cfg.get("Path") or "")
+                   and mastercfg.script_name(sc).lower() == "maaend"), None) if isinstance(rdata, dict) else None
     if reply is None:
         return False, notes + [f"调度程序没应答，终末地的开游戏设置没核对：{why or '连不上'}"]
     if script is None:
         return False, notes + ["调度程序里没有 MaaEnd 脚本，终末地的开游戏设置没核对"]
+
+    # v5.10.0-beta.4+ auto_mas_maaend_adapter: 游戏路径迁至 games.yaml（由 game.game_id 绑定），
+    # 窗口/等待/控制器归入 game_settings，不再有旧版 Game.LaunchMode / CloseOnFinish / Restore*。
+    if isinstance(script.get("game_settings"), dict) and "Game" not in script:
+        gs = dict(script.get("game_settings") or {})
+        gbind = dict(script.get("game") or {})
+        gid = str(gbind.get("game_id") or "").strip()
+        bound_game_path, bound_launcher = "", ""
+        if gid and gid != "-" and cfg.automas_dir:
+            try:
+                gdoc = mastercfg.read(Path(cfg.automas_dir) / "config" / mastercfg.GAMES)
+                gnode = (gdoc.get("data") or {}).get(gid) if isinstance(gdoc, dict) else None
+                if isinstance(gnode, dict):
+                    ginfo = mastercfg.group_dict(gnode, "Info")
+                    bound_game_path = str(mastercfg.field_get(ginfo, "Path") or "").strip()
+                    bound_launcher = str(ginfo.get("launcher_path") or "").strip()
+            except (OSError, ValueError):
+                pass
+        if not gid or gid == "-" or gbind.get("unavailable_reason"):
+            ok = False
+            reason = str(gbind.get("unavailable_reason") or "未绑定终末地游戏目标")
+            notes.append(f"{texts.ENDFIELD_NO_MAAEND_START}：{reason}")
+        game = _game_path(cfg, target, bound_game_path, master)
+        if game is None:
+            return False, notes + ["找不到 Endfield.exe 的位置（记录、调度程序、MaaEnd 都没有），终末地路径没核对"]
+        maaend_dir = mastercfg.script_path(script) or cfg.maaend_dir
+        why_chk = (_launch_check(maaend_dir, str(gs.get("controller_type") or ""))
+                   or maaend_launch.stored_override(master))
+        if why_chk:
+            ok = False
+            notes.append(f"{texts.ENDFIELD_NO_MAAEND_START}：{why_chk}")
+        elif gs.get("set_resolution") is not True:
+            done, text = commands._script_item_via_api(reply, "MaaEnd", "game_settings.set_resolution", True)
+            ok &= done
+            notes.append(text if done else f"终末地启动时改窗口分辨率没改成：{text}")
+        wait = original.get("wait_time")
+        if isinstance(wait, int) and wait >= WAIT_MIN_S and gs.get("wait_time") != wait:
+            done, text = commands._script_item_via_api(reply, "MaaEnd", "game_settings.wait_time", wait)
+            ok &= done
+            notes.append(text if done else f"终末地开出来后的等待没改回 {wait} 秒：{text}")
+        launcher = launcher_for(str(game), bound_launcher)
+        if launcher is None:
+            _log_efstart_setup.info("按调度程序的规矩从游戏位置找不到官方启动器（%s）；新版插件由游戏目标自行定位，不影响",
+                                    str(game) or "空")
+        new_target = {"game": str(game), "launcher": str(launcher or target.get("launcher") or ""),
+                      "trampoline": str(trampoline), "original": original}
+        if new_target != target:
+            atomic_write_text(home / TARGET, json.dumps(new_target, ensure_ascii=False, indent=1))
+        return ok, notes
+
+    game_cfg = dict(script.get("Game") or {})
+    mas_game = str(game_cfg.get("Path") or "")
     game = _game_path(cfg, target, mas_game, master)
     if game is None:
         return False, notes + ["找不到 Endfield.exe 的位置（记录、调度程序、MaaEnd 都没有），调度程序的终末地路径没改"]

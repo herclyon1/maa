@@ -208,7 +208,7 @@ class WeeklyGate:
         user = _maa_user(self.automas_dir) if self.automas_dir else {}
         if not user:
             return None, ""
-        return (str((user.get("Data") or {}).get("AnnihilationCompletedWeek") or "") == week,
+        return (str(mastercfg.field_get(mastercfg.group_dict(user, "Data"), "AnnihilationCompletedWeek") or "") == week,
                 str(mastercfg.get(user, "Annihilation") or ""))
 
     def settings(self, now: datetime | None = None) -> dict:

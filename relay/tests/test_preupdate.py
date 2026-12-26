@@ -2720,6 +2720,150 @@ def _part_mascontract_and_v58():
         (True, False, True, True, "OperatorProgression", "VFTheHub"), (True, True, True), (False, True),
         (False, False, False), (None, None, None), False, True, True, False, True))
 
+    # v5.10.0-beta.4 full snake_case adapter schema (scripts.yaml, plans.yaml, /api/scripts/*, selfcheck, queues, commands, snapshot)
+    from ark_relay.core import plan as _plan_mod
+    from ark_relay.core.config import SERVER_TZ as _SRV_TZ
+    from ark_relay.features import annihilation as _anni_mod, queues as _queues_mod
+    b4 = tmpdir("v510b4-snake-")
+    write_mas_yaml(
+        b4,
+        scripts={
+            "order": [
+                {"uid": "s-maa", "type": "MaaConfig"},
+                {"uid": "s-end", "type": "MaaEndConfig"},
+                {"uid": "s-ww", "type": "OkwwConfig"},
+            ],
+            "data": {
+                "s-maa": {
+                    "info": {"name": "MAA", "path": r"D:\ark\maa"},
+                    "run": {"if_check_game_update": True, "if_auto_install_game_apk": True},
+                    "users": {
+                        "order": [{"uid": "u-maa", "type": "MaaUserConfig"}],
+                        "data": {
+                            "u-maa": {
+                                "info": {"name": "arknights", "enabled": True, "remained_day": -1, "if_quick_config": True},
+                                "stage": {"stage_mode": "Fixed", "stage": "PR-D-1", "stage_1": "-", "stage_2": "-", "stage_3": "-", "medicine_numb": 1, "series_numb": "1"},
+                                "task": {"if_fight": True, "annihilation": "Annihilation", "if_activity_first": False, "activity_stage_index": 1},
+                                "data": {"annihilation_completed_week": "2026-W52"},
+                            }
+                        },
+                    },
+                },
+                "s-end": {
+                    "info": {"name": "MaaEnd", "path": r"D:\ark\maaend"},
+                    "game": {"game_id": "g-end", "unavailable_reason": ""},
+                    "game_settings": {"controller_type": "Win32-Front", "wait_time": 60, "set_resolution": True},
+                    "run": {"run_times_limit": 1},
+                    "program_update": {"takeover_enabled": True, "channel": "beta"},
+                    "users": {
+                        "order": [{"uid": "u-end", "type": "MaaEndUserConfig"}],
+                        "data": {
+                            "u-end": {
+                                "info": {"name": "endfield", "enabled": True, "remained_day": -1, "if_quick_config": False},
+                                "task": {
+                                    "if_protocol_space": False, "if_auto_essence": True,
+                                    "if_auto_use_sp_medication": True, "sanity_task_type": "OperatorProgression",
+                                    "operator_progression": "OperatorEXP", "auto_essence_specified_location": "VFTheHub",
+                                },
+                            }
+                        },
+                    },
+                },
+                "s-ww": {
+                    "info": {"name": "OK-WW", "root_path": r"D:\ark\okww"},
+                    "game_options": {"enabled": True, "path": r"D:\Wuthering Waves\launcher.exe", "if_auto_update": True},
+                    "users": {
+                        "order": [{"uid": "u-ww", "type": "OkwwUserConfig"}],
+                        "data": {
+                            "u-ww": {
+                                "info": {"name": "wuwa", "enabled": True, "remained_day": -1, "if_quick_config": True},
+                                "task": {
+                                    "which_to_farm": "Simulation Challenge",
+                                    "which_tacet_suppression_to_farm": 1,
+                                    "which_forgery_challenge_to_farm": 1,
+                                    "material_selection": "Shell Credit",
+                                    "farm_nightmare_nest_for_daily_echo": True,
+                                    "additional_tasks": [],
+                                },
+                            }
+                        },
+                    },
+                },
+            },
+        },
+        plans={
+            "order": [{"uid": "p-1", "type": "MaaPlanConfig"}],
+            "data": {"p-1": {"info": {"name": "主计划", "mode": "ALL"}, "all": {"stage": "1-7", "stage_1": "-", "stage_2": "-", "stage_3": "-", "medicine_numb": 0}}},
+        },
+        queues={
+            "order": [{"uid": "q-1", "type": "QueueConfig"}],
+            "data": {
+                "q-1": {
+                    "Info": {"Name": "早班", "TimeEnabled": True, "CycleEnabled": False, "AfterAccomplish": "NoAction", "StartUpMode": "Never"},
+                    "TimeSet": {"order": [{"uid": "t-1", "type": "TimeSet"}], "data": {"t-1": {"Info": {"Enabled": True, "Time": "2000-01-01T01:00:00Z", "Days": ["Monday"]}}}},
+                    "QueueItem": {"order": [{"uid": "qi-1", "type": "QueueItem"}], "data": {"qi-1": {"Info": {"ScriptId": "s-maa"}, "Schedule": {"Days": ["Monday"]}}}},
+                }
+            },
+        },
+    )
+    b4_scripts_api = mc.read(b4 / "config" / mc.SCRIPTS)["data"]
+    b4_users_api = {sid: sc["users"]["data"] for sid, sc in b4_scripts_api.items()}
+    b4_updates: list[tuple[str, dict]] = []
+
+    def b4_mas(path, body=None, timeout=15):
+        if path == "/api/scripts/get":
+            return {"code": 200, "data": {sid: {k: v for k, v in sc.items() if k != "users"} for sid, sc in b4_scripts_api.items()}}
+        if path == "/api/scripts/user/get":
+            return {"code": 200, "data": b4_users_api[body["scriptId"]]}
+        if path == "/api/scripts/user/update":
+            b4_updates.append((path, body["data"]))
+            u = b4_users_api[body["scriptId"]][body["userId"]]
+            for g_, kv in body["data"].items():
+                u[g_].update(kv)
+            return {"code": 200, "status": "success"}
+        if path == "/api/scripts/update":
+            b4_updates.append((path, body["data"]))
+            sc = b4_scripts_api[body["scriptId"]]
+            for g_, kv in body["data"].items():
+                sc[g_].update(kv)
+            return {"code": 200, "status": "success"}
+        return {"code": 200, "data": {}}
+
+    b4_chk = mc.check(b4, "v5.10.0-beta.4")
+    b4_plan_sc = _plan_mod._scripts(b4 / "config")
+    b4_quick = _plan_mod._okww_quick_overrides(b4)
+    b4_mf = snapshot.maa_from_files(b4)
+    b4_snap: dict = {}
+    with patched(commands, _mas=b4_mas), patched(snapshot, _post=b4_mas), patched(selfcheck, _is_file=lambda p: True):
+        b4_handed = selfcheck._handed_updates_gaps(b4_mas("/api/scripts/get")["data"])
+        b4_preupd = mc.check_maaend_preupdate(b4, b4_mas("/api/scripts/get")["data"])
+        snapshot._mas(b4_snap)
+        _, b4_lim, b4_lim_why = _queues_mod._read("MaaEnd")
+        b4_u_ok, _ = commands._user_item_report("MAA", "Stage.MedicineNumb", 5)
+        b4_s_ok, _ = commands._script_item_via_api(b4_mas("/api/scripts/get"), "MaaEnd", "Run.RunTimesLimit", 2)
+        b4_anni = _anni_mod.WeeklyGate(b4 / "state", b4)._status(datetime(2026, 12, 26, 12, 0, tzinfo=_SRV_TZ))
+    check("v5.10.0-beta.4 snake_case contract, selfcheck, plan, snapshot, queues, annihilation & API writes", (
+        (b4_chk.missing, b4_chk.unreadable, b4_chk.judged > 0),
+        b4_handed,
+        b4_preupd,
+        (b4_plan_sc["s-maa"]["name"], b4_plan_sc["s-maa"]["stage_info"]["Stage"], b4_plan_sc["s-end"]["name"], b4_plan_sc["s-ww"]["path"]),
+        b4_quick.get("Material Selection"),
+        (b4_mf["关卡"], b4_mf["作战开关"], b4_snap["MAA"]["关卡"], b4_snap["MaaEnd"]["详细"], b4_snap["OK-WW(MAS侧)"]["WhichToFarm"]),
+        (b4_lim, b4_lim_why),
+        (b4_u_ok, b4_s_ok, b4_updates),
+        b4_anni,
+    ), (
+        ([], [], True),
+        [],
+        [],
+        ("MAA", "PR-D-1", "MaaEnd", r"D:\ark\okww"),
+        "Shell Credit",
+        ("PR-D-1", True, "PR-D-1", "OperatorEXP", "Simulation Challenge"),
+        (1, ""),
+        (True, True, [("/api/scripts/user/update", {"stage": {"medicine_numb": 5}}), ("/api/scripts/update", {"run": {"run_times_limit": 2}})]),
+        (True, "Annihilation"),
+    ))
+
 
 # ------------------------------------------------------------ 11. automas_contract_watch CLI & upstream pre-check
 

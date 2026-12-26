@@ -1167,9 +1167,11 @@ def _part_scriptconfig_race_v510_and_yaml_roundtrip():
     for fn, w in ((lambda: cmds._set_stage("CE-6"), "CE-6"), (lambda: cmds._set_medicine(12), "12"), (lambda: cmds._set_wait_time(120), "120")):
         ok, m = fn(); b = cy.read_bytes(); crlf_r.append((ok, w in m, b.count(b"\r\n") == nc, _bare_lf(b)))
     cu = mu_of(cy); coll = lambda u, k, nm: {"order": [{"uid": u, "type": k}], "data": {u: {"Info": {"Name": nm}}}}
-    typed = {"order": [{"uid": "m", "type": "MaaConfig"}, {"uid": "e", "type": "MaaEndConfig"}, {"uid": "o", "type": "OkwwConfig"}],
+    typed = {"order": [{"uid": "m", "type": "MaaConfig"}, {"uid": "e", "type": "MaaEndConfig"}, {"uid": "o", "type": "OkwwConfig"}, {"uid": "x", "type": "OkwwConfig"}],
              "data": {"m": {"Info": {"Name": "MAA"}, "UserData": coll("u-st", "MaaUserConfig", "s"), "users": coll("u-ac", "MaaUserConfig", "r")},
-                      "e": {"Info": {"Name": "MaaEnd"}, "UserData": coll("u-en", "MaaEndUserConfig", "e")}, "o": {"Info": {"Name": "OK-WW"}, "users": coll("u-ww", "OkwwUserConfig", "w")}}}
+                      "e": {"Info": {"Name": "MaaEnd"}, "UserData": coll("u-en", "MaaEndUserConfig", "e")},
+                      "o": {"Info": {"Name": "OK-WW"}, "users": coll("u-ww", "OkwwUserConfig", "w")},
+                      "x": {"Info": {"Name": "OK-WW"}, "accounts": coll("u-bad", "OkwwUserConfig", "b")}}}
     mastercfg._users_key_said.clear()
     with _caught(mastercfg.log) as su:
         gu = {str(e["uid"]): sorted(mastercfg.script_users(e, n)) for e, n in mastercfg.iter_nodes(typed)}
@@ -1192,11 +1194,11 @@ def _part_scriptconfig_race_v510_and_yaml_roundtrip():
         ua["Stage"]["Stage"], ua["Stage"]["MedicineNumb"], '"Stage": "YW-4"' in ua["Data"]["StaminaPipelineBackup"], crlf_r,
         cu["Stage"]["Stage"], cu["Stage"]["MedicineNumb"], mastercfg.read(cy)["data"][eu]["Game"]["WaitTime"],
         '"Stage": "YW-4"' in cu["Data"]["StaminaPipelineBackup"], "\r\n    users:\r\n" in maa_blk(cy.read_bytes().decode("utf-8")),
-        gu["m"], gu["e"], gu["o"], su.msgs(logging.WARNING), plan._okww_quick_overrides(lr), runwatch._script_of(lr, "okww-low-1"),
+        gu["m"], gu["e"], gu["o"], gu["x"], su.msgs(logging.WARNING), plan._okww_quick_overrides(lr), runwatch._script_of(lr, "okww-low-1"),
         so.get("MaaEnd", {}).get("这些设置生效吗"), so.get("OK-WW(MAS侧)", {}).get("这些设置生效吗")),
         (True, [], [], True, "Money", True, (True, "Fixed", "OS-4", 999, "Annihilation"), True, [], (1, "Annihilation", "2026-W48"),
          ("MAA", "arknights"), (stagegate.YES, "OS-4", False), ("OS-4", "Fixed", 999, "Annihilation", True), True, True, True, "1-7", 5, True, [(True, True, True, 0)] * 3,
-         "CE-6", 12, 120, True, True, ["u-ac"], ["u-en"], [], ["调度程序的脚本账号结构变了，中继读不到它的账号"],
+         "CE-6", 12, 120, True, True, ["u-ac"], ["u-en"], ["u-ww"], [], ["调度程序的脚本账号结构变了，中继读不到它的账号"],
          {"Which to Farm": "Forgery Challenge", "Which Forgery Challenge to Farm": 2}, ("OK-WW", "wuwa-lower"), "生效", "生效"))
 
     # 3. ruamel YAML single-line lossless roundtrip + BOM + dup key + edge cases
