@@ -607,7 +607,7 @@ def _automas_jobfix(cfg, log, when: str) -> None:
                     _wait_for_api(time.monotonic() + 120)
         elif automas_dir and automas_jobfix.site_dir(automas_dir) is None:
             log.debug("%s：AUTO-MAS 自带的 Python 目录不在（%s），补丁文件没地方放", when,
-                      Path(automas_dir).joinpath(*automas_jobfix.SITE_PACKAGES))
+                      Path(automas_dir).joinpath(*automas_jobfix.PYTHON_ROOT))
             log.warning("%s：AUTO-MAS 自带的运行环境目录不在，修复文件没地方放", when)
     except Exception as exc:  # noqa: BLE001 - the boot goes on; the WARNING says what is missing
         log.warning("%s：AUTO-MAS 的兜底文件没能放好（%s），AUTO-MAS 启动 MAA 时可能又报「拒绝访问」，"

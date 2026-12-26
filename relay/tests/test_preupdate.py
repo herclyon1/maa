@@ -621,6 +621,41 @@ def _part_preupdate_automas_v510():
         [("AUTO-MAS.exe", ("--auto-start",))],
     ))
 
+    # v5.10.0-beta.4 /VERYSILENT installer exits without launching AUTO-MAS.exe: relaunch immediately after exit
+    auto_root = tmp / "autolaunch_mas"
+    auto_root.mkdir(exist_ok=True)
+    (auto_root / "AUTO-MAS.exe").write_bytes(b"MZ")
+    (auto_root / ".auto-mas-install.lock").write_bytes(b"")
+    auto_py = auto_root / "runtime" / "environment" / "python" / "cpython-3.12.13-windows-x86_64-none"
+    (auto_py / "Lib").mkdir(parents=True, exist_ok=True)
+    auto_sp = auto_root / "runtime" / "environment" / "venv" / "Lib" / "site-packages"
+    auto_sp.mkdir(parents=True, exist_ok=True)
+    (auto_root / "runtime" / "environment" / "venv" / "pyvenv.cfg").write_text(f"home = {auto_py}\n", encoding="utf-8")
+    (auto_sp / "zz_automas_job_fix.pth").write_bytes(b"import zz_automas_job_fix\n")
+    setup_seq = iter([P.winproc.ProcState.ALIVE, P.winproc.ProcState.GONE, P.winproc.ProcState.GONE])
+    auto_spawns = []
+
+    def fake_any_running(names):
+        if P._MAS_SETUP_EXE in names:
+            return (next(setup_seq, P.winproc.ProcState.GONE), set())
+        return (P.winproc.ProcState.GONE, set())
+
+    with patched(P, _live_version=lambda: "",
+                 _spawn_interactive=lambda exe, cwd, args=(), **kw: auto_spawns.append((exe.name, args)) or True), \
+         patched(P.winproc, any_running=fake_any_running):
+        P._mas_ensure_started_after_install(auto_root, now_t[0] + 60.0, lambda: False)
+    check("v5.10.0-beta.4 relaunch AUTO-MAS immediately after silent setup exits & clean legacy pth", (
+        auto_spawns,
+        not (auto_root / ".auto-mas-install.lock").exists(),
+        not (auto_sp / "zz_automas_job_fix.pth").exists(),
+        (auto_py / "Lib" / "sitecustomize.py").is_file(),
+    ), (
+        [("AUTO-MAS.exe", ("--auto-start",))],
+        True,
+        True,
+        True,
+    ))
+
     # carry across _once_more + boot_stages._stage_preupdate & _stage_gameupdate
     _stub_win32(*WIN32_COM)
     import app_main
@@ -2134,24 +2169,43 @@ def _part_automas_keeper_and_boot():
 # ------------------------------------------------------------ 8. AUTO-MAS venv hooks: jobfix & training_first
 
 def _part_automas_venv_hooks():
-    """automas_keeper.heal (2 .pth payloads) & zz_automas_training_first hook."""
+    """automas_keeper.heal (base Python Lib sitecustomize.py + legacy .pth cleanup) & hooks."""
     import app_main
     import boot_stages
     from ark_relay.features import automas_keeper as jf, selfcheck
 
-    # 1. Payload integrity & heal lifecycle
+    # 1. Payload integrity, base Python Lib heal lifecycle, legacy site-packages cleanup & sitecustomize backend guard
     bare, root = tmpdir(), tmpdir()
-    site = root.joinpath(*jf.SITE_PACKAGES)
-    site.mkdir(parents=True)
+    py_home = root / "runtime" / "environment" / "python" / "cpython-3.12.13-windows-x86_64-none"
+    py_lib = py_home / "Lib"
+    py_lib.mkdir(parents=True)
+    site_pkg = root.joinpath(*jf.SITE_PACKAGES)
+    site_pkg.mkdir(parents=True)
+    (root.joinpath(*jf.PYVENV_CFG)).write_text(f"home = {py_home}\ninclude-system-site-packages = false\n", encoding="utf-8")
+    # Seed legacy unrecorded .pth / .py in venv/Lib/site-packages that break runtime v0.1.32 workspace.verify
+    (site_pkg / "zz_automas_job_fix.pth").write_bytes(b"import zz_automas_job_fix\n")
+    (site_pkg / "zz_automas_training_first.py").write_bytes(b"# old\n")
+
     w_all = jf.heal(root)
-    os.utime(site / "zz_automas_job_fix.py", (1_000_000, 1_000_000))
+    os.utime(py_lib / "zz_automas_job_fix.py", (1_000_000, 1_000_000))
     w_id = jf.heal(root)
-    mt_ok = (site / "zz_automas_job_fix.py").stat().st_mtime == 1_000_000
-    (site / "zz_automas_job_fix.pth").write_bytes(b"import other\n")
+    mt_ok = (py_lib / "zz_automas_job_fix.py").stat().st_mtime == 1_000_000
+    (py_lib / "sitecustomize.py").write_bytes(b"# tampered\n")
     w_one = jf.heal(root)
-    (site / "zz_automas_job_fix.py").unlink()
+    (py_lib / "zz_automas_job_fix.py").unlink()
     with mock.patch.object(jf, "atomic_write_bytes", lambda path, data: path.write_bytes(data[:-1])):
         err_rb = _raised(jf.heal, root)
+
+    # Verify sitecustomize.py only loads hooks for AUTO-MAS backend (never python_probe / uv)
+    sc_src = jf.payload("sitecustomize.py").decode()
+    sc_ns: dict = {}
+    exec(compile(sc_src.split("\n_load_hooks()")[0], "sitecustomize.py", "exec"), sc_ns)
+    with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(sys, "argv", ["-c"]):
+        probe_loads = sc_ns["_is_automas_backend"]()
+    with mock.patch.dict(os.environ, {"AUTO_MAS_SUPERVISED": "1"}, clear=True), mock.patch.object(sys, "argv", ["-c"]):
+        sup_loads = sc_ns["_is_automas_backend"]()
+    with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(sys, "argv", [r"D:\ark\automas\repo\main.py"]):
+        argv_loads = sc_ns["_is_automas_backend"]()
 
     lg = logging.getLogger("ark.test_preupdate")
     lg.propagate = False
@@ -2165,7 +2219,7 @@ def _part_automas_venv_hooks():
     boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=bare), lg)
     r_nv = list(lines)
     lines.clear()
-    (site / "zz_automas_job_fix.py").unlink()
+    (py_lib / "zz_automas_job_fix.py").unlink()
     with mock.patch.object(jf, "atomic_write_bytes", mock.Mock(side_effect=PermissionError(13, "denied"))):
         boot_stages._stage_automas_jobfix(types.SimpleNamespace(automas_dir=root), lg)
     r_pm = list(lines)
@@ -2173,24 +2227,29 @@ def _part_automas_venv_hooks():
     with mock.patch.object(selfcheck, "report_contract", lambda *a: None), \
          mock.patch.object(boot_stages, "_endfield_launch", lambda *a: None):
         boot_stages._contract_after_update(types.SimpleNamespace(automas_dir=root), None, lg, "v5.2.0")
-    check("payload hashes/imports, heal lifecycle & _stage_automas_jobfix", (
+    check("payload hashes/imports, base Python Lib heal lifecycle, legacy cleanup & _stage_automas_jobfix", (
         hashlib.sha256(jf.payload("zz_automas_job_fix.py")).hexdigest(),
-        [jf.payload(f"zz_automas_{n}.pth") for n in ("job_fix", "training_first", "launcher_popup")],
-        all(sorted(["_virtualenv.pth", "pywin32.pth", f"zz_automas_{n}.pth"])[-1] == f"zz_automas_{n}.pth"
-            for n in ("job_fix", "training_first", "launcher_popup")),
+        sc_ns["HOOK_MODULES"],
+        (probe_loads, sup_loads, argv_loads),
         [sorted([n.names[0].name for n in ast.parse(jf.payload(fn).decode()).body if isinstance(n, ast.Import)]
                 + [n.module for n in ast.parse(jf.payload(fn).decode()).body if isinstance(n, ast.ImportFrom)])
-         for fn in ("zz_automas_job_fix.py", "zz_automas_training_first.py", "zz_automas_launcher_popup.py")],
-        (jf.site_dir(None), jf.heal(None), jf.site_dir(bare), jf.heal(bare)), w_all,
-        [(site / n).read_bytes() == jf.payload(n) for n in jf.FILES], w_id, mt_ok, w_one, "读回来不一样" in err_rb,
+         for fn in ("sitecustomize.py", "zz_automas_job_fix.py", "zz_automas_training_first.py", "zz_automas_launcher_popup.py")],
+        (jf.site_dir(None), jf.heal(None), jf.site_dir(bare), jf.heal(bare)),
+        w_all,
+        any((site_pkg / n).exists() for n in jf.LEGACY_SITE_FILES),
+        [(py_lib / n).read_bytes() == jf.payload(n) for n in jf.FILES], w_id, mt_ok, w_one, "读回来不一样" in err_rb,
         [(lv, "补回去了" in m and "zz_automas_job_fix.py" in m) for lv, m in r_heal], r_sil,
         [(lv, "没地方放" in m) for lv, m in r_nv], [(lv, "没能放好" in m and "拒绝访问" in m) for lv, m in r_pm],
-        (site / "zz_automas_job_fix.py").read_bytes() == jf.payload("zz_automas_job_fix.py"),
+        (py_lib / "zz_automas_job_fix.py").read_bytes() == jf.payload("zz_automas_job_fix.py"),
         any("调度程序升级到 v5.2.0 后" in m for _, m in lines),
     ), ("ae909e99f639eb6d69622010ffe5be0e9b2b29c627852c18a4e6f8666a907a58",
-        [b"import zz_automas_job_fix\n", b"import zz_automas_training_first\n", b"import zz_automas_launcher_popup\n"], True,
-        [["datetime", "os", "sys"], ["copy", "datetime", "os", "sys"], ["datetime", "os", "re", "shutil", "sys", "time"]],
-        (None, [], None, []), list(jf.FILES), [True] * 6, [], True, ["zz_automas_job_fix.pth"], True,
+        ("zz_automas_job_fix", "zz_automas_training_first", "zz_automas_launcher_popup"),
+        (False, True, True),
+        [["os", "sys"], ["datetime", "os", "sys"], ["copy", "datetime", "os", "sys"], ["datetime", "os", "re", "shutil", "sys", "time"]],
+        (None, [], None, []),
+        ["清理旧残留:zz_automas_job_fix.pth", "清理旧残留:zz_automas_training_first.py", *jf.FILES],
+        False,
+        [True] * 4, [], True, ["sitecustomize.py"], True,
         [(logging.INFO, True)], [], [(logging.WARNING, True)], [(logging.WARNING, True)], True, True))
 
     # 2. zz_automas_training_first: add_training_first, _install(io) & meta_path finder

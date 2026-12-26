@@ -360,9 +360,9 @@ _MAS_HTTP_TIMEOUT = 20
 MAS_BUDGET_SECONDS = 600
 # How long to wait for AUTO-MAS's backend to start listening.
 MAS_WAIT_SECONDS = 180
-# Seconds to wait after install for the restarted backend to report the new
-# version (measured: 16 s).
-MAS_INSTALL_WAIT_SECONDS = 150
+# Seconds to wait after install for the restarted backend (including v5.10+
+# StartupHandoff baseline-digest + candidate swap) to report the new version.
+MAS_INSTALL_WAIT_SECONDS = 240
 _MAS_CLOSE_WAIT_SECONDS = 20
 
 # AUTO-MAS v5.10+ 更新源锁定国内三通道（MirrorChyan + CNB + data.auto-mas.top），
@@ -827,12 +827,66 @@ def _mas_spawn_installer_v510(installer: Path, root: Path) -> bool:
     return _spawn_interactive(installer, installer.parent, args, hidden=True)
 
 
+def _mas_ensure_started_after_install(root: Path | None, deadline: float, stopping) -> None:
+    """AUTO-MAS v5.10.0-beta.4+ 的 Rust/WebView2 /VERYSILENT 安装包覆盖完成后直接退出，不会自启 AUTO-MAS.exe。
+
+    在等待新版本后端报到的窗口内，一旦确认安装程序已退出且 AUTO-MAS.exe 未运行，
+    先清理锁文件并维护基准 Python 钩子，再立即拉起 AUTO-MAS.exe 完成升级交接，无需空等超时。
+    """
+    if root is None:
+        return
+    exe = root / "AUTO-MAS.exe"
+    if not exe.is_file() or _live_version():
+        return
+    saw_setup = False
+    start = time.monotonic()
+    while time.monotonic() < deadline and not stopping():
+        if _live_version():
+            return
+        try:
+            st_setup, _ = winproc.any_running((_MAS_SETUP_EXE,))
+        except Exception:  # noqa: BLE001
+            return
+        if st_setup is winproc.ProcState.ALIVE:
+            saw_setup = True
+        elif st_setup is winproc.ProcState.GONE:
+            if saw_setup or (time.monotonic() - start) >= 6.0:
+                break
+        time.sleep(2)
+    if stopping() or _live_version():
+        return
+    try:
+        st_setup, _ = winproc.any_running((_MAS_SETUP_EXE,))
+    except Exception:  # noqa: BLE001
+        return
+    if st_setup is not winproc.ProcState.GONE:
+        return
+    _mas_cleanup_installer_lock(root)
+    try:
+        from ark_relay.features import automas_keeper  # noqa: PLC0415
+        automas_keeper.heal(root)
+    except Exception:  # noqa: BLE001
+        log.debug("预更新：安装后维护 AUTO-MAS 钩子失败", exc_info=True)
+    try:
+        st_app, _ = winproc.any_running(("AUTO-MAS.exe",))
+    except Exception:  # noqa: BLE001
+        return
+    if st_app is winproc.ProcState.GONE:
+        log.info("预更新：安装程序已结束，主动拉起 AUTO-MAS 完成升级交接")
+        _spawn_interactive(exe, root, ("--auto-start",), minimized=True)
+
+
 def _finish_automas_install(version: str, latest: str, after_update,
                             problems: list[str] | None, stopping,
                             carry: "dict | None", live: str = "",
                             root: Path | None = None) -> str:
     """已启动的安装只复核结果，不能因为后端还没起来就重复启动安装程序。"""
-    got = live if live == latest else _wait_for_version(latest, time.monotonic() + MAS_INSTALL_WAIT_SECONDS, stopping)
+    if live == latest:
+        got = live
+    else:
+        deadline = time.monotonic() + MAS_INSTALL_WAIT_SECONDS
+        _mas_ensure_started_after_install(root, deadline, stopping)
+        got = _wait_for_version(latest, deadline, stopping)
     if got != latest and stopping():
         log.info("预更新：中继正在停止，AUTO-MAS 的安装已启动，装没装上留到下次开机再看")
         return ""

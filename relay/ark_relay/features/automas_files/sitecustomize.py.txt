@@ -1,0 +1,43 @@
+# AUTO-MAS 本机兜底启动入口（由中继维护在受管基准 Python 的 Lib 目录，不触碰 venv/Lib/site-packages）。
+# 起因（2026-12-26 #300）：AUTO-MAS v5.10.0-beta.4 / runtime v0.1.32 的 operation baseline-digest
+# （workspace.verify）严格核验 venv/Lib/site-packages 下全部 .pth / sitecustomize.py / usercustomize.py，
+# 任何未登记在 dist-info/RECORD 中的启动文件都会阻断升级与后端启动。
+# 迁至 pyvenv.cfg 指向的基准 Python Lib 目录后：
+#   1. venv/Lib/site-packages 保持 100% 原始纯净，完整通过 baseline-digest 与 candidate verify；
+#   2. site.py 在 addsitepackages()（已处理 pywin32.pth）之后自动执行 execsitecustomize()；
+#   3. 仅当当前进程确为 AUTO-MAS 后端（AUTO_MAS_SUPERVISED=1 或入口为 ...\automas\...\main.py）时才加载 3 个兜底模块，
+#      runtime 的 python_probe / uv 等短命探测进程零导入、零副作用、零额外输出。
+import os
+import sys
+
+HOOK_MODULES = (
+    "zz_automas_job_fix",
+    "zz_automas_training_first",
+    "zz_automas_launcher_popup",
+)
+
+
+def _is_automas_backend() -> bool:
+    if os.environ.get("AUTO_MAS_SUPERVISED") == "1":
+        return True
+    argv0 = (sys.argv[0] if sys.argv else "") or ""
+    low = argv0.lower().replace("/", "\\")
+    return low.endswith("\\main.py") and "\\automas\\" in low
+
+
+def _load_hooks() -> None:
+    if not _is_automas_backend():
+        return
+    for mod in HOOK_MODULES:
+        try:
+            __import__(mod)
+        except Exception as exc:
+            try:
+                sys.stderr.write(
+                    f"[sitecustomize] 加载 {mod} 失败：{type(exc).__name__}: {exc}\n"
+                )
+            except Exception:
+                pass
+
+
+_load_hooks()

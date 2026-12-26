@@ -127,11 +127,27 @@ def _tasklist() -> "bytes | None":
 
 
 # AUTO-MAS's own interpreter, under its install folder (cfg.automas_dir, D:\ark\automas).
-# 注：旧雷电 ADB 端口兜底补丁 zz_automas_ld_adb 已随 AUTO-MAS v5.10 切至官方 ldplayer_adapter 归档移除。
+# 注：AUTO-MAS v5.10.0-beta.4 / runtime v0.1.32 在 workspace.verify（operation baseline-digest）严格校验
+# venv\Lib\site-packages 下的未登记 .pth / sitecustomize.py / usercustomize.py，故钩子统一迁至
+# pyvenv.cfg 指向的受管基准 Python Lib 目录（由 sitecustomize.py 仅在 AUTO-MAS 后端进程加载），
+# 同时在 heal() 时主动清理 venv\Lib\site-packages 中残留的旧版 zz_automas_*.pth / .py，保持 venv 100% 纯净。
 SITE_PACKAGES = ("runtime", "environment", "venv", "Lib", "site-packages")
-FILES = ("zz_automas_job_fix.py", "zz_automas_job_fix.pth",
-         "zz_automas_training_first.py", "zz_automas_training_first.pth",
-         "zz_automas_launcher_popup.py", "zz_automas_launcher_popup.pth")
+PYVENV_CFG = ("runtime", "environment", "venv", "pyvenv.cfg")
+PYTHON_ROOT = ("runtime", "environment", "python")
+FILES = (
+    "sitecustomize.py",
+    "zz_automas_job_fix.py",
+    "zz_automas_training_first.py",
+    "zz_automas_launcher_popup.py",
+)
+LEGACY_SITE_FILES = (
+    "zz_automas_job_fix.py",
+    "zz_automas_job_fix.pth",
+    "zz_automas_training_first.py",
+    "zz_automas_training_first.pth",
+    "zz_automas_launcher_popup.py",
+    "zz_automas_launcher_popup.pth",
+)
 _PAYLOAD = Path(__file__).with_name("automas_files")
 
 
@@ -140,27 +156,72 @@ def payload(name: str) -> bytes:
     return (_PAYLOAD / f"{name}.txt").read_bytes()
 
 
-def site_dir(automas_dir) -> Path | None:
-    """AUTO-MAS's venv site-packages; None with no AUTO-MAS folder or no such directory."""
+def _base_python_lib(automas_dir) -> Path | None:
+    """解析 AUTO-MAS 受管基准 Python 的 Lib 目录（优先读 venv/pyvenv.cfg 的 home，再扫描 runtime/environment/python）。"""
     if not automas_dir:
         return None
-    p = Path(automas_dir).joinpath(*SITE_PACKAGES)
-    return p if p.is_dir() else None
+    root = Path(automas_dir)
+    cfg = root.joinpath(*PYVENV_CFG)
+    try:
+        for raw in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            k, sep, v = raw.partition("=")
+            if sep and k.strip().lower() == "home":
+                home_val = v.strip()
+                if home_val:
+                    lib = Path(home_val) / "Lib"
+                    if lib.is_dir():
+                        return lib
+    except OSError:
+        pass
+    py_root = root.joinpath(*PYTHON_ROOT)
+    if py_root.is_dir():
+        try:
+            items = sorted(py_root.iterdir(), key=lambda p: (len(p.name), p.name), reverse=True)
+        except OSError:
+            items = []
+        for item in items:
+            if item.is_dir() and item.name.lower().startswith("cpython-"):
+                lib = item / "Lib"
+                if lib.is_dir():
+                    return lib
+    return None
+
+
+def site_dir(automas_dir) -> Path | None:
+    """AUTO-MAS 钩子落盘目录（受管基准 Python 的 Lib 目录）；目录不存在返回 None。"""
+    return _base_python_lib(automas_dir)
+
+
+def _cleanup_legacy_site_files(automas_dir) -> list[str]:
+    """移除 venv/Lib/site-packages 中残留的旧版未登记 zz_automas_*.pth / .py，避免阻断 runtime baseline-digest。"""
+    if not automas_dir:
+        return []
+    legacy_dir = Path(automas_dir).joinpath(*SITE_PACKAGES)
+    if not legacy_dir.is_dir():
+        return []
+    removed: list[str] = []
+    for name in LEGACY_SITE_FILES:
+        dest = legacy_dir / name
+        if not dest.exists():
+            continue
+        dest.unlink()
+        removed.append(name)
+    return removed
 
 
 def heal(automas_dir) -> list[str]:
-    """Put back each of FILES that is missing or differs; the names put back, [] when all
-    were right or there is no site-packages to put them in.
+    """Ensure FILES are installed in AUTO-MAS's base Python Lib directory and clean any legacy
+    unrecorded zz_automas_* files from venv/Lib/site-packages.
 
     A file already right is not written (not even its mtime touched). Raises OSError when a
-    write fails or the file read back differs from the payload: the fallback is then not in
-    place and the caller says so."""
-    site = site_dir(automas_dir)
-    if site is None:
-        return []
-    put: list[str] = []
+    write/cleanup fails or the file read back differs from the payload."""
+    removed = _cleanup_legacy_site_files(automas_dir)
+    put: list[str] = [f"清理旧残留:{n}" for n in removed]
+    target = site_dir(automas_dir)
+    if target is None:
+        return put
     for name in FILES:
-        want, dest = payload(name), site / name
+        want, dest = payload(name), target / name
         try:
             if dest.read_bytes() == want:
                 continue

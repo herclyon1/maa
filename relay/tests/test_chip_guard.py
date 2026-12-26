@@ -410,9 +410,12 @@ def _part_gui_hook_and_boot_reload():
         else:
             os.environ["ARK_CHIP_PLAN_FILE"] = old_env
 
-    # 4. Windows boot reload when heal() updates site-packages while AUTO-MAS is idle
+    # 4. Windows boot reload when heal() updates base Python Lib hooks while AUTO-MAS is idle
     root = tmp / "automas"
+    py_home = root / "runtime" / "environment" / "python" / "cpython-3.12.13-windows-x86_64-none"
+    (py_home / "Lib").mkdir(parents=True, exist_ok=True)
     root.joinpath(*jf.SITE_PACKAGES).mkdir(parents=True, exist_ok=True)
+    root.joinpath(*jf.PYVENV_CFG).write_text(f"home = {py_home}\n", encoding="utf-8")
     revived = []
     lg = logging.getLogger("ark.test_chip_guard")
     lg.propagate = False
