@@ -110,6 +110,7 @@ def _revive_automas() -> None:
         time.sleep(0.5)
     if kill_failed:
         log.info("重新打开 AUTO-MAS：旧程序清理阶段曾报错，现已确认退出，继续启动计划任务")
+    _clear_stale_backend_state()
     try:
         r = subprocess.run(["schtasks", "/run", "/tn", AUTOMAS_TASK],
                            capture_output=True, timeout=30)
@@ -122,6 +123,48 @@ def _revive_automas() -> None:
         out = (r.stdout or b"").decode("gbk", "replace").strip()[:200]
         log.debug("重新打开 AUTO-MAS：schtasks /run 返回 0x%X：%s", code, out)
         log.warning("重新打开 AUTO-MAS：启动计划任务失败，返回码 0x%X", code)
+
+
+def _clear_stale_backend_state(automas_dir=None) -> bool:
+    """在确认 AUTO-MAS 全部进程退净后，清理残留死 PID 的 runtime-state/backend.json，
+    防止下次内部更新在 operation backup-quiescent 报 BACKEND_EXIT_UNCONFIRMED。"""
+    import json  # noqa: PLC0415
+    try:
+        root = Path(automas_dir) if automas_dir else config.Config().automas_dir
+    except Exception:  # noqa: BLE001
+        return False
+    if not root:
+        return False
+    bj = Path(root) / "runtime-state" / "backend.json"
+    if not bj.is_file():
+        return False
+    pid = None
+    try:
+        raw = json.loads(bj.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(raw, dict) and raw.get("pid") is not None:
+            pid = int(raw["pid"])
+    except Exception:  # noqa: BLE001
+        pid = None
+    if pid is not None and winproc.pid_state(pid) is not winproc.ProcState.GONE:
+        return False
+    try:
+        bj.unlink(missing_ok=True)
+    except OSError as exc:
+        log.debug("重新打开 AUTO-MAS：清理残留 backend.json 失败（%s: %s）", type(exc).__name__, exc)
+        return False
+    log.debug("重新打开 AUTO-MAS：已清理残留死进程状态文件 %s（pid=%s）", bj, pid)
+    log.info("重新打开 AUTO-MAS：已清理上次异常退出遗留的后端状态文件")
+    return True
+
+
+def _automas_op_active(automas_dir) -> bool:
+    """AUTO-MAS 是否正处于 runtime 内部更新操作中（存在 runtime-state/operations/active.json）。"""
+    if not automas_dir:
+        return False
+    try:
+        return (Path(automas_dir) / "runtime-state" / "operations" / "active.json").is_file()
+    except OSError:
+        return False
 
 
 SHELL_STARTUP_GRACE = 150
@@ -601,7 +644,9 @@ def _automas_jobfix(cfg, log, when: str) -> None:
             log.info("%s：AUTO-MAS 的兜底文件补回去了：%s（AUTO-MAS 后端下次启动时生效）", when, "、".join(put))
             if config.IS_WINDOWS and when == "开机":
                 from ark_relay.core import engine as engine_mod  # noqa: PLC0415
-                if shell_running() and not engine_mod.Engine._scripts_running():
+                if _automas_op_active(automas_dir):
+                    log.info("开机：调度程序正在执行内部更新，不打断，新补丁等它更新完重启时生效")
+                elif shell_running() and not engine_mod.Engine._scripts_running():
                     log.info("开机：AUTO-MAS 已在运行且当前无任务在跑，重启一次让新补丁本轮立即生效")
                     _revive_automas()
                     _wait_for_api(time.monotonic() + 120)

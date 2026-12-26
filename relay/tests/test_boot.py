@@ -1438,8 +1438,42 @@ def _part_keeper_v510_hot_update():
             os.environ["ARK_AUTOMAS_DIR"] = old_env
 
 
+def _part_stale_backend_state_and_active_op():
+    """_clear_stale_backend_state removes dead-PID runtime-state/backend.json only, and
+    _automas_op_active detects in-flight runtime-state/operations/active.json."""
+    import boot_stages
+    from ark_relay.core import winproc
+
+    root = tmpdir()
+    rs = root / "runtime-state"
+    rs.mkdir(parents=True, exist_ok=True)
+    bj = rs / "backend.json"
+    bj.write_text('{"pid": 999999, "command": "backend supervise"}', encoding="utf-8")
+
+    orig_pid_state = winproc.pid_state
+    try:
+        # Alive PID must NEVER be removed
+        winproc.pid_state = lambda pid: winproc.ProcState.ALIVE
+        check("alive backend.json kept", (boot_stages._clear_stale_backend_state(root), bj.exists()), (False, True))
+        # Dead PID is removed cleanly
+        winproc.pid_state = lambda pid: winproc.ProcState.GONE
+        check("dead backend.json removed", (boot_stages._clear_stale_backend_state(root), bj.exists()), (True, False))
+        # Missing file is a clean no-op
+        check("missing backend.json no-op", boot_stages._clear_stale_backend_state(root), False)
+    finally:
+        winproc.pid_state = orig_pid_state
+
+    # Active operation guard
+    check("no active.json -> False", boot_stages._automas_op_active(root), False)
+    ops = rs / "operations"
+    ops.mkdir(parents=True, exist_ok=True)
+    (ops / "active.json").write_text('{"stage": "swapping"}', encoding="utf-8")
+    check("with active.json -> True", boot_stages._automas_op_active(root), True)
+
+
 if __name__ == "__main__":
     sys.exit(run_parts([_part_boot_backend_wait, _part_boot_config_alarm, _part_boot_restore_recovered,
                         _part_keeper_blind_backoff, _part_keeper_exit, _part_keeper_hold_once, _part_stop_during_boot,
                         _part_smoke_boot_lines, _part_update_announce_main, _part_announce_update_log,
-                        _part_keeper_wmi_down_backoff, _part_keeper_v510_hot_update]))
+                        _part_keeper_wmi_down_backoff, _part_keeper_v510_hot_update,
+                        _part_stale_backend_state_and_active_op]))
