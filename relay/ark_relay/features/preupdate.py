@@ -414,13 +414,27 @@ def _live_version() -> str:
 
 
 def _wait_for_version(want: str, deadline: float, stopping=going_down) -> str:
-    """Poll the backend until it reports `want`, the deadline passes or `stopping()`;
-    returns what it last said."""
+    """轮询 AUTO-MAS 后端直至报出目标版本、超时或停服；若升级重启时因旧状态停在 needs_repair，自动清理重拉一次。"""
     got = ""
+    repaired_once = False
     while time.monotonic() < deadline and not stopping():
         got = _live_version()
         if got == want:
             return got
+        if not got and not repaired_once:
+            try:
+                import boot_stages  # noqa: PLC0415
+                automas_dir = boot_stages._configured_automas_dir()
+                needs_rep, rep_code = boot_stages._automas_op_needs_repair(automas_dir)
+                if needs_rep:
+                    rt_st, _ = winproc.any_running(("auto-mas-runtime.exe",))
+                    if rt_st is winproc.ProcState.GONE:
+                        repaired_once = True
+                        log.debug("预更新：新版本启动进入待修复态（%s），自动清理残留状态并重拉一次", rep_code)
+                        log.info("预更新：新版本 AUTO-MAS 启动卡在待修复状态，自动清理残留并重新拉起一次")
+                        boot_stages._revive_automas()
+            except Exception:  # noqa: BLE001
+                log.debug("预更新：检查新版本待修复态失败", exc_info=True)
         time.sleep(5)
     return got
 
@@ -753,13 +767,31 @@ def _mas_extract_setup_v510(zip_path: Path) -> Path | None:
         return None
 
 
-def _mas_close_backend(stopping) -> None:
-    """Close AUTO-MAS backend AND Electron shell cleanly before running the unattended installer.
+def _mas_cleanup_stale_backend_state(root: Path | None) -> bool:
+    """清理已退出旧后端残留的 runtime-state/backend.json，防止新版启动时在 backup-quiescent 报 BACKEND_EXIT_UNCONFIRMED。"""
+    try:
+        import boot_stages  # noqa: PLC0415
+        return boot_stages._clear_stale_backend_state(root)
+    except Exception:  # noqa: BLE001
+        log.debug("预更新：清理残留 backend.json 失败", exc_info=True)
+        return False
 
-    AUTO-MAS v5.10.0-beta.4 switched from Inno Setup to a Rust/WebView2 installer that never
-    terminates a running AUTO-MAS.exe (even with /FORCECLOSEAPPLICATIONS); POST /api/core/close
-    only shuts down the Python backend, leaving Electron alive to respawn it and block file
-    replacement at 89%. Terminate the full app tree here after asking the backend to flush.
+
+def _mas_op_needs_repair(root: Path | None) -> "tuple[bool, str]":
+    """判断 AUTO-MAS 当前内部更新是否已失败停在待修复界面（needs_repair）。"""
+    try:
+        import boot_stages  # noqa: PLC0415
+        return boot_stages._automas_op_needs_repair(root)
+    except Exception:  # noqa: BLE001
+        return False, ""
+
+
+def _mas_close_backend(stopping) -> None:
+    """静默安装前先彻底关停 AUTO-MAS 后端、Electron 外壳并清理死进程残留状态文件。
+
+    v5.10.0-beta.4+ 的 Rust/WebView2 安装包不会代杀正在运行的 AUTO-MAS.exe；若 POST /api/core/close 返回 409
+    走强杀分支，被直接结束的 auto-mas-runtime.exe 会遗留带死 PID 的 runtime-state/backend.json，导致新版启动时
+    在 operation backup-quiescent 报 BACKEND_EXIT_UNCONFIRMED（退码 70）。这里一并清理残留后端进程与死状态文件。
     """
     try:
         _mas_post("/api/core/close", {})
@@ -781,6 +813,16 @@ def _mas_close_backend(stopping) -> None:
         return
     if not ok:
         log.warning("预更新：关闭 AUTO-MAS 主程序未完全退出（%s）", why)
+    # 顺手清理可能脱离进程树的残留后端 python.exe，避免占着 36163 端口或拖住文件锁
+    try:
+        from ark_relay.features import automas_keeper  # noqa: PLC0415
+        for pid, cmd in (automas_keeper._python_processes() or []):
+            if automas_keeper.is_backend(cmd):
+                winproc.terminate_pid(pid, expected_name="python.exe", tree=True, timeout=10.0)
+    except Exception:  # noqa: BLE001
+        log.debug("预更新：清理残留后端 python 进程失败", exc_info=True)
+    if ok:
+        _mas_cleanup_stale_backend_state(None)
 
 
 def _mas_cleanup_installer_lock(root: Path | None) -> None:
@@ -794,12 +836,13 @@ def _mas_cleanup_installer_lock(root: Path | None) -> None:
 
 
 def _mas_recover_after_install_miss(root: Path | None) -> None:
-    """If an installer failed or stalled, clear any leftover setup process/lock and revive AUTO-MAS."""
+    """安装未确认完成时清理残留安装程序、锁文件与死后端状态，并拉起（或重拉卡死在待修复界面的）AUTO-MAS 保底。"""
     try:
         winproc.terminate_by_name((_MAS_SETUP_EXE,), tree=True, timeout=10.0)
     except Exception:  # noqa: BLE001
         pass
     _mas_cleanup_installer_lock(root)
+    _mas_cleanup_stale_backend_state(root)
     if root is None:
         return
     exe = root / "AUTO-MAS.exe"
@@ -812,6 +855,17 @@ def _mas_recover_after_install_miss(root: Path | None) -> None:
     if state is winproc.ProcState.GONE:
         log.info("预更新：安装未确认完成且 AUTO-MAS 已退出，重新拉起 AUTO-MAS 保底")
         _spawn_interactive(exe, root, ("--auto-start",), minimized=True)
+    elif state is winproc.ProcState.ALIVE:
+        needs_rep, rep_code = _mas_op_needs_repair(root)
+        if needs_rep:
+            log.debug("预更新：兜底恢复发现 AUTO-MAS 停在待修复界面（%s），强制清理重拉", rep_code)
+            log.info("预更新：安装后 AUTO-MAS 停在内部更新报错界面，清理残留状态并重新拉起保底")
+            try:
+                winproc.terminate_by_name(_MAS_APP_PROCS, tree=True, timeout=15.0)
+            except Exception:  # noqa: BLE001
+                log.debug("预更新：关闭报错中的 AUTO-MAS 失败", exc_info=True)
+            _mas_cleanup_stale_backend_state(root)
+            _spawn_interactive(exe, root, ("--auto-start",), minimized=True)
 
 
 def _mas_spawn_installer_v510(installer: Path, root: Path) -> bool:
@@ -831,7 +885,8 @@ def _mas_ensure_started_after_install(root: Path | None, deadline: float, stoppi
     """AUTO-MAS v5.10.0-beta.4+ 的 Rust/WebView2 /VERYSILENT 安装包覆盖完成后直接退出，不会自启 AUTO-MAS.exe。
 
     在等待新版本后端报到的窗口内，一旦确认安装程序已退出且 AUTO-MAS.exe 未运行，
-    先清理锁文件并维护基准 Python 钩子，再立即拉起 AUTO-MAS.exe 完成升级交接，无需空等超时。
+    先清理锁文件、残留死后端状态文件（runtime-state/backend.json）并维护基准 Python 钩子，
+    再立即拉起 AUTO-MAS.exe 完成升级交接，避免新版在 backup-quiescent 报 BACKEND_EXIT_UNCONFIRMED。
     """
     if root is None:
         return
@@ -862,6 +917,7 @@ def _mas_ensure_started_after_install(root: Path | None, deadline: float, stoppi
     if st_setup is not winproc.ProcState.GONE:
         return
     _mas_cleanup_installer_lock(root)
+    _mas_cleanup_stale_backend_state(root)
     try:
         from ark_relay.features import automas_keeper  # noqa: PLC0415
         automas_keeper.heal(root)
@@ -980,6 +1036,7 @@ def _run_automas_v510(root: Path, version: str, budget_s: float,
     log.info("预更新：更新包就绪（%s），关闭 AUTO-MAS 并启动无界面静默安装", zip_path.name)
     _mas_close_backend(stopping)
     _mas_cleanup_installer_lock(root)
+    _mas_cleanup_stale_backend_state(root)
     if stopping():
         log.info("预更新：中继正在停止，AUTO-MAS 的安装留到下次开机再做")
         return ""

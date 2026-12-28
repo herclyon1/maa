@@ -632,6 +632,11 @@ def _part_preupdate_automas_v510():
     auto_sp.mkdir(parents=True, exist_ok=True)
     (auto_root / "runtime" / "environment" / "venv" / "pyvenv.cfg").write_text(f"home = {auto_py}\n", encoding="utf-8")
     (auto_sp / "zz_automas_job_fix.pth").write_bytes(b"import zz_automas_job_fix\n")
+    # Simulate stale dead-PID runtime-state/backend.json left behind after forced kill (HTTP 409 on /api/core/close)
+    auto_rs = auto_root / "runtime-state"
+    auto_rs.mkdir(parents=True, exist_ok=True)
+    stale_bj = auto_rs / "backend.json"
+    stale_bj.write_text('{"pid": 23716, "command": "backend supervise", "stage": "backend.run"}', encoding="utf-8")
     setup_seq = iter([P.winproc.ProcState.ALIVE, P.winproc.ProcState.GONE, P.winproc.ProcState.GONE])
     auto_spawns = []
 
@@ -642,11 +647,12 @@ def _part_preupdate_automas_v510():
 
     with patched(P, _live_version=lambda: "",
                  _spawn_interactive=lambda exe, cwd, args=(), **kw: auto_spawns.append((exe.name, args)) or True), \
-         patched(P.winproc, any_running=fake_any_running):
+         patched(P.winproc, any_running=fake_any_running, pid_state=lambda pid: P.winproc.ProcState.GONE):
         P._mas_ensure_started_after_install(auto_root, now_t[0] + 60.0, lambda: False)
-    check("v5.10.0-beta.4 relaunch AUTO-MAS immediately after silent setup exits & clean legacy pth", (
+    check("v5.10.0-beta.4 relaunch AUTO-MAS immediately after silent setup exits, clean legacy pth & stale backend.json", (
         auto_spawns,
         not (auto_root / ".auto-mas-install.lock").exists(),
+        not stale_bj.exists(),
         not (auto_sp / "zz_automas_job_fix.pth").exists(),
         (auto_py / "Lib" / "sitecustomize.py").is_file(),
     ), (
@@ -654,7 +660,60 @@ def _part_preupdate_automas_v510():
         True,
         True,
         True,
+        True,
     ))
+
+    # Recovery when Electron stays ALIVE stuck on needs_repair (BACKEND_EXIT_UNCONFIRMED)
+    stuck_root = tmp / "stuck_repair_mas"
+    stuck_root.mkdir(exist_ok=True)
+    (stuck_root / "AUTO-MAS.exe").write_bytes(b"MZ")
+    (stuck_root / "runtime-state" / "operations").mkdir(parents=True, exist_ok=True)
+    stuck_bj = stuck_root / "runtime-state" / "backend.json"
+    stuck_bj.write_text('{"pid": 23716, "stage": "backend.run"}', encoding="utf-8")
+    (stuck_root / "runtime-state" / "operations" / "active.json").write_text(
+        '{"status": "needs_repair", "failedStage": "backup-quiescent", "code": "BACKEND_EXIT_UNCONFIRMED"}',
+        encoding="utf-8",
+    )
+    stuck_terms, stuck_spawns = [], []
+    with patched(P, _live_version=lambda: "",
+                 _spawn_interactive=lambda exe, cwd, args=(), **kw: stuck_spawns.append((exe.name, args)) or True), \
+         patched(P.winproc,
+                 terminate_by_name=lambda names, **kw: stuck_terms.append(tuple(names)) or (True, ""),
+                 any_running=lambda names: (P.winproc.ProcState.ALIVE, {"AUTO-MAS.exe"}) if "AUTO-MAS.exe" in names else (P.winproc.ProcState.GONE, set()),
+                 pid_state=lambda pid: P.winproc.ProcState.GONE):
+        P._mas_recover_after_install_miss(stuck_root)
+    check("v5.10 recovery revives Electron stuck ALIVE in needs_repair & clears stale backend.json", (
+        not stuck_bj.exists(),
+        ("AUTO-MAS.exe", "auto-mas-runtime.exe") in stuck_terms,
+        stuck_spawns,
+    ), (True, True, [("AUTO-MAS.exe", ("--auto-start",))]))
+
+    # _wait_for_version auto-recovers ONCE if the newly installed v5.10+ hits needs_repair with dead runtime
+    import boot_stages as _bs_wv
+    wv_root = tmp / "wv_repair_mas"
+    (wv_root / "runtime-state" / "operations").mkdir(parents=True, exist_ok=True)
+    (wv_root / "runtime-state" / "operations" / "active.json").write_text(
+        '{"status": "needs_repair", "failedStage": "backup-quiescent", "code": "BACKEND_EXIT_UNCONFIRMED"}',
+        encoding="utf-8",
+    )
+    wv_revives, wv_polls = [], [0]
+    old_wv_env = os.environ.get("ARK_AUTOMAS_DIR")
+    os.environ["ARK_AUTOMAS_DIR"] = str(wv_root)
+    try:
+        def _fake_live():
+            wv_polls[0] += 1
+            return "v5.10.0-beta.5" if wv_revives else ""
+        with patched(P, _live_version=_fake_live), \
+             patched(P.winproc, any_running=lambda names: (P.winproc.ProcState.GONE, set())), \
+             patched(_bs_wv, _revive_automas=lambda: wv_revives.append(1)):
+            got_wv = P._wait_for_version("v5.10.0-beta.5", now_t[0] + 60.0, lambda: False)
+    finally:
+        if old_wv_env is None:
+            os.environ.pop("ARK_AUTOMAS_DIR", None)
+        else:
+            os.environ["ARK_AUTOMAS_DIR"] = old_wv_env
+    check("_wait_for_version auto-revives once on needs_repair & catches new version",
+          (got_wv, len(wv_revives)), ("v5.10.0-beta.5", 1))
 
     # carry across _once_more + boot_stages._stage_preupdate & _stage_gameupdate
     _stub_win32(*WIN32_COM)

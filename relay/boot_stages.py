@@ -125,14 +125,17 @@ def _revive_automas() -> None:
         log.warning("重新打开 AUTO-MAS：启动计划任务失败，返回码 0x%X", code)
 
 
+def _configured_automas_dir() -> "Path | None":
+    """无副作用读取环境变量中的 AUTO-MAS 安装目录（避免构造 Config 触发脚本目录探测日志）。"""
+    raw = os.environ.get("ARK_AUTOMAS_DIR", "").strip()
+    return Path(raw) if raw else None
+
+
 def _clear_stale_backend_state(automas_dir=None) -> bool:
     """在确认 AUTO-MAS 全部进程退净后，清理残留死 PID 的 runtime-state/backend.json，
     防止下次内部更新在 operation backup-quiescent 报 BACKEND_EXIT_UNCONFIRMED。"""
     import json  # noqa: PLC0415
-    try:
-        root = Path(automas_dir) if automas_dir else config.Config().automas_dir
-    except Exception:  # noqa: BLE001
-        return False
+    root = Path(automas_dir) if automas_dir else _configured_automas_dir()
     if not root:
         return False
     bj = Path(root) / "runtime-state" / "backend.json"
@@ -157,17 +160,59 @@ def _clear_stale_backend_state(automas_dir=None) -> bool:
     return True
 
 
-def _automas_op_active(automas_dir) -> bool:
-    """AUTO-MAS 是否正处于 runtime 内部更新操作中（存在 runtime-state/operations/active.json）。"""
+# AUTO-MAS runtime active.json 进入以下终态时表示内部更新已失败停住（等待人工点重试或清理重开），不再视为进行中。
+_AUTOMAS_OP_TERMINAL = frozenset({"needs_repair", "failed", "aborted", "rolled_back"})
+
+
+def _read_automas_op(automas_dir) -> "dict | None":
+    """读取 runtime-state/operations/active.json：文件不存在返回 None；正在写入读不到 JSON 时保守返回空字典。"""
+    import json  # noqa: PLC0415
     if not automas_dir:
-        return False
+        return None
+    op_file = Path(automas_dir) / "runtime-state" / "operations" / "active.json"
     try:
-        return (Path(automas_dir) / "runtime-state" / "operations" / "active.json").is_file()
+        if not op_file.is_file():
+            return None
+        raw = op_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
+        return None
+    try:
+        doc = json.loads(raw)
+        return doc if isinstance(doc, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _automas_op_needs_repair(automas_dir) -> "tuple[bool, str]":
+    """判断 AUTO-MAS 内部更新是否已停在待修复/失败态（如 BACKEND_EXIT_UNCONFIRMED），返回 (是否停住, 原因摘要)。"""
+    doc = _read_automas_op(automas_dir)
+    if not doc:
+        return False, ""
+    status = str(doc.get("status") or "").strip().lower()
+    failed_stage = str(doc.get("failedStage") or "").strip()
+    if status in _AUTOMAS_OP_TERMINAL or failed_stage:
+        detail = str(doc.get("code") or failed_stage or status).strip()
+        return True, detail
+    return False, ""
+
+
+def _automas_op_active(automas_dir) -> bool:
+    """AUTO-MAS 是否正处于进行中的 runtime 内部更新（存在 active.json 且未停在 needs_repair/failed 终态）。"""
+    doc = _read_automas_op(automas_dir)
+    if doc is None:
         return False
+    status = str(doc.get("status") or "").strip().lower()
+    if status in _AUTOMAS_OP_TERMINAL or bool(doc.get("failedStage")):
+        return False
+    return True
 
 
 SHELL_STARTUP_GRACE = 150
+# 冷开机遇到 AUTO-MAS 内部热更新/环境换入（baseline-digest -> workspace stage -> backup-quiescent -> swap）
+# 常需 160~240 秒；150 秒到期若确认仍在跑内部更新，额外宽限最多 240 秒（合计 390 秒），严禁在 operation swap 中途硬杀。
+SHELL_OP_EXTRA_GRACE = 240
+# 内部更新状态文件刚撤掉后留给后端启动监听的收尾宽限（秒），不超过剩余额外宽限。
+SHELL_OP_POST_SETTLE = 60
 
 
 def _stop_requested() -> bool:
@@ -190,7 +235,8 @@ def _wait_for_api(deadline: float) -> "float | None":
     return None
 
 
-def ensure_automas(timeout: float = 120, grace: float = SHELL_STARTUP_GRACE, notifier=None) -> bool:
+def ensure_automas(timeout: float = 120, grace: float = SHELL_STARTUP_GRACE, notifier=None,
+                   extra_op_grace: float = SHELL_OP_EXTRA_GRACE) -> bool:
     """Start AUTO-MAS if its API is not answering, then wait for it to come up."""
     import logging  # noqa: PLC0415
     from ark_relay.features import commands  # noqa: PLC0415
@@ -200,15 +246,48 @@ def ensure_automas(timeout: float = 120, grace: float = SHELL_STARTUP_GRACE, not
     why = "它没在运行"
     if shell_running():
         log.info("AUTO-MAS 窗口已在、接口还没开，先等它自己起来（最多 %.0f 秒）", grace)
-        waited = _wait_for_api(time.monotonic() + grace)
+        t_start = time.monotonic()
+        waited = _wait_for_api(t_start + grace)
         if waited is not None:
             log.info("AUTO-MAS 自己起来了（等了 %.0f 秒）", waited)
             return True
         if _stop_requested():
             log.info("服务正在停止，不再等 AUTO-MAS，也不动它")
             return False
-        log.info("AUTO-MAS 等了 %.0f 秒接口还是不通，杀掉重拉", grace)
-        why = f"窗口开着、等了 {grace:.0f} 秒还没应答"
+        total_grace = grace
+        automas_dir = _configured_automas_dir()
+        if extra_op_grace > 0 and _automas_op_active(automas_dir):
+            log.info("AUTO-MAS 窗口已在但正执行内部更新，不打断，再多等最多 %.0f 秒", extra_op_grace)
+            extra_deadline = time.monotonic() + extra_op_grace
+            post_deadline: "float | None" = None
+            while time.monotonic() < extra_deadline:
+                if _stop_requested():
+                    log.info("服务正在停止，不再等 AUTO-MAS，也不动它")
+                    return False
+                time.sleep(3)
+                if commands.mas_up():
+                    log.info("AUTO-MAS 自己起来了（等了 %.0f 秒，含内部更新）", time.monotonic() - t_start)
+                    return True
+                needs_rep, rep_code = _automas_op_needs_repair(automas_dir)
+                if needs_rep:
+                    log.debug("AUTO-MAS 内部更新进入待修复态（%s），提前结束等待并重开", rep_code)
+                    log.info("AUTO-MAS 内部更新中途报错停住，不再空等，准备清理后重开")
+                    break
+                if not shell_running():
+                    log.info("AUTO-MAS 窗口在内部更新期间退出了，改为立即重开")
+                    break
+                if not _automas_op_active(automas_dir):
+                    # 内部更新文件刚撤掉，给新后端留出收尾监听时间
+                    if post_deadline is None:
+                        post_deadline = min(extra_deadline, time.monotonic() + SHELL_OP_POST_SETTLE)
+                    elif time.monotonic() >= post_deadline:
+                        break
+            if _stop_requested():
+                log.info("服务正在停止，不再等 AUTO-MAS，也不动它")
+                return False
+            total_grace = max(grace, time.monotonic() - t_start)
+        log.info("AUTO-MAS 等了 %.0f 秒接口还是不通，杀掉重拉", total_grace)
+        why = f"窗口开着、等了 {total_grace:.0f} 秒还没应答"
     if _stop_requested():
         log.info("服务正在停止，不拉 AUTO-MAS")
         return False

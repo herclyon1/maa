@@ -20,6 +20,7 @@ from _fakes import Lines, Notes, Notes2, Notes4, _LogGrab, _Notifier, _Stub, _st
 from _fakes import Pushes as _Pushes
 from _fakes import Rows as _Keep
 from _parts import check, fx_dir, run_parts, tmpdir
+from unittest.mock import patch as _mock_patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1463,12 +1464,71 @@ def _part_stale_backend_state_and_active_op():
     finally:
         winproc.pid_state = orig_pid_state
 
-    # Active operation guard
+    # Active operation guard: active swap returns True, while terminal needs_repair returns False & flags repair
     check("no active.json -> False", boot_stages._automas_op_active(root), False)
     ops = rs / "operations"
     ops.mkdir(parents=True, exist_ok=True)
-    (ops / "active.json").write_text('{"stage": "swapping"}', encoding="utf-8")
-    check("with active.json -> True", boot_stages._automas_op_active(root), True)
+    op_file = ops / "active.json"
+    op_file.write_text('{"stage": "swapping"}', encoding="utf-8")
+    check("with active.json -> True", (boot_stages._automas_op_active(root), boot_stages._automas_op_needs_repair(root)),
+          (True, (False, "")))
+    op_file.write_text('{"stage": "backing_up", "status": "needs_repair", "failedStage": "backup-quiescent", "code": "BACKEND_EXIT_UNCONFIRMED"}', encoding="utf-8")
+    check("needs_repair active.json -> not active & flagged",
+          (boot_stages._automas_op_active(root), boot_stages._automas_op_needs_repair(root)),
+          (False, (True, "BACKEND_EXIT_UNCONFIRMED")))
+
+    # ensure_automas must NOT kill AUTO-MAS at 150s while active internal op (e.g. operation swap) is running,
+    # and MUST bail early + revive if the active op flips into needs_repair during the extra grace window.
+    from ark_relay.features import commands, selfcheck
+    clk = [0.0]
+    revived: list[float] = []
+    rec = _LogGrab()
+    old_lvl = boot_stages.log.level
+    boot_stages.log.setLevel(logging.INFO)
+    boot_stages.log.addHandler(rec)
+    old_env = os.environ.get("ARK_AUTOMAS_DIR")
+    os.environ["ARK_AUTOMAS_DIR"] = str(root)
+    try:
+        # Case 1: operation swap still active at 150s, API comes up at 210s -> waits cleanly, 0 kills, selfcheck recognizes it
+        op_file.write_text('{"stage": "swapping", "status": "running"}', encoding="utf-8")
+        clk[0] = 0.0
+        revived.clear()
+        rec.records.clear()
+        with _mock_patch.multiple(boot_stages.time, sleep=lambda s: clk.__setitem__(0, clk[0] + s), monotonic=lambda: clk[0]), \
+             _mock_patch.multiple(boot_stages, shell_running=lambda: True, _stop_requested=lambda: False,
+                                  _revive_automas=lambda: revived.append(clk[0])), \
+             _mock_patch.object(commands, "mas_up", lambda: clk[0] >= 210):
+            ok_swap = boot_stages.ensure_automas(timeout=120, grace=150)
+        up_lines = [r.getMessage() for r in rec.records if "自己起来了" in r.getMessage()]
+        sc_lines = selfcheck.daily_lines("2026-12-28", "12-28 08:48:30 INFO     ark.service  " + (up_lines[0] if up_lines else ""))
+        check("ensure_automas waits through active operation swap (no premature 150s kill)",
+              (ok_swap, revived, any("自己起来了" in x for x in sc_lines),
+               any(r.levelno >= logging.WARNING for r in rec.records)),
+              (True, [], True, False))
+
+        # Case 2: active op hits needs_repair at 165s -> stops waiting immediately (doesn't burn full 240s) and revives
+        clk[0] = 0.0
+        revived.clear()
+        rec.records.clear()
+        def _op_flips():
+            if clk[0] >= 165:
+                op_file.write_text('{"stage": "backing_up", "status": "needs_repair", "code": "BACKEND_EXIT_UNCONFIRMED"}', encoding="utf-8")
+            return clk[0] >= 220
+        op_file.write_text('{"stage": "swapping", "status": "running"}', encoding="utf-8")
+        with _mock_patch.multiple(boot_stages.time, sleep=lambda s: clk.__setitem__(0, clk[0] + s), monotonic=lambda: clk[0]), \
+             _mock_patch.multiple(boot_stages, shell_running=lambda: True, _stop_requested=lambda: False,
+                                  _revive_automas=lambda: revived.append(clk[0])), \
+             _mock_patch.object(commands, "mas_up", _op_flips):
+            ok_rep = boot_stages.ensure_automas(timeout=120, grace=150)
+        check("ensure_automas bails early on needs_repair and revives before burning full extra grace",
+              (ok_rep, len(revived) == 1 and 165.0 <= revived[0] < 200.0), (True, True))
+    finally:
+        boot_stages.log.removeHandler(rec)
+        boot_stages.log.setLevel(old_lvl)
+        if old_env is None:
+            os.environ.pop("ARK_AUTOMAS_DIR", None)
+        else:
+            os.environ["ARK_AUTOMAS_DIR"] = old_env
 
 
 if __name__ == "__main__":
