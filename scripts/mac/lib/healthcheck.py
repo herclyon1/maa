@@ -137,9 +137,10 @@ check("巢穴：走刷满模式（附加任务里有 Auto Farm all Nightmare Nes
       "Auto Farm all Nightmare Nest" in (daily.get(
           "Additional Tasks to Run After Daily Task") or []),
       f"实际 {daily.get('Additional Tasks to Run After Daily Task')!r}")
+from ark_relay.core import mastercfg as _mastercfg            # noqa: E402
 scripts = post("/api/scripts/get")["data"]
 sid = next(k for k, v in scripts.items()
-           if "ok" in str((v.get("Info") or {}).get("Name") or "").lower())
+           if "ok" in _mastercfg.script_name(v).lower())
 u = next(iter(post("/api/scripts/user/get", {"scriptId": sid})["data"].values()))
 # 「每日声骸」这个开关在刷满模式下不再生效（DailyTask 的 if/elif，
 # condition1 优先），留着不碍事，所以只报状态、不当失败。
@@ -152,9 +153,8 @@ print(f"  ·  体力去处 Which to Farm = {daily.get('Which to Farm')!r}；"
       f"材料 Material Selection = {daily.get('Material Selection')!r}（只显示，不判）")
 
 print("\n=== 3. MAA 关键配置（826 事故相关）===")
-from ark_relay.core import mastercfg as _mastercfg            # noqa: E402
 mid = next(k for k, v in scripts.items()
-           if (v.get("Info") or {}).get("Name") == "MAA")
+           if _mastercfg.script_name(v) == "MAA")
 m = next(iter(post("/api/scripts/user/get", {"scriptId": mid})["data"].values()))
 _mi = _mastercfg.info_view(m)
 _mt = m.get("Task") or {}

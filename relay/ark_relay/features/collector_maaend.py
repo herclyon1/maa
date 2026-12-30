@@ -173,25 +173,29 @@ def task_events(maaend_dir, t0: datetime, t1: datetime) -> list:
     return events
 
 
-def task_trail(events: list, entry: str, t0: datetime, t1: datetime) -> "dict | None":
+def task_trail(events: list, entry: "str | tuple[str, ...]", t0: datetime, t1: datetime) -> "dict | None":
     """What MaaFW logged for one task (`events` from task_events): the run of `entry`
     whose start is nearest t0 (AUTO-MAS's 「任务开始」) within TRAIL_SLACK_S of the
     window t0..t1 (its 「任务完成」).
 
-Returns {"started", "ended" (datetimes, ended None when no end event),
+    `entry` may be a single node name or a tuple of accepted entry names (e.g. when a
+    MaaEnd update wraps an existing task entry with a `*Schedule` wrapper).
+
+    Returns {"started", "ended" (datetimes, ended None when no end event),
     "result" ("Succeeded" / "Failed" / ""), "nodes" ({node name: times it
     succeeded})} or None when there is no start of `entry` in the window.
     """
+    entries = (entry,) if isinstance(entry, str) else tuple(entry)
     lo = t0 - timedelta(seconds=TRAIL_SLACK_S)
     hi = t1 + timedelta(seconds=TRAIL_SLACK_S)
-    starts = [(abs((w - t0).total_seconds()), w, d.get("task_id")) for w, msg, d in events
-              if msg == "Tasker.Task.Starting" and d.get("entry") == entry and lo <= w <= hi]
+    starts = [(abs((w - t0).total_seconds()), w, d.get("task_id"), d.get("entry")) for w, msg, d in events
+              if msg == "Tasker.Task.Starting" and d.get("entry") in entries and lo <= w <= hi]
     if not starts:
         return None
-    _, started, task_id = min(starts, key=lambda s: (s[0], s[1]))
+    _, started, task_id, matched_entry = min(starts, key=lambda s: (s[0], s[1]))
     ended, result = None, ""
     for w, msg, d in events:
-        if (w >= started and d.get("task_id") == task_id and d.get("entry") == entry
+        if (w >= started and d.get("task_id") == task_id and d.get("entry") == matched_entry
                 and msg in ("Tasker.Task.Succeeded", "Tasker.Task.Failed")):
             ended, result = w, msg.rsplit(".", 1)[-1]
             break
@@ -234,8 +238,9 @@ TRAIL_RULES = {
               "did": (("DeliveryJobsConfirmTaskTransfer", "确认转交了 {n} 单"),),
               "none": "两个地区都走了一遍，没有可转交的委托",
               "needs": ("DeliveryJobsValleyIVLoop", "DeliveryJobsWulingLoop")},
-    "环境监测": {"entry": "EnvironmentMonitoringMain",
+    "环境监测": {"entry": ("EnvironmentMonitoringSchedule", "EnvironmentMonitoringMain"),
               "did": (("EnvironmentMonitoringTakePhoto", "接了委托、拍了监测照片"),),
+              "end": (("EnvironmentMonitoringScheduleEnd", "今天不在执行周期里，按设置跳过"),),
               "none": "两个监测终端都看过了，没有可接的委托",
               "needs": ("OutskirtsMonitoringTerminalLoop", "MarkerStoneMonitoringTerminalLoop")},
 }

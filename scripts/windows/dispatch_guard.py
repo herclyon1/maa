@@ -174,6 +174,12 @@ def running():
     return busy, games
 
 
+def _entry_name(v: dict) -> str:
+    """兼容 AUTO-MAS 旧版 Info.Name 与 v5.10+ snake_case info.name。"""
+    info = v.get("Info") if isinstance(v.get("Info"), dict) else (v.get("info") if isinstance(v.get("info"), dict) else {})
+    return str(info.get("Name") or info.get("name") or "")
+
+
 def _table(path: str, what: str):
     """{name: id} from an AUTO-MAS list endpoint; None (said why) when the answer is not a list.
     post() turns an HTTP error into {"HTTP": code, ...}: indexing ["data"] crashed on it (KeyError)."""
@@ -182,7 +188,7 @@ def _table(path: str, what: str):
     if not isinstance(data, dict):
         print(f"❌ 问不到 AUTO-MAS 的{what}表（{path} 回的是：{str(r)[:160]}）")
         return None
-    return {(v.get("Info") or {}).get("Name", ""): k for k, v in data.items() if isinstance(v, dict)}
+    return {_entry_name(v): k for k, v in data.items() if isinstance(v, dict)}
 
 
 def ids():

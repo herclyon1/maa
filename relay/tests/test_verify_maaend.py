@@ -234,6 +234,30 @@ def _part_mc28_task_trail():  # noqa: C901
           (st, "环境监测" in core.maaend_unverified(raw)), (False, True))
     check("the booked verdict says so", ev["环境监测"], "终末地自己记的结果是失败")
 
+    print("\n[MaaEnd v3.8.0+ 环境监测入口套壳 EnvironmentMonitoringSchedule 同样认得出来]")
+    st, ev, raw = judge(
+        "2026-10-16_MaaEnd-09-53-33.log",
+        maaend(*ROT, edit=lambda s: s.replace('"entry":"EnvironmentMonitoringMain"', '"entry":"EnvironmentMonitoringSchedule"')),
+    )
+    check("EnvironmentMonitoringSchedule wrapper recognized as done",
+          (st, "环境监测" in core.maaend_unverified(raw)), (True, False))
+    _sched_skip = (
+        '[2026-12-30 12:06:54.475][INF][Px1][Tx1][Utils/EventDispatcher.hpp][L77][MaaNS::EventDispatcher::notify] '
+        '!!!OnEventNotify!!! [msg=Tasker.Task.Starting] [details={"entry":"EnvironmentMonitoringSchedule","task_id":99}]\n'
+        '[2026-12-30 12:06:54.550][INF][Px1][Tx1][Utils/EventDispatcher.hpp][L77][MaaNS::EventDispatcher::notify] '
+        '!!!OnEventNotify!!! [msg=Node.PipelineNode.Succeeded] '
+        '[details={"name":"EnvironmentMonitoringScheduleEnd","node_id":101,"task_id":99}]\n'
+        '[2026-12-30 12:06:54.560][INF][Px1][Tx1][Utils/EventDispatcher.hpp][L77][MaaNS::EventDispatcher::notify] '
+        '!!!OnEventNotify!!! [msg=Tasker.Task.Succeeded] [details={"entry":"EnvironmentMonitoringSchedule","task_id":99}]\n'
+    )
+    _d_skip = tmpdir()
+    (_d_skip / "debug").mkdir()
+    (_d_skip / "debug" / "maafw.log").write_text(_sched_skip, encoding="utf-8")
+    _tab, _why = cm.trail_table(_d_skip, {"环境监测": (datetime(2026, 12, 30, 12, 6, 54), datetime(2026, 12, 30, 12, 6, 55))})
+    check("EnvironmentMonitoringScheduleEnd counts as schedule-skipped ok",
+          (_why, _tab["环境监测"]["found"], _tab["环境监测"]["ok"], _tab["环境监测"]["said"]),
+          ("", True, True, "今天不在执行周期里，按设置跳过"))
+
     print("\n[没有框架日志：第一趟账本先不判，连续两趟算没证据]")
     empty, book = tmpdir(), Ledger()
     _, got = logged(lambda: judge("2026-10-13_MaaEnd-05-36-57.log", empty, ledger=book))
