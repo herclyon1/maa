@@ -1,8 +1,8 @@
 {
- "version": 20261228010138,
- "ref": "relay-20261228010138",
+ "version": 20261230042126,
+ "ref": "relay-20261230042126",
  "files": {
-  "RELEASE-NOTES.md": "7f2083cad4049433ba0d225e6e2dc44cd7d20d47",
+  "RELEASE-NOTES.md": "39f55a039e4b31a5b92a642e86a17bdbe401894e",
   "app_main.py": "444419f2931ce5849747ba0a9bc67b95add79680",
   "ark_relay/__init__.py": "220422105081b19504b583592cac9d5a06d03304",
   "ark_relay/__main__.py": "8361597ea43d63c1333f9376d5d3733fbcd0638c",
@@ -38,7 +38,7 @@
   "ark_relay/features/chip_guard.py": "e86bef8c5f35df099c72008804261378fc2c3e09",
   "ark_relay/features/collect_retry.py": "f6dd2685f7835c43882fdcd495b8471730a3be32",
   "ark_relay/features/collector_maa.py": "e3e49ed82153681b9c7859a8643a309f6e2a296e",
-  "ark_relay/features/collector_maaend.py": "bd1c005781bdcb6102b7b75350f82f5c0b6adf13",
+  "ark_relay/features/collector_maaend.py": "0b65f7cd40ad0a6792146eec4c5956f43990e64e",
   "ark_relay/features/commands.py": "03a0fe287e9840f28dbdc0fe5cebcc5e57bb69b5",
   "ark_relay/features/daygoals.py": "738a4ae1c5ad7f5bca9c596cd37c97eaffb04306",
   "ark_relay/features/echofarm.py": "bc16a94fcece93d10145c4d2628416dfc451e4d8",
@@ -95,7 +95,7 @@
   "run.py": "758b96cfb085a33ffc15152b86761357bde2aab2"
  },
  "sha256": {
-  "RELEASE-NOTES.md": "bfae5ac4ded79ec7e17eab384d0ef544e583eb8a0b91816aa39c9b4cf43aefc3",
+  "RELEASE-NOTES.md": "7b4f3d72d8a1670e15370970a2f40e16c3e8121e618b8fe493813b4fae9c1753",
   "app_main.py": "537e453dc92c297b40de6892f02d187bc005fb3ad7fa775d2b62ea7af373be40",
   "ark_relay/__init__.py": "ece15ad2c77e3fa50c2de8be81aa2a6c8fb79fb987785c4382b4d52878a86904",
   "ark_relay/__main__.py": "ea9d097015bce9fd18e471991c64473c822be1d762dc97722f8aacc2c8532c37",
@@ -131,7 +131,7 @@
   "ark_relay/features/chip_guard.py": "fbca386027c639f72f735581ad01b77b909fd6a4fe01140bf693175deeef4423",
   "ark_relay/features/collect_retry.py": "e3e12e6ad12f27ac78eb7469b9029d22e99c939a1077bc02cc597739024de34b",
   "ark_relay/features/collector_maa.py": "d18330787b5178d8022b740624cc9b9f3d98e8b5f9dc5a1262521592781ee7c9",
-  "ark_relay/features/collector_maaend.py": "24d83097e87cc58e4c68fb21d135caf741d6f32c30682933bc6e5614b28ab438",
+  "ark_relay/features/collector_maaend.py": "4c547105cf09607f69a06be7d2947cb4982a869eaeca91c36eede5e571f9ada7",
   "ark_relay/features/commands.py": "6048a58d6d54f89b8a9dcd041ce54dacdc91e836ded35368ae205d42a30c77e6",
   "ark_relay/features/daygoals.py": "6a5a0f9e67e6e5c59a0a50022172b3c33c7025b1cc112bdefe3f9fead02b34ae",
   "ark_relay/features/echofarm.py": "d37e2038502efcf1887c77975ce8d261aa9a8596554d148bca3d9ffed3b30533",
