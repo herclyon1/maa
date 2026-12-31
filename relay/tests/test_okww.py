@@ -781,6 +781,22 @@ def _part_collector_verdicts_and_tables():
 
     # --- wuwa_tacet / wuwa_forgery names ---
     raw_t = _parse("TacetTask: start\ninfo_set Teleport to Tacet Suppression 0\n使用双倍体力\n")
+    raw_v403 = _parse(
+        "2026-12-31 09:35:01 INFO TaskExecutor TacetTask:info_set Teleport to Tacet Suppression 1\n"
+        "2026-12-31 09:35:03 INFO TaskExecutor TacetTask:无音区已核对名称和套装图标 01  无法地带无音区\n"
+        "2026-12-31 09:38:30 INFO TaskExecutor TacetTask:使用双倍体力\n"
+    )
+    raw_v403_miss = _parse(
+        "2026-12-31 09:35:01 INFO TaskExecutor TacetTask:info_set Teleport to Tacet Suppression 1\n"
+        "2026-12-31 09:35:05 WARNING TaskExecutor TacetTask:未找到指定无音区 01  无法地带无音区\n"
+    )
+    check("tacet v4.0.3 1-based vs legacy 0-based", (
+        raw_t.get("okww_info", {}).get("tacet_target"),
+        raw_v403.get("okww_farm"),
+        raw_v403.get("okww_info", {}).get("tacet_target"),
+        raw_v403.get("okww_info", {}).get("Teleport to Tacet Suppression"),
+        raw_v403_miss.get("okww_info", {}).get("tacet_target"),
+    ), (1, "无音区·无法地带", 1, 1, 1))
     check("tacet & forgery labels", (
         "无法地带" in raw_t.get("okww_farm", "") and "心怀明日之誓" in raw_t.get("okww_farm_reward", ""),
         wuwa_tacet.label(1), wuwa_tacet.label(3), wuwa_tacet.label(5), "没登记" in wuwa_tacet.label(17),

@@ -324,6 +324,34 @@ def _part_report_whitelist_and_tacet():
     check("图注绝不混入「注意：设置里写的是」", "注意：" not in cap, True)
     check("不一致改走 log.warning 推群", any("与设置第 1 个不一致" in m for m in grab_t.at(logging.WARNING)), True)
 
+    # OK-WW v4.0.3 1-based guide-target：tacet_target=1 优先于原始 Teleport to Tacet Suppression=1，不误报「实际刷取第 2 个」
+    grab_v403 = _LogGrab()
+    report.log.addHandler(grab_v403)
+    entries_v403_ok = [
+        {"script": "OK-WW", "ok": True, "started": "2026-12-31T09:30:12+08:00",
+         "raw": {"okww_info": {"Teleport to Tacet Suppression": 1, "tacet_target": 1}}},
+    ]
+    eng_v403 = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(state_dir=sd2, automas_dir=sd2),
+        state=types.SimpleNamespace(dir=sd2, read_ledger=lambda _d: entries_v403_ok),
+    )
+    cap_v403 = report._tacet_caption(eng_v403, "2026-12-31")
+    check("v4.0.3 1-based 命中第 1 个无法地带且零误报",
+          ("实际刷了第 1 个：无音区·无法地带" in cap_v403 and not grab_v403.at(logging.WARNING)), True)
+    # 若真刷了第 2 个（tacet_target=2 != 设置 1），仍须正常推群告警
+    entries_v403_mis = [
+        {"script": "OK-WW", "ok": True, "started": "2026-12-31T09:30:12+08:00",
+         "raw": {"okww_info": {"Teleport to Tacet Suppression": 2, "tacet_target": 2}}},
+    ]
+    eng_v403_mis = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(state_dir=sd2, automas_dir=sd2),
+        state=types.SimpleNamespace(dir=sd2, read_ledger=lambda _d: entries_v403_mis),
+    )
+    cap_v403_mis = report._tacet_caption(eng_v403_mis, "2026-12-31")
+    check("v4.0.3 真不一致（第 2 个 != 第 1 个）仍触发告警",
+          ("实际刷了第 2 个：" in cap_v403_mis and any("无音区实际刷取第 2 个，与设置第 1 个不一致" in m for m in grab_v403.at(logging.WARNING))), True)
+    report.log.removeHandler(grab_v403)
+
     print("\n[3. StateCorruptError 捕获 + scoreboard.record 按 since 时间淘汰]")
     s3 = StateStore(tmpdir())
     base_t = datetime(2026, 12, 1, 9, 0, tzinfo=SERVER_TZ)

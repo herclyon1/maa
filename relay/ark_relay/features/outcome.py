@@ -1531,6 +1531,30 @@ _SIM_REWARD_PER_RUN = {"贝币": 84000}
 _OKWW_DOUBLE = re.compile(r"当前体力大于等于双倍|使用双倍")
 _OKWW_SINGLE = re.compile(r"使用单倍体力")
 _OKWW_TACET_INDEX = re.compile(r"info_set Teleport to Tacet Suppression (\d+)")
+# OK-WW v4.0.3 (#1978): zh_CN 16:9 uses TacetTask._enter_guide_target(number), which logs
+# 1-based `info_set Teleport to Tacet Suppression <number>` plus `无音区已核对名称和套装图标 <NN>  <name>`,
+# while legacy / non-zh_CN `teleport_to_tacet(index)` still logs 0-based `index`.
+_OKWW_TACET_GUIDE_VERIFIED = re.compile(r"无音区已核对名称和套装图标\s+(\d+)")
+_OKWW_TACET_GUIDE_ATTEMPT = re.compile(r"(?:未找到指定无音区\s+(\d+)|无音区\s+(\d+)\s+未能确认编队)")
+
+
+def okww_tacet_target(text: str, info: dict | None = None) -> int | None:
+    """Resolve the canonical 1-based Tacet Suppression number actually targeted by OK-WW.
+
+    Handles both OK-WW v4.0.3+ zh_CN 16:9 guide-target runs (1-based `info_set` +
+    `无音区已核对名称和套装图标 <NN>`) and legacy / non-zh_CN `teleport_to_tacet` runs (0-based `info_set`).
+    """
+    if verified := _OKWW_TACET_GUIDE_VERIFIED.findall(text):
+        return int(verified[-1])
+    info = okww_info(text) if info is None else info
+    got = (info.get("fields") or {}).get("Teleport to Tacet Suppression")
+    hits = _OKWW_TACET_INDEX.findall(text)
+    raw = int(got) if got is not None else (int(hits[-1]) if hits else None)
+    if raw is None:
+        return None
+    if _OKWW_TACET_GUIDE_ATTEMPT.search(text):
+        return raw if raw >= 1 else None
+    return raw + 1
 
 
 _LOG_DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?= \d\d:\d\d)")
@@ -1558,16 +1582,15 @@ def _okww_farm(text: str, info: dict | None = None) -> "tuple[str, str]":
                  + ("，余下的刷了无音区" if "info_set Teleport to Tacet Suppression" in text else ""))
         return (label, row)
     if "TacetTask:" in text:
-        # Name and drop sets come from wuwa_tacet's table. The index is the one
-        # OK-WW teleported to (info_set, from 0), else the last teleport line.
-        got, hits = (info.get("fields") or {}).get("Teleport to Tacet Suppression"), _OKWW_TACET_INDEX.findall(text)
-        if got is None and not hits:
+        # Name and drop sets come from wuwa_tacet's table; okww_tacet_target normalizes
+        # both v4.0.3+ 1-based guide-target logs and legacy 0-based teleport_to_tacet logs.
+        idx = okww_tacet_target(text, info)
+        if idx is None:
             if m := _BOSS_FULL.search(text):
                 return (f"强敌·{m.group(1)}{m.group(2)}（已满，未刷）", "")
             if _BOSS_SHORT.search(text) or _BOSS_FAILED.search(text) or "无音区刷取已关闭（" in text or _STAMINA_FLAGGED.search(text):
                 return ("", "")
             return ("无音区（日志里没有序号）", "声骸（无音区序号没读到，套装不明）")
-        idx = (int(got) if got is not None else int(hits[-1])) + 1
         # The list moved in 3.7 (wuwa_tacet.NEW_LIST_FROM): read it as of the run's own day.
         day = (_LOG_DAY.search(text) or [None])[0]
         return (wuwa_tacet.label(idx, day), wuwa_tacet.reward(idx, day))
@@ -1977,8 +2000,12 @@ def parse_okww_log(log_path: Path) -> dict:
         if KICKED_SAY in err:
             out["okww_kicked_offline"] = KICKED_SAY
     info = okww_info(text)
-    if info["fields"] or info["tasks"]:
-        out["okww_info"] = info["fields"]
+    tacet_target = okww_tacet_target(text, info)
+    if info["fields"] or info["tasks"] or tacet_target is not None:
+        okww_fields = dict(info["fields"])
+        if tacet_target is not None:
+            okww_fields["tacet_target"] = tacet_target
+        out["okww_info"] = okww_fields
     farm, reward = _okww_farm(text, info)
     if farm:
         out["okww_farm"] = farm

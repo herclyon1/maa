@@ -666,8 +666,11 @@ def _tacet_caption(eng, day: str = "") -> str:
             if not e.get("ok") or core.manual_stop(e):
                 continue
             v = (e.get("raw") or {}).get("okww_info") or {}
+            if v.get("tacet_target") is not None:
+                got = int(v["tacet_target"])   # Canonical 1-based target resolved by outcome.okww_tacet_target
+                break
             if "Teleport to Tacet Suppression" in v:
-                got = int(v["Teleport to Tacet Suppression"]) + 1   # Upstream counts from 0
+                got = int(v["Teleport to Tacet Suppression"]) + 1   # Legacy ledger entries (0-based)
                 break
     except Exception:  # noqa: BLE001
         log.info("读取当日账本无音区实际刷取序号失败", exc_info=True)
