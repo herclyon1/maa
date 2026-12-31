@@ -1,14 +1,26 @@
-# AUTO-MAS 本机兜底（2026-11-09，Claude A 按双子星〔Job 补丁防冲掉根治法〕）。
+# AUTO-MAS 本机兜底（2026-11-09，Claude A 按双子星〔Job 补丁防冲掉根治法〕；2026-12-31 补 TerminateProcess 退出竞态兜底 #332）。
 # auto-mas-runtime 每次启动会把 D:\ark\automas\repo 还原成上游版本，改 repo 里的 process.py 会被冲掉（11-09 00:35 实测）。
-# 这个模块放在 AUTO-MAS 自己 venv 的 site-packages 里，由同目录 zz_automas_job_fix.pth 在 python 启动时导入，给 win32job 包一层：
-#   - AssignProcessToJobObject 拒绝访问（winerror 5）：换一个新 Job 再放；还拒绝就不进 Job、不抛错（调用方接着 ResumeThread）。
-#   - TerminateJobObject 之后这个 Job 再放进程会被拒：记下它，之后放进程直接用新 Job；结束时连新 Job 一起结束。
-# 11-08 21:30 起 AUTO-MAS 启动 MAA、MAA 更新器、游戏更新检查都报 (5, 'AssignProcessToJobObject', '拒绝访问。')。
-# 文件名带 zz_：site 按文件名顺序处理 .pth，要排在 pywin32.pth 之后，win32job 才导入得了；导入不了就等 win32job 被导入时再装。
-# 异常记入宿主日志或诊断日志，绝不影响 AUTO-MAS 启动。删掉这两个文件即恢复原样。
+# 这个模块由中继部署到 AUTO-MAS 受管基准 Python 的 Lib 目录，通过 sitecustomize.py 仅在 AUTO-MAS 后端启动时加载：
+#   1. 给 win32job 包一层：
+#      - AssignProcessToJobObject 拒绝访问（winerror 5）：换一个新 Job 再放；还拒绝就不进 Job、不抛错（调用方接着 ResumeThread）。
+#      - TerminateJobObject 之后这个 Job 再放进程会被拒：记下它，之后放进程直接用新 Job；结束时连新 Job 一起结束。
+#      （11-08 21:30 起 AUTO-MAS 启动 MAA、MAA 更新器、游戏更新检查都报 (5, 'AssignProcessToJobObject', '拒绝访问。')。）
+#   2. 给 win32api.TerminateProcess / win32process.TerminateProcess 包一层（2026-12-31 #332）：
+#      - MAA 跑完后自退（Post actions: 退出 MAA）+ maa_process_manager.kill() 与后续 process.kill_process -> kill_tree 竞态时，
+#        目标进程已进入 Windows 内核退出收尾（STATUS_PROCESS_IS_TERMINATING），此时对已成功 OpenProcess(PROCESS_TERMINATE) 的句柄调用
+#        TerminateProcess 会返回 winerror=5（拒绝访问），而 psutil target.is_running() 当拍仍返回 True，导致上游 kill_tree 抛错炸掉
+#        TaskGroup、跳过 History.record() 落库，使已完成班次无记录并误报「没有运行」。
+#      - 仅当 TerminateProcess 抛出 winerror=5 时，复用调用方持有的同一进程句柄轮询 GetExitCodeProcess（防 PID 复用），
+#        最多等待 10 秒：确认退出码脱离 STILL_ACTIVE(259) 后记告警并正常返回；若句柄不可查或超时仍未退出，原样重抛（严格 fail-closed）。
+# 异常记入宿主日志或诊断日志，绝不影响 AUTO-MAS 启动。删掉部署文件即恢复原样。
 import os
 import sys
+import time
 from datetime import datetime
+
+_STILL_ACTIVE = 259
+_TERM_WAIT_S = 10.0
+_TERM_POLL_S = 0.05
 
 
 def _diag_fallback(message):
@@ -28,6 +40,15 @@ def _diag_fallback(message):
         pass
 
 
+def _warn(message):
+    try:
+        from app.utils import get_logger
+
+        get_logger("进程管理").warning("任务 Job 兜底：" + message)
+    except Exception:
+        _diag_fallback("任务 Job 兜底：" + message)
+
+
 def _install(win32job):
     if getattr(win32job, "_automas_job_fix", False):
         return
@@ -44,14 +65,6 @@ def _install(win32job):
         except Exception:
             return id(h)
 
-    def warn(message):
-        try:
-            from app.utils import get_logger
-
-            get_logger("进程管理").warning("任务 Job 兜底：" + message)
-        except Exception:
-            _diag_fallback("任务 Job 兜底：" + message)
-
     def close_handle(handle):
         if handle is None:
             return
@@ -66,7 +79,7 @@ def _install(win32job):
                 return
             win32api.CloseHandle(handle)
         except Exception as exc:
-            warn(f"关闭旧替补 Job 句柄失败：{type(exc).__name__}: {exc}")
+            _warn(f"关闭旧替补 Job 句柄失败：{type(exc).__name__}: {exc}")
 
     def assign(job, process):
         k = key(job)
@@ -83,12 +96,12 @@ def _install(win32job):
             if old is not None and old is not fresh:
                 close_handle(old)
             result = orig_assign(fresh, process)
-            warn("放进任务 Job 被拒绝访问，换新 Job 后放进去了")
+            _warn("放进任务 Job 被拒绝访问，换新 Job 后放进去了")
             return result
         except pywintypes.error as error:
             if getattr(error, "winerror", None) != 5:
                 raise
-            warn("换新 Job 仍被拒绝访问，这个子进程不进任务 Job，照常继续")
+            _warn("换新 Job 仍被拒绝访问，这个子进程不进任务 Job，照常继续")
             return None
 
     def terminate(job, code):
@@ -98,7 +111,7 @@ def _install(win32job):
             try:
                 orig_term(spare, code)
             except pywintypes.error as exc:
-                warn(f"结束替补 Job 失败（winerror={getattr(exc, 'winerror', '?')}）：{exc}")
+                _warn(f"结束替补 Job 失败（winerror={getattr(exc, 'winerror', '?')}）：{exc}")
             finally:
                 close_handle(spare)
         try:
@@ -107,18 +120,83 @@ def _install(win32job):
             try:
                 repl[k] = orig_create(None, "")
             except Exception as exc:
-                warn(f"预建替补 Job 失败：{type(exc).__name__}: {exc}")
+                _warn(f"预建替补 Job 失败：{type(exc).__name__}: {exc}")
 
     win32job.AssignProcessToJobObject = assign
     win32job.TerminateJobObject = terminate
     win32job._automas_job_fix = True
 
 
+def _resolve_exit_code_fn():
+    try:
+        import win32process
+    except ImportError:
+        return None
+    return getattr(win32process, "GetExitCodeProcess", None)
+
+
+def _wait_handle_exited(handle, get_exit_code, error_cls, *, wait_s=_TERM_WAIT_S, poll_s=_TERM_POLL_S):
+    """基于原进程句柄轮询退出码，确认目标是否已脱离 STILL_ACTIVE（防 PID 复用，不可查或超时一律判未退出）。"""
+    started = time.monotonic()
+    deadline = started + max(0.0, float(wait_s))
+    step = max(0.005, float(poll_s))
+    while True:
+        try:
+            code = get_exit_code(handle)
+        except error_cls:
+            return False, None, time.monotonic() - started
+        if code != _STILL_ACTIVE:
+            return True, code, time.monotonic() - started
+        now = time.monotonic()
+        if now >= deadline:
+            return False, _STILL_ACTIVE, now - started
+        time.sleep(min(step, deadline - now))
+
+
+def _install_terminate(mod, *, get_exit_code=None, error_cls=None,
+                       wait_s=_TERM_WAIT_S, poll_s=_TERM_POLL_S):
+    if getattr(mod, "_automas_term_fix", False):
+        return
+    orig_tp = getattr(mod, "TerminateProcess", None)
+    if not callable(orig_tp):
+        return
+    if error_cls is None:
+        import pywintypes
+
+        error_cls = pywintypes.error
+
+    def terminate_process(handle, exit_code):
+        try:
+            return orig_tp(handle, exit_code)
+        except error_cls as error:
+            if getattr(error, "winerror", None) != 5:
+                raise
+            fn = get_exit_code if get_exit_code is not None else _resolve_exit_code_fn()
+            if fn is None:
+                raise
+            exited, code, elapsed = _wait_handle_exited(
+                handle, fn, error_cls, wait_s=wait_s, poll_s=poll_s
+            )
+            if exited:
+                _warn(
+                    f"结束进程遇拒绝访问（winerror=5，进程已在退出收尾），等待 {elapsed:.2f}s 后已确认退出（exit_code={code}）"
+                )
+                return None
+            raise
+
+    mod.TerminateProcess = terminate_process
+    mod._automas_term_fix = True
+
+
 class _WhenImported:
-    """win32job 还导入不了时（.pth 顺序不对），等它第一次被导入后再装。"""
+    """目标 pywin32 模块尚未导入时，等它第一次被导入后再装钩子。"""
+
+    def __init__(self, target_name, installer):
+        self._target = target_name
+        self._installer = installer
 
     def find_spec(self, name, path=None, target=None):
-        if name != "win32job":
+        if name != self._target:
             return None
         try:
             sys.meta_path.remove(self)
@@ -129,11 +207,12 @@ class _WhenImported:
 
             spec = importlib.util.find_spec(name)
         except Exception as exc:
-            _diag_fallback(f"查找 win32job 失败：{type(exc).__name__}: {exc}")
+            _diag_fallback(f"查找 {name} 失败：{type(exc).__name__}: {exc}")
             return None
         if spec is None or spec.loader is None:
             return spec
         real = spec.loader
+        installer = self._installer
 
         class _Loader:
             def create_module(self, s):
@@ -142,22 +221,27 @@ class _WhenImported:
             def exec_module(self, module):
                 real.exec_module(module)
                 try:
-                    _install(module)
+                    installer(module)
                 except Exception as exc:
-                    _diag_fallback(f"挂载 win32job 失败：{type(exc).__name__}: {exc}")
+                    _diag_fallback(f"挂载 {name} 失败：{type(exc).__name__}: {exc}")
 
         spec.loader = _Loader()
         return spec
 
 
-try:
-    import win32job as _w
-
-    _install(_w)
-except Exception as _exc:
-    if not isinstance(_exc, ImportError):
-        _diag_fallback(f"启动时挂载 win32job 失败，退回延迟挂钩：{type(_exc).__name__}: {_exc}")
+def _hook_module(mod_name, installer):
     try:
-        sys.meta_path.insert(0, _WhenImported())
-    except Exception as _exc2:
-        _diag_fallback(f"安装 win32job 延迟挂钩失败：{type(_exc2).__name__}: {_exc2}")
+        mod = __import__(mod_name)
+        installer(mod)
+    except Exception as exc:
+        if not isinstance(exc, ImportError):
+            _diag_fallback(f"启动时挂载 {mod_name} 失败，退回延迟挂钩：{type(exc).__name__}: {exc}")
+        try:
+            sys.meta_path.insert(0, _WhenImported(mod_name, installer))
+        except Exception as exc2:
+            _diag_fallback(f"安装 {mod_name} 延迟挂钩失败：{type(exc2).__name__}: {exc2}")
+
+
+_hook_module("win32job", _install)
+_hook_module("win32api", _install_terminate)
+_hook_module("win32process", _install_terminate)

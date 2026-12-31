@@ -193,9 +193,78 @@ def _part_automas_hooks():
     check("training_first strips NAME cleanly before writing back to ConfigFile",
           (stripped, ns["NAME"] not in json.dumps(work, ensure_ascii=False)), (True, True))
 
-    # Verify job_fix closes old handle
+    # Verify job_fix closes old handle and handles TerminateProcess winerror=5 exit race fail-closed
     check("job_fix defines close_handle / CloseHandle cleanup",
           "close_handle" in jf_src and "CloseHandle" in jf_src, True)
+
+    saved_meta = list(sys.meta_path)
+    jf_ns: dict = {}
+    try:
+        exec(compile(jf_src, "zz_automas_job_fix", "exec"), jf_ns)
+    finally:
+        sys.meta_path[:] = saved_meta
+
+    class _FakeWinErr(Exception):
+        def __init__(self, winerror: int, func: str = "TerminateProcess", msg: str = "err"):
+            super().__init__(winerror, func, msg)
+            self.winerror = winerror
+
+    warned: list[str] = []
+    jf_ns["_warn"] = warned.append
+
+    # Case 1: normal TerminateProcess passes through
+    called_ok: list[tuple] = []
+    mod1 = types.SimpleNamespace(TerminateProcess=lambda h, c: (called_ok.append((h, c)), "ok")[1])
+    jf_ns["_install_terminate"](mod1, get_exit_code=lambda h: 259, error_cls=_FakeWinErr, wait_s=0.05, poll_s=0.005)
+    check("job_fix TerminateProcess normal pass-through",
+          (mod1.TerminateProcess("H1", 1), called_ok), ("ok", [("H1", 1)]))
+
+    # Case 2: winerror=5 on already-exiting handle (259 -> 259 -> 0) returns None and logs warning
+    seq = iter([259, 259, 0])
+    def _tp_e5(h, c):
+        raise _FakeWinErr(5, "TerminateProcess", "拒绝访问。")
+    mod2 = types.SimpleNamespace(TerminateProcess=_tp_e5)
+    jf_ns["_install_terminate"](mod2, get_exit_code=lambda h: next(seq), error_cls=_FakeWinErr, wait_s=0.5, poll_s=0.005)
+    warned.clear()
+    res2 = mod2.TerminateProcess("H2", 1)
+    check("job_fix TerminateProcess winerror=5 exits cleanly once GetExitCodeProcess != 259",
+          (res2 is None, len(warned) == 1 and "exit_code=0" in warned[0]), (True, True))
+
+    # Case 3: winerror=5 on genuinely alive handle (stays 259 past timeout) re-raises fail-closed
+    mod3 = types.SimpleNamespace(TerminateProcess=_tp_e5)
+    jf_ns["_install_terminate"](mod3, get_exit_code=lambda h: 259, error_cls=_FakeWinErr, wait_s=0.02, poll_s=0.005)
+    raised3 = None
+    try:
+        mod3.TerminateProcess("H3", 1)
+    except _FakeWinErr as exc:
+        raised3 = exc.winerror
+    check("job_fix TerminateProcess winerror=5 still-alive re-raises fail-closed", raised3, 5)
+
+    # Case 4: non-5 winerror re-raises immediately without polling GetExitCodeProcess
+    polled4 = []
+    def _tp_e6(h, c):
+        raise _FakeWinErr(6, "TerminateProcess", "无效句柄")
+    mod4 = types.SimpleNamespace(TerminateProcess=_tp_e6)
+    jf_ns["_install_terminate"](mod4, get_exit_code=lambda h: polled4.append(h) or 0, error_cls=_FakeWinErr, wait_s=0.05, poll_s=0.005)
+    raised4 = None
+    try:
+        mod4.TerminateProcess("H4", 1)
+    except _FakeWinErr as exc:
+        raised4 = exc.winerror
+    check("job_fix TerminateProcess non-5 winerror re-raises without polling",
+          (raised4, polled4), (6, []))
+
+    # Case 5: winerror=5 when handle lacks query rights (GetExitCodeProcess raises) re-raises fail-closed
+    def _gec_denied(h):
+        raise _FakeWinErr(5, "GetExitCodeProcess", "拒绝访问。")
+    mod5 = types.SimpleNamespace(TerminateProcess=_tp_e5)
+    jf_ns["_install_terminate"](mod5, get_exit_code=_gec_denied, error_cls=_FakeWinErr, wait_s=0.05, poll_s=0.005)
+    raised5 = None
+    try:
+        mod5.TerminateProcess("H5", 1)
+    except _FakeWinErr as exc:
+        raised5 = exc.winerror
+    check("job_fix TerminateProcess unreadable handle re-raises fail-closed", raised5, 5)
 
 
 def _part_collect_makeup_essence_efstart_echofarm():
